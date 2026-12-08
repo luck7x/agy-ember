@@ -39,7 +39,7 @@ First release. Everything here was built against contracts measured on Antigravi
 - **`bin/probe-ls.mjs`** contract self-check — the first thing to run after an Antigravity upgrade.
 - **`scripts/check-upstream.mjs`** with a hash/signature baseline of the peer project, so peer drift
   is visible without being trusted.
-- **115 offline tests** across config, TTL, quota, guard, trajectory, handoff, scheduler, state,
+- **116 offline tests** across config, TTL, quota, guard, trajectory, handoff, scheduler, state,
   lock, client, ping, compaction, install and the hook itself.
 ### Notes
 

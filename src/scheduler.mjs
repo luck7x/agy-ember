@@ -26,7 +26,7 @@ import { ensureDir, handoffMarkdownPath, handoffPath, writeJsonAtomic } from './
 import { pingConversation } from './ping.mjs';
 import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
 import { evaluateGuard } from './guard.mjs';
-import { getConversation, isArmed, saveState, updateConversation } from './state.mjs';
+import { getConversation, isArmed, loadState, saveState, updateConversation } from './state.mjs';
 import { cascadeConfigFor, contextTokens, isRunning, listSummaries, modelOf, numSteps } from './trajectory.mjs';
 import { learnerTtlMs, observePing, pingIntervalMs, planWarm } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
@@ -194,7 +194,20 @@ export async function tick({
   log = () => {},
   save = true,
   audit = true,
+  reload = true,
 } = {}) {
+  // state.json is the source of truth, not this process's memory: `ember warm` arms a sidecar
+  // that is already running, and `ember off` disarms it, without a restart.
+  if (reload) {
+    try {
+      const fresh = loadState(undefined, now);
+      for (const key of Object.keys(state)) delete state[key];
+      Object.assign(state, fresh);
+    } catch (error) {
+      log('warn', 'could not reload state, keeping the in-memory copy', { message: error?.message });
+    }
+  }
+
   // Nothing touches the language server until a human arms ember. Antigravity starts the
   // sidecar as soon as the plugin directory exists, so "installed" must not mean "spending".
   if (!isArmed(state)) {

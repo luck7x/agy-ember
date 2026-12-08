@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
 import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, tick } from '../src/scheduler.mjs';
-import { defaultState, getConversation } from '../src/state.mjs';
+import { arm, defaultState, getConversation, saveState } from '../src/state.mjs';
 import { listSummaries } from '../src/trajectory.mjs';
 
 const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
@@ -154,10 +155,39 @@ test('an unarmed install never touches the language server', async () => {
     get() { throw new Error('the language server must not be called while unarmed'); },
   });
 
-  const result = await tick({ ls: forbidden, state, config, now: NOW, save: false, audit: false });
+  const result = await tick({ ls: forbidden, state, config, now: NOW, save: false, audit: false, reload: false });
 
   assert.equal(result.action, 'idle');
   assert.equal(result.reason, 'not_armed');
   assert.deepEqual(state.conversations, {});
   assert.ok(result.waitMs >= 15000, 'an unarmed daemon can idle slowly');
+});
+
+test('arming on disk is picked up by an already-running daemon', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-arm-'));
+  const previous = process.env.EMBER_DATA_DIR;
+  process.env.EMBER_DATA_DIR = dir;
+
+  try {
+    const state = defaultState(NOW);
+    const ls = {
+      getUserStatus: async () => ({ userStatus: {} }),
+      getAllCascadeTrajectories: async () => ({ trajectorySummaries: {} }),
+    };
+
+    const before = await tick({ ls, state, config, now: NOW, audit: false });
+    assert.equal(before.reason, 'not_armed');
+
+    const armed = defaultState(NOW);
+    arm(armed, NOW);
+    saveState(armed);
+
+    const after = await tick({ ls, state, config, now: NOW, audit: false });
+    assert.equal(after.reason, 'no_conversations', 'the reloaded state is armed, so the tick proceeds');
+    assert.equal(state.armed, true);
+  } finally {
+    if (previous === undefined) delete process.env.EMBER_DATA_DIR;
+    else process.env.EMBER_DATA_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
