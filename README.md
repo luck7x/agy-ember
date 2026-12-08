@@ -71,8 +71,18 @@ and goes to sleep.
    system slash command, sent the way the composer sends it. Success requires a `CHECKPOINT` step —
    otherwise it is reported as a failure and never retried blind.
 7. **The handoff.** `VIEW_FILE` / `RUN_COMMAND` / edit steps carry paths, line ranges, cwd and exit
-   codes. Rendered into a ≤300-character `systemMessage`, injected **once** through the
+   codes. It is written **before** the compaction runs (a future server may prune old steps once a
+   checkpoint exists), rendered into a ≤300-character `systemMessage`, injected **once** through the
    `PreInvocation` hook, plus a `metadata.user_markdown` line that only you can see.
+8. **The idle clock.** A user message does not start the window: a long tool chain keeps refreshing
+   the cache by itself, so the clock starts when the agent actually settles to idle. At that point
+   the context size, model and cascade config are re-read from the tail (~6 KB + one generator
+   entry), because the conversation may have grown past the warming threshold or the user may have
+   switched models mid-flight.
+9. **Per-model TTL.** Each model gets its own learner bucket (`state.learners[model]`), so warming a
+   Carbon conversation cannot drag a Neon estimate down. Before the first observation a model starts
+   from its own plateau — Carbon 120 s, Neon 204 s, anything else 300 s — and the tiers reach up to
+   1 h for explicit-cache models.
 
 ## Install
 
@@ -116,7 +126,8 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 
 | Key | Default | Meaning |
 | :-- | :-- | :-- |
-| `targetWarmMinutes` | `45` | quota budget for warming — a ceiling, not a promise || `warmMinTokens` | `120000` | do not warm conversations smaller than this |
+| `targetWarmMinutes` | `45` | quota budget for warming — a ceiling, not a promise |
+| `warmMinTokens` | `120000` | do not warm conversations smaller than this |
 | `hotCompactEnabled` | `true` | compact during the last stretch of the window |
 | `hotCompactMinTokens` | `180000` | and only once the context is this big |
 | `maxConcurrentSessions` | `1` | one conversation at a time |
@@ -124,6 +135,7 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 | `costPerPingThreshold` | `0.002` | a ping costing more than 0.2% of what was left is a full-price read |
 | `hitRateThreshold` | `0.5` | below this cache-hit share the ping warmed nothing |
 | `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
+| `ttlFallbackMs` | `300000` | starting TTL for a model with no observations (Carbon 120 s, Neon 204 s are built in) |
 
 `EMBER_LOG_LEVEL=silent|error|warn|info|debug` controls stderr. All logs go to stderr; stdout
 belongs to the hook and the CLI.
@@ -131,7 +143,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 117 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 128 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

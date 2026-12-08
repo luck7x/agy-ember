@@ -16,7 +16,36 @@
 export const TTL_TIERS_MS = [
   60000, 90000, 120000, 150000, 180000, 240000, 255000,
   300000, 360000, 420000, 480000, 600000,
+  // Explicit 1 h cache models live above the 10 min plateau; without these tiers the
+  // learner could never climb past 600 s even when the provider really caches that long.
+  900000, 1800000, 3600000,
 ];
+
+/**
+ * Known per-model prompt-cache TTLs. Measured/derived elsewhere, used only as the *starting*
+ * point for a model we have never observed — the learner takes over after the first ping.
+ */
+export const MODEL_DEFAULT_TTL_MS = {
+  carbon: 120000,
+  neon: 204000,
+};
+
+export function modelKey(model) {
+  const text = String(model ?? '').trim();
+  return text || 'unknown';
+}
+
+/**
+ * Starting TTL for a model bucket. Kept deliberately small for Carbon: warming a Carbon
+ * conversation with a Neon-sized interval would simply miss the window every time.
+ */
+export function defaultTtlForModel(model, fallbackMs = 300000) {
+  const key = modelKey(model).toLowerCase();
+  for (const [needle, ttl] of Object.entries(MODEL_DEFAULT_TTL_MS)) {
+    if (key.includes(needle)) return ttl;
+  }
+  return Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : 300000;
+}
 
 export function pingIntervalMs(ttlMs, ratio = 0.85) {
   const ttl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 300000;
@@ -106,6 +135,17 @@ export function learnerTtlMs(learner, fallbackMs = 300000) {
     coldGapMs: learner?.coldGapMs ?? null,
     fallbackMs,
   });
+}
+
+/**
+ * What a conversation should assume before it has observed anything: the per-model default
+ * verbatim (no tier snapping — snapping exists to *reduce* a measured estimate, and 204 s is
+ * a deliberate starting point for Neon, not an accident).
+ */
+export function resolveTtlMs(learner, model, fallbackMs = 300000) {
+  const observed = Boolean(learner && (learner.warmGapMs || learner.coldGapMs));
+  if (!observed) return defaultTtlForModel(model, fallbackMs);
+  return learnerTtlMs(learner, defaultTtlForModel(model, fallbackMs));
 }
 
 function numeric(value) {

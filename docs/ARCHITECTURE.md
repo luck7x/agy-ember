@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               117 offline tests
+tests/*.test.mjs               128 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -53,10 +53,24 @@ the whole state machine is testable without a server, a clock, or quota.
 hardcoded to `maxPings: 10`. The budget is a ceiling: if the guard trips or the user comes back, the
 window ends early, and that is not a failure.
 
+**1b. The idle clock starts when the agent settles.** A user message is not the start of the
+window: during a long tool chain the agent keeps refreshing the cache itself. So a message only
+marks `activityPending`, and `startWindow()` runs on the first tick where the conversation is no
+longer `RUNNING`. At that point `refreshConversation()` re-reads model, `cascadeConfig` and context
+size from the tail (6 KB of steps + one generator entry) instead of trusting numbers that may be
+stale because the conversation grew or the model changed.
+
+**1c. One learner per model.** `state.learners[modelKey]`; the pre-v1.1 global `state.learner` is
+still read as a fallback bucket. `defaultTtlForModel()` seeds Carbon at 120 s and Neon at 204 s, and
+the tier ladder reaches 1 h, so an explicit-cache model can be learned upwards without letting a
+short-lived model drag a long-lived one down.
+
 **2. Compact while hot, never after.** Compaction is a full-context model call. While the cache is
 alive it is almost all `cacheReadTokens`; after the window closes it is a full cold read, which
 costs more than not compacting. So compaction happens in the last `ttl × 0.15` of the window, and a
-closed window goes straight to `HIBERNATING`.
+closed window goes straight to `HIBERNATING`. The handoff index is written **before** the compaction
+runs, because a future server may prune old steps once a checkpoint exists and the pre-compaction
+line numbers are the whole point of the index.
 
 **3. Cheap observation.** A 1.6 MB trajectory read per tick would be absurd. The loop uses the 5 KB
 account listing; the tail read (6 KB) only happens after a ping; the full read happens once per
@@ -87,16 +101,16 @@ calls and idles slowly. `ember warm <minutes>` arms it; `ember off` disarms it.
 | `discovery.mjs` | env → hub file endpoint resolution | yes (in-memory fs) |
 | `ls.mjs` | Connect client, error classification | yes (fake fetch) |
 | `quota.mjs` | `GetUserStatus` parsing, settled sampling | yes |
-| `ttl.mjs` | TTL learner, cadence, window plan | yes |
+| `ttl.mjs` | per-model TTL learner, model defaults, cadence, window plan | yes |
 | `guard.mjs` | three breakers | yes |
 | `trajectory.mjs` | step/usage/model/config extraction | yes (fixtures) |
 | `handoff.mjs` | index extraction + budgeted rendering | yes (fixtures) |
-| `state.mjs` | state file, injection ledger, pruning | yes |
+| `state.mjs` | state file, per-model learner buckets, injection ledger, arming, pruning | yes |
 | `audit.mjs` | append-only paid-action log | yes (via state tests) |
 | `lock.mjs` | single-writer lock | yes |
 | `ping.mjs` | send → read usage → revert → verify | yes (fake LS) |
 | `compact.mjs` | slash-command compaction + checkpoint proof | yes (fake LS) |
-| `scheduler.mjs` | `decide()` + tick + daemon loop | yes (`decide`) |
+| `scheduler.mjs` | `decide()` + `startWindow()` + `refreshConversation()` + tick + daemon loop | yes |
 | `install.mjs` | deploy + hash manifest | yes |
 | `util.mjs` / `log.mjs` | clock, polling, logging | indirectly |
 

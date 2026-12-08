@@ -10,9 +10,12 @@
  */
 
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
+import { modelKey } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
 export const STATE_VERSION = 1;
+
+export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0 };
 
 export function defaultState(now = Date.now()) {
   return {
@@ -25,7 +28,8 @@ export function defaultState(now = Date.now()) {
     armed: false,
     armedAt: null,
     config: normalizeConfig(DEFAULTS),
-    learner: { warmGapMs: null, coldGapMs: null, samples: 0 },
+    // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
+    learners: {},
     activeCascadeId: null,
     conversations: {},
   };
@@ -34,14 +38,38 @@ export function defaultState(now = Date.now()) {
 export function normalizeState(raw, now = Date.now()) {
   const base = defaultState(now);
   if (!raw || typeof raw !== 'object') return base;
-  return {
+  const state = {
     ...base,
     ...raw,
     version: STATE_VERSION,
     config: mergeConfig(base.config, raw.config ?? {}),
-    learner: { ...base.learner, ...(raw.learner ?? {}) },
+    learners: { ...(raw.learners ?? {}) },
     conversations: { ...(raw.conversations ?? {}) },
   };
+  // Pre-v1.1 state had a single global learner. Keep reading it as a fallback bucket
+  // instead of throwing the observations away.
+  if (raw.learner && typeof raw.learner === 'object') {
+    state.learner = { ...EMPTY_LEARNER, ...raw.learner };
+  }
+  return state;
+}
+
+/** The learner for one model bucket, falling back to the legacy global bucket. */
+export function learnerFor(state, model) {
+  const key = modelKey(model);
+  const bucket = state.learners?.[key];
+  if (bucket) return { ...EMPTY_LEARNER, ...bucket };
+  return { ...EMPTY_LEARNER, ...(state.learner ?? {}) };
+}
+
+export function setLearner(state, model, learner) {
+  state.learners = state.learners ?? {};
+  state.learners[modelKey(model)] = { ...EMPTY_LEARNER, ...learner };
+  return state.learners[modelKey(model)];
+}
+
+export function listLearners(state) {
+  return Object.entries(state.learners ?? {}).map(([model, learner]) => ({ model, ...EMPTY_LEARNER, ...learner }));
 }
 
 export function loadState(file = statePath(), now = Date.now()) {
@@ -81,6 +109,7 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     state: 'ACTIVE',
     tripReason: null,
     dirtyTail: 0,
+    activityPending: false,
     handoffAt: null,
     handoffFiles: 0,
     compactAt: null,

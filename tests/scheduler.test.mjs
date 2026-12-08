@@ -5,8 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
-import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, tick } from '../src/scheduler.mjs';
-import { arm, defaultState, getConversation, saveState } from '../src/state.mjs';
+import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, recordPingObservation, startWindow, tick } from '../src/scheduler.mjs';
+import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
 import { listSummaries } from '../src/trajectory.mjs';
 
 const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
@@ -117,15 +117,23 @@ test('a hibernating conversation is left alone', () => {
   assert.equal(decision.reason, 'hibernating');
 });
 
-test('applyUserReturn restarts the budget window and forgets the compaction', () => {
+test('applyUserReturn throws away the cached numbers and does not start the window yet', () => {
   const state = defaultState(NOW);
   const record = getConversation(state, 'cid-fixture', NOW);
-  Object.assign(record, { ttlMs: 300000, compactAt: new Date(NOW - 60000).toISOString(), lastUserInputStepIndex: 0 });
+  Object.assign(record, {
+    ttlMs: 300000,
+    contextTokens: 40000,
+    model: 'MODEL_PLACEHOLDER_OLD',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_OLD' } },
+    compactAt: new Date(NOW - 60000).toISOString(),
+    windowEndsAt: new Date(NOW + 5 * 60000).toISOString(),
+    lastUserInputStepIndex: 0,
+  });
 
   applyUserReturn({
     state,
     record,
-    summary: { status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 12, stepCount: 13 },
+    summary: { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 12, stepCount: 13 },
     config,
     now: NOW,
   });
@@ -133,9 +141,54 @@ test('applyUserReturn restarts the budget window and forgets the compaction', ()
   assert.equal(record.state, SCHEDULER_STATE.ACTIVE);
   assert.equal(record.compactAt, null);
   assert.equal(record.lastUserInputStepIndex, 12);
-  assert.equal(record.windowEndsAt, new Date(NOW + 45 * 60000).toISOString());
-  assert.equal(record.nextPingAt, new Date(NOW + 255000).toISOString());
+  assert.equal(record.activityPending, true, 'the idle clock waits for the agent to settle');
+  assert.equal(record.contextTokens, null, 'a grown conversation must be re-measured');
+  assert.equal(record.model, null, 'the user may have switched models mid-conversation');
+  assert.equal(record.cascadeConfig, null);
+  assert.equal(record.windowEndsAt, new Date(NOW + 5 * 60000).toISOString(), 'the old window is not extended by a user message');
   assert.equal(state.activeCascadeId, 'cid-fixture');
+});
+
+test('startWindow starts the clock from now and uses the per-model TTL', () => {
+  const neon = { cascadeId: 'a', model: 'MODEL_PLACEHOLDER_M532 neon' };
+  startWindow({ record: neon, config, learner: null, now: NOW });
+  assert.equal(neon.ttlMs, 204000, 'neon starts from its own default, not the generic 300 s');
+  assert.equal(neon.pingIntervalMs, Math.round(204000 * 0.85));
+  assert.equal(neon.windowEndsAt, new Date(NOW + 45 * 60000).toISOString());
+  assert.equal(neon.nextPingAt, new Date(NOW + Math.round(204000 * 0.85)).toISOString());
+
+  const carbon = { cascadeId: 'b', model: 'carbon-1.0' };
+  startWindow({ record: carbon, config, learner: null, now: NOW });
+  assert.equal(carbon.ttlMs, 120000);
+
+  const unknown = { cascadeId: 'c', model: 'MODEL_PLACEHOLDER_M427' };
+  startWindow({ record: unknown, config, learner: null, now: NOW });
+  assert.equal(unknown.ttlMs, config.ttlFallbackMs);
+
+  const learned = { cascadeId: 'd', model: 'MODEL_PLACEHOLDER_M532 neon' };
+  startWindow({ record: learned, config, learner: { warmGapMs: 300000, coldGapMs: 600000, samples: 4 }, now: NOW });
+  assert.equal(learned.ttlMs, 420000, 'a measured bucket beats the model default');
+});
+
+test('recordPingObservation keeps each model in its own bucket', () => {
+  const state = defaultState(NOW);
+
+  recordPingObservation(state, 'MODEL_PLACEHOLDER_CARBON', {
+    gapMs: 100000,
+    usage: { inputTokens: '10', cacheReadTokens: '9999' },
+    config,
+  });
+
+  const neon = recordPingObservation(state, 'MODEL_PLACEHOLDER_M532 neon', {
+    gapMs: 200000,
+    usage: { inputTokens: '5000' },
+    config,
+  });
+
+  assert.equal(state.learners['MODEL_PLACEHOLDER_CARBON'].warmGapMs, 100000, 'carbon keeps its own warm bound');
+  assert.equal(state.learners['MODEL_PLACEHOLDER_M532 neon'].coldGapMs, 200000, 'a neon miss does not touch carbon');
+  assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_CARBON').coldGapMs, null);
+  assert.equal(neon.learner.samples, 1);
 });
 
 test('pickActive follows the explicit choice, else the newest input', () => {
@@ -185,6 +238,191 @@ test('arming on disk is picked up by an already-running daemon', async () => {
     const after = await tick({ ls, state, config, now: NOW, audit: false });
     assert.equal(after.reason, 'no_conversations', 'the reloaded state is armed, so the tick proceeds');
     assert.equal(state.armed, true);
+  } finally {
+    if (previous === undefined) delete process.env.EMBER_DATA_DIR;
+    else process.env.EMBER_DATA_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const trajectoryFixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'trajectory.json'), 'utf8'));
+
+function summaryOf(overrides = {}) {
+  return {
+    summary: 'Fixture',
+    stepCount: 13,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    lastUserInputStepIndex: 12,
+    lastUserInputTime: '2026-12-08T08:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function settleLs({ summary = summaryOf(), steps, generatorMetadata }) {
+  const calls = [];
+  return {
+    calls,
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': summary } }; },
+    async getTrajectorySteps(cid, offset) { calls.push(`steps:${offset}`); return { steps }; },
+    async getGeneratorMetadata(cid, offset) { calls.push(`gm:${offset}`); return { generatorMetadata }; },
+  };
+}
+
+const settleSteps = [
+  {
+    type: 'CORTEX_STEP_TYPE_USER_INPUT',
+    metadata: { createdAt: '2026-12-08T08:00:00.000Z' },
+    userInput: { items: [{ text: 'go on' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } },
+  },
+  {
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    metadata: { createdAt: '2026-12-08T08:00:02.000Z', modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '1000' } },
+  },
+];
+
+const settleGenerator = [
+  {
+    stepIndices: [12],
+    chatModel: {
+      model: 'MODEL_PLACEHOLDER_M535',
+      usage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '1000' },
+      chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 191234, maxContextTokens: 512000 } },
+    },
+  },
+];
+
+test('a settled agent starts the idle clock from now and re-reads context, model and config', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 40000,
+    model: 'MODEL_PLACEHOLDER_OLD',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_OLD' } },
+    state: SCHEDULER_STATE.WARM,
+    activityPending: true,
+    windowEndsAt: new Date(NOW - 60000).toISOString(),
+    expiringAt: new Date(NOW - 120000).toISOString(),
+    nextPingAt: new Date(NOW - 30000).toISOString(),
+  });
+
+  const ls = settleLs({ steps: settleSteps, generatorMetadata: settleGenerator });
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+
+  assert.equal(result.reason, 'settled');
+  assert.equal(record.contextTokens, 191234, 'the grown context is measured again');
+  assert.equal(record.model, 'MODEL_PLACEHOLDER_M535', 'a mid-conversation model switch is picked up');
+  assert.deepEqual(record.cascadeConfig, { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } });
+  assert.equal(record.stepCount, 13);
+  assert.equal(record.activityPending, false);
+  assert.equal(record.state, SCHEDULER_STATE.WARM);
+  assert.equal(record.windowEndsAt, new Date(NOW + 45 * 60000).toISOString(), 'the window starts at settle time');
+  assert.ok(ls.calls.some((call) => call.startsWith('steps:')), 'refreshed from the cheap tail, not a full attach');
+});
+
+test('tick accepts a clock function, not just a timestamp', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-clock-'));
+  const previous = process.env.EMBER_DATA_DIR;
+  process.env.EMBER_DATA_DIR = dir;
+
+  try {
+    const state = defaultState(NOW);
+    arm(state, NOW);
+    const ls = {
+      async getUserStatus() { return { userStatus: {} }; },
+      async getAllCascadeTrajectories() { return { trajectorySummaries: {} }; },
+    };
+
+    const result = await tick({ ls, state, config, now: () => NOW, save: true, audit: false, reload: false });
+    assert.equal(result.reason, 'no_conversations');
+
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.match(saved.updatedAt, /^\d{4}-\d{2}-\d{2}T/, 'timestamps stay valid ISO when the clock is a function');
+  } finally {
+    if (previous === undefined) delete process.env.EMBER_DATA_DIR;
+    else process.env.EMBER_DATA_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a running agent never starts the idle clock', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  const windowEndsAt = new Date(NOW + 20 * 60000).toISOString();
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 200000,
+    model: 'MODEL_PLACEHOLDER_M532',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    state: SCHEDULER_STATE.WARM,
+    activityPending: false,
+    windowEndsAt,
+  });
+
+  const ls = settleLs({
+    summary: summaryOf({ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 20 }),
+    steps: settleSteps,
+    generatorMetadata: settleGenerator,
+  });
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+
+  assert.equal(result.reason, 'conversation_busy');
+  assert.equal(record.activityPending, true, 'settle is still pending');
+  assert.equal(record.windowEndsAt, windowEndsAt, 'the window is untouched while the agent works');
+  assert.deepEqual(ls.calls, [], 'no tail reads while running either');
+});
+
+test('the handoff is written before the compaction runs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-compact-'));
+  const previous = process.env.EMBER_DATA_DIR;
+  process.env.EMBER_DATA_DIR = dir;
+
+  try {
+    const state = defaultState(NOW);
+    arm(state, NOW);
+    const record = getConversation(state, 'cid-c', NOW);
+    Object.assign(record, {
+      model: 'MODEL_PLACEHOLDER_M532',
+      contextTokens: 200000,
+      stepCount: 40,
+      generatorCount: 6,
+      lastUserInputStepIndex: 12,
+      cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+      state: SCHEDULER_STATE.WARM,
+      activityPending: false,
+      compactAt: null,
+      windowEndsAt: new Date(NOW + 60000).toISOString(),
+      expiringAt: new Date(NOW - 1000).toISOString(),
+      nextPingAt: new Date(NOW - 1000).toISOString(),
+    });
+
+    const calls = [];
+    const ls = {
+      async getUserStatus() { return { userStatus: {} }; },
+      async getAllCascadeTrajectories() {
+        return { trajectorySummaries: { 'cid-c': summaryOf({ stepCount: 40 }) } };
+      },
+      async getCascadeTrajectory() { calls.push('handoff-read'); return trajectoryFixture; },
+      async getTrajectorySteps() { calls.push('compact-poll'); return { steps: [{ type: 'CORTEX_STEP_TYPE_CHECKPOINT' }] }; },
+      async sendUserCascadeMessage() { calls.push('compact-send'); },
+    };
+
+    const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+
+    assert.equal(result.action, 'compact');
+    assert.equal(result.reason, 'compacted');
+    assert.ok(calls.indexOf('handoff-read') < calls.indexOf('compact-send'), `order was ${calls.join(' then ')}`);
+
+    const payload = JSON.parse(fs.readFileSync(path.join(dir, 'handoff', 'cid-c.json'), 'utf8'));
+    assert.equal(payload.reason, 'pre-compact');
+    assert.ok(payload.files.length > 0, 'the pre-compaction file anchors are captured');
   } finally {
     if (previous === undefined) delete process.env.EMBER_DATA_DIR;
     else process.env.EMBER_DATA_DIR = previous;

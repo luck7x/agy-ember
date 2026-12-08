@@ -63,9 +63,16 @@ agy-ember 用时钟而不是次数来修这两件事：在缓存窗口内追加�
    （<50%）。额度差值只在间隔 25 秒的两次读数一致时才采信。
 6. **压缩**：这个版本没有 `CompactConversation` RPC，唯一路径是系统 slash command，按输入框
    的原始形状发送。成功必须有 `CHECKPOINT` 步骤——否则如实报失败，绝不盲目重试。
-7. **断点索引**：`VIEW_FILE` / `RUN_COMMAND` / 编辑步骤里带路径、行号、cwd、退出码，渲染成
-   ≤300 字的 `systemMessage`，通过 `PreInvocation` hook **只注入一次**，另附一条只有你能看到的
+7. **断点索引**：`VIEW_FILE` / `RUN_COMMAND` / 编辑步骤里带路径、行号、cwd、退出码。它在压缩**之前**
+   就写盘（将来 LS 若在 checkpoint 后裁剪旧 steps，压缩前的行号也 100% 拿得到），渲染成 ≤300 字的
+   `systemMessage`，通过 `PreInvocation` hook **只注入一次**，另附一条只有你能看到的
    `metadata.user_markdown`。
+8. **空闲计时起点**：用户发消息不启动窗口——长工具链运行期间缓存是 Agent 自己在刷新，所以窗口从
+   Agent 真正落定 IDLE 那一刻起算。落定时从尾部重新读一次上下文规模、模型与 cascadeConfig
+   （约 6 KB + 一条 generator 记录），因为对话可能已经长过保温阈值，或者用户中途换了模型。
+9. **按模型分桶 TTL**：每个模型独立一份学习器（`state.learners[model]`），给 Carbon 保温不会把
+   Neon 的估计拉低。首次观测前各用各的初值——Carbon 120 s、Neon 204 s、其余 300 s，档位最高到
+   1 小时以支持显式缓存模型。
 
 ## 安装
 
@@ -118,6 +125,7 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 | `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
 | `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
 | `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
+| `ttlFallbackMs` | `300000` | 无观测模型的起始 TTL（Carbon 120 s、Neon 204 s 已内置） |
 
 `EMBER_LOG_LEVEL=silent|error|warn|info|debug` 控制 stderr。所有日志走 stderr，stdout 留给
 hook 和 CLI。
@@ -125,7 +133,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 117 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 128 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  TTL_TIERS_MS, estimateTtlMs, learnerTtlMs, observePing, pingIntervalMs, planWarm, snapDownToSafeTier,
+  TTL_TIERS_MS, defaultTtlForModel, estimateTtlMs, learnerTtlMs, modelKey, observePing, pingIntervalMs,
+  planWarm, resolveTtlMs, snapDownToSafeTier,
 } from '../src/ttl.mjs';
 
 test('ping interval is 85% of the measured TTL', () => {
@@ -55,4 +56,31 @@ test('planWarm turns a time budget into a cadence and an expiring point', () => 
 test('a 45 minute budget needs about eleven pings, not a hardcoded ten', () => {
   const plan = planWarm({ targetWarmMinutes: 45, ttlMs: 300000, nowMs: 0 });
   assert.equal(plan.plannedPings, 11);
+});
+
+test('the tiers reach far enough for explicit 1 h caches', () => {
+  assert.ok(TTL_TIERS_MS.includes(900000));
+  assert.ok(TTL_TIERS_MS.includes(1800000));
+  assert.ok(TTL_TIERS_MS.includes(3600000));
+  assert.equal(snapDownToSafeTier(3600000), 3600000);
+  assert.equal(snapDownToSafeTier(3000000), 1800000);
+  assert.equal(snapDownToSafeTier(1000000), 900000);
+  assert.equal(estimateTtlMs({ warmGapMs: 1800000, coldGapMs: 3600000 }), 1800000);
+});
+
+test('defaultTtlForModel starts each model from its own plateau', () => {
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_CARBON'), 120000);
+  assert.equal(defaultTtlForModel('carbon-1.0-pro'), 120000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532 neon'), 204000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M427'), 300000);
+  assert.equal(defaultTtlForModel(null), 300000);
+  assert.equal(defaultTtlForModel('anything', 450000), 450000);
+  assert.equal(modelKey('  '), 'unknown');
+  assert.equal(modelKey(' MODEL_PLACEHOLDER_M532 '), 'MODEL_PLACEHOLDER_M532');
+});
+
+test('resolveTtlMs uses the model default until a bucket has observations', () => {
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532 neon'), 204000, 'no snapping before we know anything');
+  assert.equal(resolveTtlMs({ warmGapMs: null, coldGapMs: null }, 'MODEL_PLACEHOLDER_CARBON'), 120000);
+  assert.equal(resolveTtlMs({ warmGapMs: 300000, coldGapMs: null, samples: 2 }, 'MODEL_PLACEHOLDER_CARBON'), 300000, 'once measured, the learner wins');
 });

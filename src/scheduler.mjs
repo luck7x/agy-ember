@@ -26,9 +26,9 @@ import { ensureDir, handoffMarkdownPath, handoffPath, writeJsonAtomic } from './
 import { pingConversation } from './ping.mjs';
 import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
 import { evaluateGuard } from './guard.mjs';
-import { getConversation, isArmed, loadState, saveState, updateConversation } from './state.mjs';
+import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
 import { cascadeConfigFor, contextTokens, isRunning, listSummaries, modelOf, numSteps } from './trajectory.mjs';
-import { learnerTtlMs, observePing, pingIntervalMs, planWarm } from './ttl.mjs';
+import { defaultTtlForModel, learnerTtlMs, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
 export const SCHEDULER_STATE = {
@@ -93,7 +93,8 @@ export function pickActive(state, summaries) {
 export async function attachConversation({ ls, state, cascadeId, config, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
-  const ttlMs = learnerTtlMs(state.learner, config.ttlFallbackMs);
+  const model = modelOf(trajectory);
+  const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs);
   const plan = planWarm({
     targetWarmMinutes: config.targetWarmMinutes,
     ttlMs,
@@ -102,7 +103,7 @@ export async function attachConversation({ ls, state, cascadeId, config, now = D
     nowMs: now,
   });
   const record = updateConversation(state, cascadeId, {
-    model: modelOf(trajectory),
+    model,
     cascadeConfig: cascadeConfigFor(trajectory),
     contextTokens: contextTokens(trajectory),
     stepCount: numSteps(json) || (trajectory.steps?.length ?? 0),
@@ -114,35 +115,106 @@ export async function attachConversation({ ls, state, cascadeId, config, now = D
     nextPingAt: iso(now + plan.pingIntervalMs),
     state: SCHEDULER_STATE.WARM,
     tripReason: null,
+    activityPending: false,
     attachedAt: iso(now),
   }, now);
   return record;
 }
 
-/** A user message means the cache is warm for free and the budget window restarts. */
+/**
+ * A user message means the cache is warm for free — but it also means the conversation may have
+ * grown or the user may have switched models. The cached numbers are thrown away here, and the
+ * budget window is NOT started yet: the idle clock begins when the agent actually settles, not
+ * when the user's message landed.
+ */
 export function applyUserReturn({ state, record, summary, config, now = Date.now() }) {
-  const plan = planWarm({
-    targetWarmMinutes: config.targetWarmMinutes,
-    ttlMs: record.ttlMs ?? config.ttlFallbackMs,
-    ratio: config.pingIntervalRatio,
-    expiringRatio: config.expiringRatio,
-    nowMs: now,
-  });
   Object.assign(record, {
     status: summary.status,
     lastUserInputStepIndex: summary.lastUserInputStepIndex ?? record.lastUserInputStepIndex,
     lastUserInputTime: summary.lastUserInputTime ?? record.lastUserInputTime,
     stepCount: summary.stepCount ?? record.stepCount,
+    contextTokens: null,
+    cascadeConfig: null,
+    model: null,
     state: SCHEDULER_STATE.ACTIVE,
-    windowEndsAt: iso(plan.windowEndsAt),
-    expiringAt: iso(plan.expiringAt),
-    nextPingAt: iso(now + plan.pingIntervalMs),
-    pingIntervalMs: plan.pingIntervalMs,
+    activityPending: true,
     compactAt: null,
     lastSeenAt: iso(now),
   });
   state.activeCascadeId = record.cascadeId;
   return record;
+}
+
+/**
+ * Start (or restart) the budget window from `now`. Callers pass the per-model learner so a
+ * Carbon conversation never inherits a Neon-sized interval.
+ */
+export function startWindow({ record, config, learner = null, now = Date.now() }) {
+  const ttlMs = resolveTtlMs(learner, record.model, config.ttlFallbackMs);
+  const plan = planWarm({
+    targetWarmMinutes: config.targetWarmMinutes,
+    ttlMs,
+    ratio: config.pingIntervalRatio,
+    expiringRatio: config.expiringRatio,
+    nowMs: now,
+  });
+  Object.assign(record, {
+    ttlMs,
+    pingIntervalMs: plan.pingIntervalMs,
+    windowEndsAt: iso(plan.windowEndsAt),
+    expiringAt: iso(plan.expiringAt),
+    nextPingAt: iso(now + plan.pingIntervalMs),
+  });
+  return record;
+}
+
+/**
+ * Cheap refresh after the conversation moved on by itself: tail steps for the model and the
+ * cascade config (~6 KB), generator-metadata tail for the context size. Throws when the tail
+ * tells us nothing, so the caller can fall back to a full attach.
+ */
+export async function refreshConversation({ ls, record, now = Date.now() }) {
+  const offset = Math.max(0, (record.stepCount ?? 1) - 1);
+  const tail = await ls.getTrajectorySteps(record.cascadeId, offset);
+  const steps = tail?.steps ?? [];
+  if (!steps.length) throw new Error('empty trajectory tail');
+
+  const model = modelOf({ steps }) ?? record.model ?? null;
+  const cascadeConfig = cascadeConfigFor({ steps })
+    ?? (model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null);
+
+  let context = record.contextTokens ?? null;
+  let generatorCount = record.generatorCount ?? 0;
+  try {
+    const from = Math.max(0, generatorCount - 1);
+    const generator = await ls.getGeneratorMetadata(record.cascadeId, from);
+    const entries = generator?.generatorMetadata ?? [];
+    if (entries.length) {
+      generatorCount = from + entries.length;
+      context = contextTokens({ generatorMetadata: entries }) ?? context;
+    }
+  } catch {
+    // A tail-only refresh still beats keeping numbers we know are stale.
+  }
+
+  Object.assign(record, {
+    model,
+    cascadeConfig,
+    contextTokens: context,
+    generatorCount,
+    stepCount: offset + steps.length,
+    lastSeenAt: iso(now),
+  });
+  return record;
+}
+
+/** Fold one ping observation into the right per-model bucket. */
+export function recordPingObservation(state, model, { gapMs, usage, config }) {
+  const current = learnerFor(state, model);
+  const learner = observePing(current, { gapMs, usage });
+  setLearner(state, model, learner);
+  const ttlMs = learnerTtlMs(learner, defaultTtlForModel(model, config.ttlFallbackMs));
+  return { learner, ttlMs, pingIntervalMs: pingIntervalMs(ttlMs, config.pingIntervalRatio) };
 }
 
 /** Write the handoff index and re-arm the one-shot injection. */
@@ -190,12 +262,16 @@ export async function tick({
   ls,
   state,
   config,
-  now = Date.now(),
+  now = Date.now,
   log = () => {},
   save = true,
   audit = true,
   reload = true,
 } = {}) {
+  // Callers hand us either a timestamp or a clock. Accept both: the daemon passes its clock so a
+  // test can freeze time, the CLI passes nothing.
+  if (typeof now === 'function') now = now();
+
   // state.json is the source of truth, not this process's memory: `ember warm` arms a sidecar
   // that is already running, and `ember off` disarms it, without a restart.
   if (reload) {
@@ -240,6 +316,40 @@ export async function tick({
     if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now }));
     if (save) saveState(state);
     return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs };
+  }
+
+  // While the agent runs, it keeps refreshing the cache itself, so the idle window must not
+  // start yet — a long tool chain would otherwise burn the budget on a conversation that was
+  // never idle.
+  if (isRunning(active.status)) {
+    record.activityPending = true;
+    if (save) saveState(state);
+    return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs };
+  }
+
+  const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
+  if (record.activityPending === true || grew) {
+    let refreshed = null;
+    try {
+      refreshed = await refreshConversation({ ls, record, now });
+    } catch (error) {
+      log('warn', 'tail refresh failed; falling back to a full attach', { message: error?.message });
+    }
+    if (refreshed) {
+      // The agent has settled: this is the moment the idle clock starts.
+      startWindow({ record, config, learner: learnerFor(state, record.model), now });
+      Object.assign(record, { activityPending: false, state: SCHEDULER_STATE.WARM, compactAt: null });
+      if (audit) {
+        appendAudit(auditEvent('settle', {
+          cascadeId: active.cascadeId,
+          stepCount: record.stepCount,
+          model: record.model,
+          contextTokens: record.contextTokens,
+        }, { now }));
+      }
+      if (save) saveState(state);
+      return { action: 'idle', reason: 'settled', waitMs: config.pollIntervalMs };
+    }
   }
 
   if (!record.cascadeConfig || record.contextTokens === null || !record.model) {
@@ -307,10 +417,11 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
     log: (level, message, extra) => log(level, message, extra),
   });
 
-  const learner = outcome.ok ? observePing(state.learner, { gapMs: gapMs ?? config.ttlFallbackMs, usage: outcome.usage }) : state.learner;
-  state.learner = learner;
-  const ttlMs = learnerTtlMs(learner, config.ttlFallbackMs);
-  const interval = pingIntervalMs(ttlMs, config.pingIntervalRatio);
+  const observation = outcome.ok
+    ? recordPingObservation(state, record.model, { gapMs: gapMs ?? config.ttlFallbackMs, usage: outcome.usage, config })
+    : null;
+  const ttlMs = observation?.ttlMs ?? learnerTtlMs(learnerFor(state, record.model), defaultTtlForModel(record.model, config.ttlFallbackMs));
+  const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);
 
   Object.assign(record, {
     pings: (record.pings ?? 0) + 1,
@@ -388,6 +499,17 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
 
 async function runCompact({ ls, state, record, config, now, log, audit }) {
   Object.assign(record, { state: SCHEDULER_STATE.PREHEAT_COMPACT });
+
+  // Write the handoff BEFORE compacting. A future language server may prune old steps once a
+  // checkpoint exists, and the pre-compaction file/line anchors are the entire point of the
+  // index — so they are captured while the steps are still there.
+  let handoff = null;
+  try {
+    handoff = await writeHandoff({ ls, state, cascadeId: record.cascadeId, config, now, reason: 'pre-compact' });
+  } catch (error) {
+    log('warn', 'pre-compact handoff failed', { message: error?.message });
+  }
+
   const outcome = await compactConversation({
     ls,
     cascadeId: record.cascadeId,
@@ -397,13 +519,6 @@ async function runCompact({ ls, state, record, config, now, log, audit }) {
     now: () => now,
     log: (level, message, extra) => log(level, message, extra),
   });
-
-  let handoff = null;
-  try {
-    handoff = await writeHandoff({ ls, state, cascadeId: record.cascadeId, config, now, reason: 'compact' });
-  } catch (error) {
-    log('warn', 'handoff after compact failed', { message: error?.message });
-  }
 
   Object.assign(record, {
     state: SCHEDULER_STATE.HIBERNATING,
@@ -491,7 +606,7 @@ export async function runDaemon({
     while (!shouldStop()) {
       let waitMs = config.pollIntervalMs;
       try {
-        const result = await tick({ ls, state, config, now, log });
+        const result = await tick({ ls, state, config, now: typeof now === 'function' ? now() : now, log });
         waitMs = result.waitMs ?? config.pollIntervalMs;
         backoffMs = 5000;
         if (result.reason === 'not_armed') {

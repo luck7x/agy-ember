@@ -28,7 +28,8 @@ import {
   dataDir, handoffDir, handoffMarkdownPath, handoffPath, installedPluginRoot, lockPath, statePath,
 } from '../src/paths.mjs';
 import { writeHandoff } from '../src/scheduler.mjs';
-import { arm, disarm, getConversation, listConversations, loadState, saveState, setConfig } from '../src/state.mjs';
+import { arm, disarm, getConversation, listConversations, listLearners, loadState, saveState, setConfig } from '../src/state.mjs';
+import { defaultTtlForModel } from '../src/ttl.mjs';
 import { formatDuration, iso } from '../src/util.mjs';
 
 const log = createLogger('ember');
@@ -87,7 +88,8 @@ function cmdStatus(flags) {
     dataDir: dataDir(),
     lock: readLock(lockPath()),
     activeCascadeId: state.activeCascadeId,
-    learner: state.learner,
+    learner: state.learner ?? null,
+    learners: listLearners(state),
     conversations: listConversations(state).map((record) => ({
       cascadeId: record.cascadeId,
       title: record.title,
@@ -115,7 +117,12 @@ function cmdStatus(flags) {
   out.push(`data     ${dataDir()}`);
   out.push(`lock     ${describeLock(payload.lock)}`);
   out.push(`budget   ${config.targetWarmMinutes} min · warm≥${config.warmMinTokens} tok · compact≥${config.hotCompactMinTokens} tok ${config.hotCompactEnabled ? 'on' : 'off'} · floor ${config.minQuotaPercent}%`);
-  out.push(`ttl      ${formatDuration(state.learner?.warmGapMs ?? config.ttlFallbackMs)} (learner, ${state.learner?.samples ?? 0} samples)`);
+  const learners = listLearners(state);
+  if (learners.length) {
+    out.push(`ttl      ${learners.map((entry) => `${entry.model}: ${formatDuration(entry.warmGapMs ?? defaultTtlForModel(entry.model, config.ttlFallbackMs))} (${entry.samples})`).join(' · ')}`);
+  } else {
+    out.push(`ttl      ${formatDuration(config.ttlFallbackMs)} (no samples yet; carbon ${formatDuration(defaultTtlForModel('carbon', config.ttlFallbackMs))}, neon ${formatDuration(defaultTtlForModel('neon', config.ttlFallbackMs))})`);
+  }
 
   if (!payload.conversations.length) out.push('', 'no conversations tracked yet — run `ember daemon` or open a chat');
   for (const record of payload.conversations) {

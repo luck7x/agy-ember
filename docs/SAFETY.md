@@ -78,8 +78,8 @@ Compaction rewrites the conversation's working context. It is semantic loss, and
   (180 k);
 - success requires a `CHECKPOINT` step in the trajectory. No checkpoint → reported as a failure and
   **never retried**, because a retry is another full-price turn;
-- the handoff index is written before the conversation is left alone, so nothing is lost even if the
-  compaction is imperfect.
+- the handoff index is written **before** the compaction is sent (`reason: pre-compact`), so even a
+  future language server that prunes old steps after a checkpoint cannot cost you the file anchors.
 
 ## 5. Privacy
 
@@ -87,7 +87,7 @@ Compaction rewrites the conversation's working context. It is semantic loss, and
 | :-- | :-- |
 | Network destinations | `localhost` only — the local language server. No telemetry, no update check, no remote calls |
 | Content sent | one fixed sentence per ping: `Reply OK only. Do not call any tools.` |
-| Content written to disk | `state.json` (ids, counters, the rendered ≤300-char index), `audit.jsonl` (ids, token counts, decisions), `handoff/*.json|.md` (file paths, line ranges, commands, cwd, exit codes) |
+| Content written to disk | `state.json` (ids, counters, per-model TTL learners, the rendered ≤300-char index), `audit.jsonl` (ids, token counts, decisions), `handoff/*.json|.md` (file paths, line ranges, commands, cwd, exit codes) |
 | Content in the audit log | no prompts, no file bodies, no command output, no tokens, no email |
 
 The handoff index *does* contain file paths and command lines — that is its purpose, it is what

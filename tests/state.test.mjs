@@ -5,8 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  arm, defaultState, disarm, getConversation, isArmed, loadState, normalizeState, pruneState, recordInjection,
-  saveState, setConfig, updateConversation, wasInjected,
+  arm, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
+  pruneState, recordInjection, saveState, setConfig, setLearner, updateConversation, wasInjected,
 } from '../src/state.mjs';
 
 function tmpDir() {
@@ -105,4 +105,34 @@ test('an unarmed state survives a round trip through disk', () => {
   arm(state);
   saveState(state, file);
   assert.equal(isArmed(loadState(file)), true);
+});
+
+test('TTL learners are per model and never bleed into each other', () => {
+  const state = defaultState();
+  setLearner(state, 'MODEL_PLACEHOLDER_CARBON', { warmGapMs: 90000, coldGapMs: null, samples: 1 });
+  setLearner(state, 'MODEL_PLACEHOLDER_M532 neon', { warmGapMs: 240000, coldGapMs: 420000, samples: 6 });
+
+  assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_CARBON').warmGapMs, 90000);
+  assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_M532 neon').warmGapMs, 240000);
+  assert.deepEqual(learnerFor(state, 'MODEL_PLACEHOLDER_UNKNOWN'), { warmGapMs: null, coldGapMs: null, samples: 0 });
+  assert.equal(listLearners(state).length, 2);
+});
+
+test('a pre-v1.1 global learner is still honoured as a fallback bucket', () => {
+  const state = normalizeState({ learner: { warmGapMs: 255000, coldGapMs: null, samples: 3 } });
+  assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_ANY').warmGapMs, 255000);
+
+  setLearner(state, 'MODEL_PLACEHOLDER_ANY', { warmGapMs: 120000, coldGapMs: null, samples: 1 });
+  assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_ANY').warmGapMs, 120000, 'a real bucket beats the legacy one');
+});
+
+test('learners survive a save/load cycle', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  const state = defaultState();
+  setLearner(state, 'MODEL_PLACEHOLDER_CARBON', { warmGapMs: 100000, coldGapMs: null, samples: 2 });
+  saveState(state, file);
+
+  const reloaded = loadState(file);
+  assert.equal(learnerFor(reloaded, 'MODEL_PLACEHOLDER_CARBON').warmGapMs, 100000);
 });
