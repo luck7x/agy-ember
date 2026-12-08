@@ -114,6 +114,11 @@ export function mergeConfig(base, patch) {
   return normalizeConfig({ ...normalizeConfig(base), ...(patch ?? {}) });
 }
 
+/**
+ * Only the keys the environment actually sets. Returning a full config here would silently
+ * override every file-based setting with its default — which is exactly how a `warm 30`
+ * turned back into `45` during development.
+ */
 export function configFromEnv(env = process.env) {
   const patch = {};
   if (env.EMBER_TARGET_WARM_MINUTES) patch.targetWarmMinutes = env.EMBER_TARGET_WARM_MINUTES;
@@ -121,5 +126,11 @@ export function configFromEnv(env = process.env) {
   if (env.EMBER_MIN_QUOTA_PERCENT) patch.minQuotaPercent = env.EMBER_MIN_QUOTA_PERCENT;
   if (env.EMBER_HOT_COMPACT === '0' || env.EMBER_HOT_COMPACT === 'false') patch.hotCompactEnabled = false;
   if (env.EMBER_HOT_COMPACT === '1' || env.EMBER_HOT_COMPACT === 'true') patch.hotCompactEnabled = true;
-  return normalizeConfig(patch);
+
+  const keys = Object.keys(patch);
+  if (!keys.length) return {};
+  const normalized = normalizeConfig(patch);
+  const out = {};
+  for (const key of keys) out[key] = normalized[key];
+  return out;
 }

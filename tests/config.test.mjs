@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { DEFAULTS, mergeConfig, normalizeConfig, parseMinutes } from '../src/config.mjs';
+import { DEFAULTS, configFromEnv, mergeConfig, normalizeConfig, parseMinutes } from '../src/config.mjs';
 
 test('defaults match the agreed policy', () => {
   assert.equal(DEFAULTS.targetWarmMinutes, 45);
@@ -52,4 +52,15 @@ test('mergeConfig re-validates the merged result', () => {
   assert.equal(merged.targetWarmMinutes, 12);
   assert.equal(merged.minQuotaPercent, 40);
   assert.equal(merged.warmMinTokens, DEFAULTS.warmMinTokens);
+});
+
+test('configFromEnv only reports what the environment actually sets', () => {
+  assert.deepEqual(configFromEnv({}), {}, 'an empty environment must not shadow the file config');
+  assert.deepEqual(configFromEnv({ EMBER_TARGET_WARM_MINUTES: '12' }), { targetWarmMinutes: 12 });
+  assert.deepEqual(configFromEnv({ EMBER_HOT_COMPACT: 'false' }), { hotCompactEnabled: false });
+
+  const fileConfig = normalizeConfig({ targetWarmMinutes: 30, minQuotaPercent: 40 });
+  const merged = mergeConfig(fileConfig, configFromEnv({ EMBER_TARGET_WARM_MINUTES: '12' }));
+  assert.equal(merged.targetWarmMinutes, 12, 'env wins where it is set');
+  assert.equal(merged.minQuotaPercent, 40, 'file config survives where env is silent');
 });
