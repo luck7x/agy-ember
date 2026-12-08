@@ -80,13 +80,27 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   return { action: 'ping', reason: 'keep_warm' };
 }
 
+/**
+ * Which conversation is "the one" right now.
+ *
+ * An explicit pin wins; otherwise the newest real user message wins. The old version locked onto
+ * `activeCascadeId` forever — bind once to an old conversation and the plugin would keep warming it
+ * even after the user moved to a different chat. `activeCascadeId` is now only an output of this
+ * function (and a fallback when no timestamps are usable), never an input.
+ */
 export function pickActive(state, summaries) {
   if (!summaries?.length) return null;
   const byId = new Map(summaries.map((summary) => [summary.cascadeId, summary]));
-  if (state.activeCascadeId && byId.has(state.activeCascadeId)) return byId.get(state.activeCascadeId);
-  const sorted = [...summaries].sort((a, b) => parseTime(b.lastUserInputTime) - parseTime(a.lastUserInputTime));
-  const chosen = sorted[0] ?? null;
-  return Number.isFinite(parseTime(chosen?.lastUserInputTime)) ? chosen : sorted[0] ?? null;
+
+  const pinned = state.pinnedCascadeId ? byId.get(state.pinnedCascadeId) : null;
+  if (pinned) return pinned;
+
+  const sorted = [...summaries].sort((a, b) => (parseTime(b.lastUserInputTime) ?? 0) - (parseTime(a.lastUserInputTime) ?? 0));
+  const newest = sorted[0] ?? null;
+  if (newest && Number.isFinite(parseTime(newest.lastUserInputTime))) return newest;
+
+  const fallback = state.activeCascadeId ? byId.get(state.activeCascadeId) : null;
+  return fallback ?? newest;
 }
 
 /** Attach = the one expensive read per conversation. Everything after that is tail reads. */

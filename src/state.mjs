@@ -27,6 +27,7 @@ export function defaultState(now = Date.now()) {
     // exists, and an unarmed ember does no LS work at all.
     armed: false,
     armedAt: null,
+    pinnedCascadeId: null,
     config: normalizeConfig(DEFAULTS),
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
     learners: {},

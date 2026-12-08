@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { CapsuleInjector } from '../src/inject.mjs';
+import { capsuleBuild, capsuleVersion } from '../src/capsule.mjs';
+
+const ASSET_VERSION = capsuleVersion();
+const ASSET_BUILD = capsuleBuild();
 
 const CHAT_TARGET = {
   id: 'page-1',
@@ -11,7 +15,7 @@ const CHAT_TARGET = {
   webSocketDebuggerUrl: 'ws://127.0.0.1:50709/devtools/page/page-1',
 };
 
-function fakeClient({ installed = false } = {}) {
+function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_BUILD } = {}) {
   const state = { installed };
   const calls = [];
   const listeners = new Map();
@@ -36,7 +40,10 @@ function fakeClient({ installed = false } = {}) {
           : 'apply';
       calls.push(['eval', kind, expression.slice(0, 40)]);
       if (kind === 'probe') {
-        return { value: { installed: state.installed, version: state.installed ? '1.1.0' : null, bridge: true }, exception: null };
+        return {
+          value: { installed: state.installed, version: state.installed ? version : null, build: state.installed ? build : null, bridge: true },
+          exception: null,
+        };
       }
       if (kind === 'install') state.installed = true;
       return { value: null, exception: null };
@@ -105,6 +112,30 @@ test('an already-installed capsule is not installed twice', async () => {
   const { injector } = makeInjector({ client });
   await injector.pump();
   assert.equal(client.calls.filter((call) => call[1] === 'install').length, 0, 'probe says installed → skip install');
+  injector.stop();
+});
+
+test('an old capsule in the page is hot-replaced on upgrade', async () => {
+  const client = fakeClient({ installed: true, build: 'deadbeef0000' });
+  const { injector } = makeInjector({ client });
+  await injector.pump();
+  assert.equal(client.calls.filter((call) => call[1] === 'install').length, 1, 'a stale build must be reinstalled');
+  injector.stop();
+});
+
+test('the same build is never reinstalled', async () => {
+  const client = fakeClient({ installed: true, build: ASSET_BUILD });
+  const { injector } = makeInjector({ client });
+  await injector.pump();
+  assert.equal(client.calls.filter((call) => call[1] === 'install').length, 0);
+  injector.stop();
+});
+
+test('a capsule that reports no build at all is treated as older', async () => {
+  const client = fakeClient({ installed: true, build: null });
+  const { injector } = makeInjector({ client });
+  await injector.pump();
+  assert.equal(client.calls.filter((call) => call[1] === 'install').length, 1);
   injector.stop();
 });
 

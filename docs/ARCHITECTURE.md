@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               201 offline tests
+tests/*.test.mjs               215 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -69,6 +69,11 @@ short-lived model drag a long-lived one down. The match runs against the model *
 **1d. The floor reads the model, not the plan.** `planStatus.availablePromptCredits` is a legacy
 Codeium placeholder on 2.0 (1% on an account at 63%), so the budget comes from the conversation
 model's `remainingFraction`, then the worst model, then the plan pair.
+
+**1e. The guarded conversation follows you.** `pickActive()` treats `pinnedCascadeId` as the only
+override and otherwise picks the newest `lastUserInputTime`; `activeCascadeId` is an output, never an
+input. (v1.1.1 — before that, binding once froze the choice forever.) `focus-conversation`
+(`{cascadeId, pin}`) is the explicit switch the capsule's 【切到本窗】 button calls.
 
 **2. Compact while hot, never after.** Compaction is a full-context model call. While the cache is
 alive it is almost all `cacheReadTokens`; after the window closes it is a full cold read, which

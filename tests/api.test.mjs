@@ -67,7 +67,7 @@ test('GET / serves the panel and it is self-contained', async () => {
   const res = await box.handler({ method: 'GET', path: '/' });
   assert.equal(res.status, 200);
   assert.match(res.contentType, /text\/html/);
-  assert.match(res.body, /agy-ember/);
+  assert.match(res.body, /Ember 缓存保温/);
   assert.match(res.body, /data-act="hibernate"/);
   assert.equal(/https?:\/\//.test(res.body.replace(/http:\/\/www\.w3\.org/g, '')), false, 'no external resources');
   box.cleanup();
@@ -117,7 +117,7 @@ test('config writes are clamped by the config module, not trusted raw', async ()
 
 test('every advertised action is reachable and safe', async () => {
   for (const action of ACTIONS) {
-    const box = sandbox(action === 'hibernate' ? {} : {});
+    const box = sandbox();
     const handler = createApi({
       readState: box.readState,
       readConfig: () => normalizeConfig(box.readState().config),
@@ -132,11 +132,32 @@ test('every advertised action is reachable and safe', async () => {
       panelHtml: renderPanelHtml,
       now: () => NOW,
     });
-    const res = await handler({ method: 'POST', path: '/api/action', body: { action } });
+    const payload = action === 'focus-conversation' ? { action, cascadeId: 'cid-1' } : { action };
+    const res = await handler({ method: 'POST', path: '/api/action', body: payload });
     assert.equal(res.status, 200, `action ${action} should succeed`);
     assert.equal(JSON.parse(res.body).ok, true, `action ${action}`);
     box.cleanup();
   }
+});
+
+test('focus-conversation switches and pins, and can unpin', async () => {
+  const box = sandbox();
+  const focus = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-other' } })).body);
+  assert.equal(focus.ok, true);
+  assert.equal(focus.result.pinned, true);
+
+  let state = loadState(box.file);
+  assert.equal(state.activeCascadeId, 'cid-other');
+  assert.equal(state.pinnedCascadeId, 'cid-other');
+
+  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-other', pin: false } });
+  state = loadState(box.file);
+  assert.equal(state.pinnedCascadeId, null, 'pin:false clears the lock but keeps the focus');
+  assert.equal(state.activeCascadeId, 'cid-other');
+
+  const missing = await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation' } });
+  assert.equal(missing.status, 400);
+  box.cleanup();
 });
 
 test('arm/off toggle the armed flag and the enabled config together', async () => {

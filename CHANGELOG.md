@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [1.1.1] — 2026-12-08
+
+Three fixes that came straight from a screenshot of the live window.
+
+### Fixed
+
+- **The guarded conversation was frozen on the first one ever seen.** `pickActive()` treated
+  `activeCascadeId` as an input, so once bound it never followed the user to another chat. It now
+  follows the newest real user message unless `pinnedCascadeId` is explicitly set, and a pin that
+  points at a deleted conversation falls back to the newest. New `focus-conversation` action (with
+  `pin: true|false`) plus a 【切到本窗】 button in both surfaces, which appears only when the page's
+  `/c/<uuid>` differs from the guarded conversation.
+- **The title was the conversation, not the plugin.** Both surfaces now lead with
+  【🔥 Ember 缓存保温】 and a Chinese status chip (保温中 / 对话中 / 趁热压缩 / 已冬眠 / 已熔断 /
+  待命中 / 已关闭), with the guarded conversation in its own card below, including a friendly
+  `当前 45K，满 120K 自动启动保温` hint when the context is still below the threshold.
+- **Internal enums leaked into the UI.** `modelText` is now the readable label only
+  (`Gemini 4 Neon (Low) · 周期 6.0分`); a missing label renders 未知模型 instead of
+  `MODEL_PLACEHOLDER_M534`.
+- **The quota number box was blank.** `paint()` only wrote `[data-cfg]` inputs and the mirror was
+  `[data-mirror]`; both quota controls are now `[data-cfg="minQuotaPercent"]` and stay in sync.
+
+### Changed
+
+- **The whole UI is Chinese**: 剩余保温 / 上下文 / 缓存命中 / 剩余额度, 已开启保温 / 重置计时 /
+  立即冬眠, 保温时长预算 (15分…90分), 起跳上下文门槛, 到期前趁热压缩, 最低额度保护线,
+  高级阈值设置, 断点与最近动态 — and the audit log reads like
+  `[续命] 命中 99% · 缓存 240K / 新增 2.4K`.
+- **Layout redone to kill horizontal scrolling**: the popup is 360 px, `overflow-x: hidden`,
+  `min-width: 0` on every flex/grid child, a thin dark-gold scrollbar, the warm budget on two rows
+  (label + 分钟 input, then a 5-column `repeat(5, minmax(0,1fr))` preset grid), and the native
+  checkbox replaced by an amber toggle switch.
+- **215 offline tests** (was 201).
+
 ## [1.1.0] — 2026-12-08
 
 Two visual surfaces, one view model.
@@ -29,7 +63,7 @@ Two visual surfaces, one view model.
   `POST /api/action`, whitelisted config keys, token-gated writes, 405/404 that mean something.
 - **`ember ui`** — live capsule health per chat page (`--json`), plus `--serve` for the panel.
 - `showCapsule` config key.
-- **201 offline tests** (was 141): the view model, the HTTP routes, the CDP client (against a fake
+- **215 offline tests** (was 141): the view model, the HTTP routes, the CDP client (against a fake
   socket), the injector state machine, the capsule asset's contracts and the panel's contents.
 
 ### Measured, then chosen

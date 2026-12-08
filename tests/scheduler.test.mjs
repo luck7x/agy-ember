@@ -192,13 +192,20 @@ test('recordPingObservation keeps each model in its own bucket', () => {
   assert.equal(neon.learner.samples, 1);
 });
 
-test('pickActive follows the explicit choice, else the newest input', () => {
+test('pickActive follows the newest message unless a pin says otherwise', () => {
   const summaries = listSummaries(cascades);
-  const explicit = pickActive({ activeCascadeId: 'cid-small' }, summaries);
-  assert.equal(explicit.cascadeId, 'cid-small');
 
-  const newest = pickActive({ activeCascadeId: null }, summaries);
-  assert.equal(newest.cascadeId, 'cid-running');
+  const newest = pickActive({}, summaries);
+  assert.equal(newest.cascadeId, 'cid-running', 'no pin → the most recent user message wins');
+
+  const pinned = pickActive({ pinnedCascadeId: 'cid-small' }, summaries);
+  assert.equal(pinned.cascadeId, 'cid-small', 'an explicit pin wins');
+
+  const stalePin = pickActive({ pinnedCascadeId: 'deleted', activeCascadeId: 'cid-fixture' }, summaries);
+  assert.equal(stalePin.cascadeId, 'cid-running', 'a pin to a gone conversation falls back to the newest');
+
+  const notLocked = pickActive({ activeCascadeId: 'cid-small' }, summaries);
+  assert.equal(notLocked.cascadeId, 'cid-running', 'activeCascadeId never locks the choice');
 
   assert.equal(pickActive({}, []), null);
 });

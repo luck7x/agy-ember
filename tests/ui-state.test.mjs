@@ -80,23 +80,52 @@ test('buildUiState serializes everything the two surfaces render', () => {
   const ui = buildUiState({ state: stateWith(), config, audit: [], now: NOW });
   assert.equal(ui.armed, true);
   assert.equal(ui.status, 'WARM');
-  assert.equal(ui.conversation.modelText, 'Gemini 4 Neon (Low) (MODEL_PLACEHOLDER_M534)');
+  assert.equal(ui.statusText, '保温中');
+  assert.equal(ui.conversation.modelText, 'Gemini 4 Neon (Low) · 周期 6.0分');
+  assert.equal(ui.conversation.modelLabel, 'Gemini 4 Neon (Low)');
   assert.equal(ui.conversation.contextText, '234K');
   assert.equal(ui.conversation.hitText, '98%');
   assert.equal(ui.conversation.budgetText, '36%');
   assert.equal(ui.conversation.remainingText, '42:00');
   assert.equal(ui.conversation.nextPingText, '03:00');
-  assert.equal(ui.conversation.ttlText, '6.0m');
+  assert.equal(ui.conversation.ttlText, '6.0分');
+  assert.equal(ui.conversation.gate.open, true);
   assert.equal(ui.config.targetWarmMinutes, 45);
   assert.equal(ui.config.showCapsule, true);
   assert.equal(ui.handoff.files, 6);
+  assert.match(ui.handoff.text, /^已存断点：6 个文件锚点/);
+  assert.equal(JSON.stringify(ui).includes('MODEL_PLACEHOLDER_'), false, 'no internal enum anywhere');
+});
+
+test('the model line never appends the enum, and a bare enum becomes 未知模型', () => {
+  const withLabel = buildUiState({ state: stateWith(), config, audit: [], now: NOW });
+  assert.equal(withLabel.conversation.modelText.includes('MODEL_PLACEHOLDER_'), false);
+  assert.equal(withLabel.conversation.modelText, 'Gemini 4 Neon (Low) · 周期 6.0分');
+
+  const noLabel = buildUiState({
+    state: stateWith({ modelLabel: null }),
+    config,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(noLabel.conversation.modelLabel, '未知模型');
+  assert.equal(noLabel.conversation.modelText.includes('MODEL_PLACEHOLDER_'), false);
+  assert.equal(noLabel.conversation.modelText.includes('M534'), false);
+});
+
+test('a small conversation gets a friendly gate hint instead of silence', () => {
+  const ui = buildUiState({ state: stateWith({ contextTokens: 45000 }), config, audit: [], now: NOW });
+  assert.equal(ui.conversation.gate.open, false);
+  assert.equal(ui.conversation.gate.hint, '当前 45K，满 120K 自动启动保温');
 });
 
 test('an empty state still produces a renderable payload', () => {
   const ui = buildUiState({ state: {}, config, audit: [], now: NOW });
   assert.equal(ui.status, 'OFF');
+  assert.equal(ui.statusText, '已关闭');
   assert.equal(ui.conversation, null);
-  assert.equal(ui.headline, 'no conversation tracked');
+  assert.equal(ui.headline, '暂无守护会话');
+  assert.equal(ui.handoff.text, '暂无冬眠断点');
   assert.deepEqual(ui.audit, []);
 });
 
@@ -108,15 +137,18 @@ test('learners are labelled and their TTL is the estimate, not the raw gap', () 
   assert.equal(ui.learners.length, 1);
   assert.equal(ui.learners[0].label, 'Gemini 4 Neon (Low)');
   assert.equal(ui.learners[0].ttlMs, 360000);
-  assert.equal(ui.learners[0].ttlText, '6.0m');
+  assert.equal(ui.learners[0].ttlText, '6.0分');
 });
 
-test('audit lines are summarized for humans', () => {
-  assert.match(summarizeAudit({ type: 'ping', hitRate: 0.98, usage: { inputTokens: '3724', cacheReadTokens: '237753' } }), /hit 98%/);
-  assert.match(summarizeAudit({ type: 'trip', reason: 'cache_miss', quotaPercent: 36.2 }), /cache_miss/);
-  assert.match(summarizeAudit({ type: 'settle', model: 'MODEL_PLACEHOLDER_M534', contextTokens: 234283 }), /234K/);
-  assert.equal(summarizeAudit({ type: 'weird', a: 1, b: 2 }), 'a=1 b=2');
+test('audit lines are translated and carry a Chinese label', () => {
+  assert.match(summarizeAudit({ type: 'ping', hitRate: 0.98, usage: { inputTokens: '3724', cacheReadTokens: '237753' } }), /^命中 98% · 缓存 238K \/ 新增 4K$/);
+  assert.match(summarizeAudit({ type: 'trip', reason: 'cache_miss', quotaPercent: 36.2 }), /剩余额度 36\.2% 低于保护线/);
+  assert.match(summarizeAudit({ type: 'settle', model: 'MODEL_PLACEHOLDER_M534', contextTokens: 234283 }), /^上下文 234K$/);
+  assert.match(summarizeAudit({ type: 'user_return', stepCount: 146 }), /恢复对话 · 第 146 步/);
+  assert.match(summarizeAudit({ type: 'hibernate', handoffFiles: 6 }), /已存断点 6 个文件锚点/);
+  assert.equal(summarizeAudit({ type: 'weird', a: 1 }), '');
   assert.equal(summarizeAudit(null), '');
+  assert.equal(summarizeAudit({ type: 'settle', contextTokens: 1 }).includes('MODEL'), false);
 });
 
 test('the UI payload keeps at most five audit rows', () => {

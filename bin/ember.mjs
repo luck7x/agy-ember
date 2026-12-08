@@ -131,12 +131,11 @@ function cmdStatus(flags) {
   for (const record of payload.conversations) {
     const title = record.title ? ` “${record.title}”` : '';
     out.push('', `${record.state.padEnd(15)} ${record.cascadeId}${title}`);
-    const modelText = record.modelLabel && record.modelLabel !== record.model
-      ? `${record.modelLabel} (${record.model})`
-      : (record.modelLabel ?? record.model ?? 'unknown');
+    // Never show the internal enum here either — the label is the only readable name.
+    const modelText = record.modelLabel ?? '未知模型';
     const hitText = record.lastHitRate === null || record.lastHitRate === undefined ? 'n/a' : `${(record.lastHitRate * 100).toFixed(0)}%`;
     const budgetText = record.budgetPercent === null || record.budgetPercent === undefined ? 'n/a' : `${record.budgetPercent.toFixed(1)}%`;
-    out.push(`  model    ${modelText}`);
+    out.push(`  model    ${modelText}${record.ttlMs ? ` · 周期 ${(record.ttlMs / 60000).toFixed(1)}分` : ''}`);
     out.push(`  context  ${record.contextTokens ?? '?'} tok · pings ${record.pings ?? 0} · hit ${hitText} · budget ${budgetText}`);
     if (record.windowEndsAt) out.push(`  window   ends ${record.windowEndsAt} · next ping ${record.nextPingAt ?? 'n/a'}`);
     if (record.tripReason) out.push(`  tripped  ${record.tripReason}`);

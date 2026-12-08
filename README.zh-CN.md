@@ -85,14 +85,16 @@ React 树、不改 `.lnk`。只在检测到 `DevToolsActivePort` 且存在聊天
 
 ```
 ● 42:13 │ 234K │ 98% │ 36%
-  WARM   窗口    上下文   命中   额度
+  剩余保温  上下文  缓存命中  剩余额度
 ```
 
-- 状态灯：WARM 琥珀呼吸 · ACTIVE 翠绿 · PREHEAT_COMPACT 炽橙 · HIBERNATING 冰蓝 · TRIPPED 警示红 · OFF 静默灰
+- 状态灯：保温中（琥珀呼吸）· 对话中（翠绿）· 趁热压缩（炽橙）· 已冬眠（冰蓝）· 已熔断（红）· 待命中/已关闭（灰）
 - 可拖到任意位置（坐标存 `localStorage`），点击原地展开配置浮窗，可折叠成迷你火苗圆点
 - 默认停靠输入框右上侧（`right:16px; bottom:104px`），避开 obsidian-prism 的底部居中 toast
   与 agy-powertools 的右上 aux pane
 - 四个数字每秒本地跳动，sidecar 每约 3 秒推送真实状态
+- 永远守护你**真正在用的那条对话**（最新用户发言）；若当前页面打开的不是被守护的对话，
+  会多出一个【切到本窗】按钮，一键切过去并锁定
 
 **原生面板**是同一份内容的 Aux Pane 视图（`has_web_ui: true`，
 `SIDECAR_UI_ENTRYPOINT_AUX_PANE`），由 sidecar 自己的端口提供。CDP 不可用、远程会话或加固构建
@@ -100,12 +102,17 @@ React 树、不改 `.lnk`。只在检测到 `DevToolsActivePort` 且存在聊天
 
 两个界面都提供：
 
-- 遥测：对话标题、真实模型名、学习到的 TTL、下次续命倒计时与进度条、ping 次数、熔断原因
-- 快捷操作：Armed 总开关、重置保温窗口、立即冬眠、解除熔断
-- 配置：`targetWarmMinutes`（15/30/45/60/90 快捷键 + 自由输入）、`warmMinTokens`（K）、
-  `hotCompactEnabled` + `hotCompactMinTokens`（K）、`minQuotaPercent` 滑块，以及高级项里的两个
-  阈值与胶囊开关——每次修改立刻写 `state.json`，调度器下一拍生效
-- 底部：最近一次断点锚点数 + 最近 5 条审计
+- 顶部【🔥 Ember 缓存保温】+ 中文状态标签，下方【守护会话】副卡显示对话标题、可读模型名与学到的
+  TTL（`Gemini 4 Neon (Low) · 周期 6.0分`），上下文不够时友好提示（`当前 45K，满 120K 自动启动保温`）
+- 遥测：剩余保温 / 上下文 / 缓存命中 / 剩余额度，下次续命倒计时与进度条，ping 次数
+- 操作：已开启保温 · 重置计时 · 立即冬眠；熔断时额外出现 `⚡ 已触发保护熔断 · 点击解除`
+- 配置：保温时长预算（15分/30分/45分/60分/90分 + 自由输入）、起跳上下文门槛（K）、
+  到期前趁热压缩（琥珀拨动开关 + K）、最低额度保护线（滑块 + 双向联动数字框）、
+  高级阈值设置（两个阈值 + 胶囊开关）——每次修改立刻写 `state.json`，调度器下一拍生效
+- 底部【断点与最近动态】：最近断点锚点数 + 最近 5 条已翻译的审计
+  （`[续命] 命中 99% · 缓存 240K / 新增 2.4K`）
+- 浮窗固定 360px 宽、`overflow-x: hidden`、所有 flex/grid 子项 `min-width: 0`、极细暗金滚动条：
+  结构上就不可能出现横向滚动
 
 ### 为什么用 CDP 绑定而不是 HTTP
 
@@ -187,7 +194,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 201 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 215 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

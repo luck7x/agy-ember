@@ -92,19 +92,21 @@ Two surfaces, one view model (`src/ui-state.mjs`), so they can never disagree.
 `attachShadow({mode:'open'})` root and nothing else. No global stylesheet, no host class names, no
 React tree edits, no `.lnk` changes. It appears only when `DevToolsActivePort` exists and a chat
 page is present, and it re-mounts itself after a reload (`Page.addScriptToEvaluateOnNewDocument`).
+The interface itself is Chinese, because that is the language of the app it lives in.
 
 ```
 ● 42:13 │ 234K │ 98% │ 36%
-  WARM   window  context  hit  budget
+  剩余保温  上下文  缓存命中  剩余额度
 ```
 
-- status dot: WARM breathing amber · ACTIVE green · PREHEAT_COMPACT orange · HIBERNATING ice blue ·
-  TRIPPED red · OFF grey
-- drag it anywhere (position persisted in `localStorage`), click to open the panel, collapse to a
-  mini flame dot
+- status dot: 保温中 (breathing amber) · 对话中 (green) · 趁热压缩 (orange) · 已冬眠 (ice blue) ·
+  已熔断 (red) · 待命中 / 已关闭 (grey)
+- drag it anywhere (position persisted in `localStorage`), click to open, collapse to a mini flame dot
 - default dock is bottom-right above the composer (`right:16px; bottom:104px`), which is free of
   obsidian-prism's bottom-centre toast and of agy-powertools' top-right aux pane
 - the four numbers tick locally once a second; the sidecar pushes real state every ~3 s
+- it always guards the conversation you are actually using (newest user message), and shows a
+  【切到本窗】 button when the page you are looking at is not the one being guarded
 
 **The panel** is the same thing as a native Aux Pane view (`has_web_ui: true`,
 `SIDECAR_UI_ENTRYPOINT_AUX_PANE`), served from the sidecar's own port. It works with CDP disabled,
@@ -112,14 +114,19 @@ over a remote session, or in a hardened build.
 
 Both surfaces expose:
 
-- telemetry: conversation title, real model name, learned TTL, next-ping countdown + progress,
-  ping count, trip reason
-- actions: Armed ON/OFF, Reset window, Hibernate now, Clear trip
-- config: `targetWarmMinutes` (15/30/45/60/90 presets + free input), `warmMinTokens` in K,
-  `hotCompactEnabled` + `hotCompactMinTokens` in K, `minQuotaPercent` slider, and an advanced
-  section for the two thresholds and the capsule on/off switch — every change is written to
-  `state.json` immediately and picked up by the scheduler on its next tick
-- footer: last handoff anchor count and the last five audit lines
+- header 【🔥 Ember 缓存保温】 with a Chinese status chip, and a separate 守护会话 card with the
+  conversation title, the readable model name and its learned TTL (`Gemini 4 Neon (Low) · 周期 6.0分`),
+  plus a friendly hint when the context is still too small (`当前 45K，满 120K 自动启动保温`)
+- telemetry: 剩余保温 / 上下文 / 缓存命中 / 剩余额度, next-ping countdown + progress, ping count
+- actions: 已开启保温 · 重置计时 · 立即冬眠, and a trip bar (⚡ 已触发保护熔断 · 点击解除) that only
+  appears when a breaker has actually fired
+- config: 保温时长预算 (15分/30分/45分/60分/90分 + free input), 起跳上下文门槛 (K),
+  到期前趁热压缩 (amber toggle + K), 最低额度保护线 (slider + synced number), and 高级阈值设置 for
+  the two thresholds and the capsule switch — every change is written to `state.json` immediately
+- footer 断点与最近动态: the last handoff anchor count and the last five audit lines, translated
+  (`[续命] 命中 99% · 缓存 240K / 新增 2.4K`)
+- the popup is 360 px wide with `overflow-x: hidden`, `min-width: 0` on every flex/grid child and a
+  thin dark-gold scrollbar: there is no horizontal scrolling, by construction
 
 ### Why a CDP binding instead of HTTP
 
@@ -203,7 +210,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 201 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 215 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

@@ -16,7 +16,7 @@ import { arm, disarm, getConversation, listConversations, saveState, setConfig }
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -31,7 +31,7 @@ export const WRITABLE_CONFIG = new Set([
   'enabled',
 ]);
 
-export const ACTIONS = new Set(['arm', 'off', 'reset-window', 'hibernate', 'clear-trip']);
+export const ACTIONS = new Set(['arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation']);
 
 /** path → the method it answers, so a wrong method is a 405 rather than a 404. */
 export const KNOWN_ROUTES = {
@@ -148,7 +148,12 @@ export function createApi(ctx = {}) {
       if (!ACTIONS.has(action)) return json(400, { ok: false, error: `unknown action: ${action || '(empty)'}` });
       if (!ctx.act) return json(501, { ok: false, error: 'actions are not wired in this context' });
 
-      const result = await ctx.act(action, body?.payload ?? {});
+      // Accept both `{action, cascadeId}` and `{action, payload:{cascadeId}}`.
+      const payload = body?.payload && typeof body.payload === 'object'
+        ? { ...body.payload }
+        : Object.fromEntries(Object.entries(body ?? {}).filter(([key]) => key !== 'action'));
+
+      const result = await ctx.act(action, payload);
       return json(result?.ok === false ? 400 : 200, { ok: result?.ok !== false, action, result, state: snapshot() });
     }
 
@@ -219,6 +224,17 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         record.state = 'HIBERNATING';
         persist(state);
         return { ok: true, hibernating: true };
+
+      case 'focus-conversation': {
+        const target = typeof payload.cascadeId === 'string' ? payload.cascadeId.trim() : '';
+        if (!target) return { ok: false, error: '需要 cascadeId' };
+        // `pin: false` switches to that conversation but keeps following the newest message.
+        const pin = payload.pin !== false;
+        state.activeCascadeId = target;
+        state.pinnedCascadeId = pin ? target : null;
+        persist(state);
+        return { ok: true, cascadeId: target, pinned: pin };
+      }
 
       default:
         log('warn', 'unknown action', { action });

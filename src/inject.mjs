@@ -13,7 +13,7 @@
  */
 
 import { CdpClient, listTargets, pickChatTargets, readActivePort } from './cdp.mjs';
-import { BINDING_NAME, buildApplyScript, buildCapsuleScript, buildProbeScript, buildReloadScript } from './capsule.mjs';
+import { BINDING_NAME, buildApplyScript, buildCapsuleScript, buildProbeScript, buildReloadScript, capsuleBuild, capsuleVersion } from './capsule.mjs';
 
 export class CapsuleInjector {
   constructor({
@@ -25,6 +25,8 @@ export class CapsuleInjector {
     connect = (url) => new CdpClient(url).connect(),
     readPort = readActivePort,
     listTargetsImpl = listTargets,
+    expectedVersion = capsuleVersion(),
+    expectedBuild = capsuleBuild(),
     now = () => Date.now(),
   } = {}) {
     this.log = log;
@@ -35,6 +37,8 @@ export class CapsuleInjector {
     this.connect = connect;
     this.readPort = readPort;
     this.listTargetsImpl = listTargetsImpl;
+    this.expectedVersion = expectedVersion;
+    this.expectedBuild = expectedBuild;
     this.now = now;
 
     this.clients = new Map(); // targetId → {client, pushed, installed, lastErrorAt, lastError}
@@ -175,7 +179,12 @@ export class CapsuleInjector {
     const probe = await entry.client.evaluate(buildProbeScript());
     const health = probe?.value ?? null;
 
-    if (!health?.installed) {
+    // A plugin upgrade must hot-replace the page capsule. The build hash catches every edit,
+    // including a fix that does not change the version string — and a capsule that reports no
+    // build at all is by definition older than this asset.
+    const stale = Boolean(health?.installed) && Boolean(this.expectedBuild) && health.build !== this.expectedBuild;
+
+    if (!health?.installed || stale) {
       const installed = await entry.client.evaluate(buildCapsuleScript(state));
       if (installed.exception) throw new Error(`capsule install failed: ${installed.exception}`);
       await entry.client
@@ -183,7 +192,12 @@ export class CapsuleInjector {
         .catch(() => {});
       entry.installed = true;
       entry.pushed = JSON.stringify(state);
-      this.log('info', 'capsule installed', { targetId: target.id, url: String(target.url).slice(0, 80) });
+      this.log('info', stale ? 'capsule upgraded' : 'capsule installed', {
+        targetId: target.id,
+        from: health?.version ?? null,
+        build: this.expectedBuild,
+        url: String(target.url).slice(0, 80),
+      });
       return;
     }
 
