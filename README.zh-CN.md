@@ -1,0 +1,144 @@
+# agy-ember
+
+**按时间预算给 Antigravity 对话的 KV 缓存保温，趁缓存还热时压缩，冬眠前落盘一份无损的
+文件/命令断点索引。**
+
+一个 Node sidecar + 一个 20 行的生命周期 hook。不用 CDP、不碰 DOM、不注入 CSS、不开 MCP、
+不做 Web UI，**普通一轮对话给 system prompt 增加 0 字节**。
+
+```
+ember status        # 谁在保温、谁在冬眠、谁被熔断
+ember warm 45       # 唯一需要你设的数字：时间预算（分钟）
+```
+
+---
+
+## 为什么做这个
+
+长对话每轮都要把整个前缀重新发给模型。服务商缓存这个前缀，所以 30 秒前说过的对话比 1 小时前
+说过的便宜一个数量级。两件事会毁掉它：
+
+1. 你离开的时候缓存过期了，下一句话付一次全量冷读；
+2. 压缩发生在缓存死掉**之后**，于是压缩本身又付一次全量冷读。
+
+agy-ember 用时钟而不是次数来修这两件事：在缓存窗口内追加一条极短消息、读真实 token 用量、再把
+它回滚。等预算窗口快结束时，趁缓存**还热**就压缩，然后写断点索引、进入休眠。
+
+## 它明确不做的事
+
+| 不做 | 原因 |
+| :-- | :-- |
+| DOM / CSS / 渲染层注入 | 需要 CDP，与其它插件抢资源，每次 UI 更新都可能失效 |
+| MCP server | 会给每个请求增加工具定义——正是本项目要省掉的那部分开销 |
+| `has_web_ui: true` / iframe | 占掉别的插件要用的 aux pane；`ember status` 够用 |
+| 改 `~/.gemini/config/config.json` | 启用插件是用户在 UI 里的动作 |
+| 你正在打字时 ping | 对话处于 `RUNNING`，ping 会和模型抢同一轮 |
+| 窗口关闭后压缩 | 缓存已死，压缩比不压缩更贵 |
+| 多账号 / SSH / 代理 / i18n / 记忆 / 子代理 | 与缓存经济学无关 |
+
+## 工作原理
+
+```
+        ┌─────────────────────────── 同一时间只保温一个对话 ───────────────────────────────┐
+        │                                                                                  │
+  ACTIVE ──你停止输入且 ctx ≥ 120k──▶ WARM ──每 ttl×0.85──▶ ping ─▶ revert ──▶ WARM
+        │                              │                                               │
+        │                              └── 窗口最后 15% ──▶ PREHEAT_COMPACT ──▶ HIBERNATING
+        │                                   （ctx ≥ 180k 且缓存仍热）                     │
+        └── 熔断 ──▶ TRIPPED   （清除前不再花钱）                                          │
+                                                                                          ▼
+                                                                  handoff/<cid>.json + .md
+                                                                  一次性 systemMessage
+```
+
+1. **廉价观测**：`GetAllCascadeTrajectories` 全库约 5 KB，带 `stepCount`/`status`/
+   `lastUserInputTime`。完整 trajectory（132 步约 1.6 MB）只在"接入对话"时读一次，绝不进循环。
+2. **ping**：追加一条固定短句（`Reply OK only. Do not call any tools.`），并带上该对话自己的
+   `cascadeConfig`。只在尾部追加，不可能让前缀失效。
+3. **回滚**：`RevertToCascadeStep` 回到 ping 前的步号，再核对 `stepCount`。回滚失败是卫生问题、
+   不是缓存问题，所以重试 2 次后记 `dirtyTail` 收工，不升级处理。
+4. **读用量**：`GetCascadeTrajectorySteps` 只取尾部（约 6 KB），拿
+   `metadata.modelUsage` 的 `inputTokens` / `cacheReadTokens`——ping 的真实成本。
+5. **熔断**：三档从硬到软——月度额度地板（25%）、单次边际成本（占剩余额度 0.2%）、缓存命中率
+   （<50%）。额度差值只在间隔 25 秒的两次读数一致时才采信。
+6. **压缩**：这个版本没有 `CompactConversation` RPC，唯一路径是系统 slash command，按输入框
+   的原始形状发送。成功必须有 `CHECKPOINT` 步骤——否则如实报失败，绝不盲目重试。
+7. **断点索引**：`VIEW_FILE` / `RUN_COMMAND` / 编辑步骤里带路径、行号、cwd、退出码，渲染成
+   ≤300 字的 `systemMessage`，通过 `PreInvocation` hook **只注入一次**，另附一条只有你能看到的
+   `metadata.user_markdown`。
+
+## 安装
+
+```bash
+node bin/ember.mjs install          # 部署到 ~/.gemini/config/plugins/agy-ember
+```
+
+然后在 Antigravity → Plugins 里启用 **agy-ember**，并手动武装一次：
+
+```bash
+node bin/ember.mjs warm 45          # 武装 ember 并设置时间预算
+```
+
+**装好不等于武装。** 插件目录一存在，Antigravity 就会把 sidecar 拉起来，所以未武装的 ember 完全
+不碰 language server——它只是空转并打一行日志提醒你去武装。你不开口，它不花一分额度。
+`ember off` 会重新解除武装。
+
+本项目永不修改 `config.json`。
+
+环境要求：Node ≥ 22、Antigravity 2.38.0（`docs/PROTOCOL.md` 里每条契约都是这个版本实测的）。
+零运行时依赖。
+
+## 命令行
+
+```
+ember status [--json]                 谁在保温 / 冬眠 / 被熔断
+ember warm [分钟] [--conversation]     设置时间预算并重新武装窗口
+ember hibernate [--conversation]      立即停止并写断点索引
+ember handoff [id] [--refresh]        打印或重新生成断点索引
+ember daemon [--once]                 在当前终端跑调度器
+ember on | off                        开启 / 关闭全部付费动作
+ember config [key=value ...]          查看或修改配置
+ember clear-trip                      解除熔断
+ember audit [-n 20]                   最近的付费动作（只有 id 和数字）
+ember install [--dry-run]             部署插件
+```
+
+sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会重复花钱。
+
+## 配置
+
+| 键 | 默认 | 含义 |
+| :-- | :-- | :-- |
+| `targetWarmMinutes` | `45` | 保温的额度预算上限，不是承诺 |
+| `warmMinTokens` | `120000` | 比这更小的对话不值得保温 |
+| `hotCompactEnabled` | `true` | 在窗口末段趁热压缩 |
+| `hotCompactMinTokens` | `180000` | 且上下文达到这个规模才压缩 |
+| `maxConcurrentSessions` | `1` | 同一时间只保温一个对话 |
+| `minQuotaPercent` | `25` | 月度地板，低于它一律不 ping |
+| `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
+| `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
+| `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
+
+`EMBER_LOG_LEVEL=silent|error|warn|info|debug` 控制 stderr。所有日志走 stderr，stdout 留给
+hook 和 CLI。
+
+## 自己验证
+
+```bash
+node --test "tests/*.test.mjs"     # 115 个离线单测，不联网、不花额度
+node bin/probe-ls.mjs              # 对本机 language server 的契约自检
+node bin/ember.mjs status          # 调度器此刻的判断
+node scripts/check-upstream.mjs    # 同行项目有没有学到新东西
+```
+
+Antigravity 升级后第一个该跑的是 `bin/probe-ls.mjs`：只读，按条列出 ember 依赖的每个契约。
+`--write <对话ID>` 会真的走一次 ping+revert，因为要花额度，默认不跑。
+
+## 隐私
+
+任何内容都不离开本机。插件只访问 `localhost`，每次 ping 只发一句固定文本，审计日志只记 id、
+token 数和决策，不记 prompt、文件正文或命令输出。细节见 `docs/SAFETY.md`。
+
+## 许可证
+
+MIT。借鉴同行的思路与阈值在 `NOTICE` 里逐文件标注。

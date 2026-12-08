@@ -1,0 +1,39 @@
+{
+  "generatedAt": "2026-12-08",
+  "upstream": {
+    "repo": "wangbingnan136/agy-max",
+    "ref": "main",
+    "license": "MIT",
+    "note": "Hashes are computed over LF-normalised text, so a checkout that converted CRLF still compares clean. Signatures are identifiers that were actually present on 2026-12-08, not guesses. Peers drift; the language server is the authority."
+  },
+  "files": [
+    {
+      "path": "lib/cache.mjs",
+      "bytes": 31724,
+      "sha256": "f9ab79960e55ddf9ecdcfe04ef6df989d34d3f322327b8c637adb13a6a0b5049",
+      "signatures": ["snapDownToSafeTier", "verifyKeepAlivePingResult", "keepAlivePool", "evaluateCacheKeepAliveState"],
+      "keywords": ["cacheReadTokens", "expiring", "ttl"]
+    },
+    {
+      "path": "lib/quota.mjs",
+      "bytes": 31029,
+      "sha256": "7542519f6ce0c6be39b17fc6ff53c7966a230bc71bbf4bbe2ebcbc41fd501b90",
+      "signatures": ["remainingFraction", "settled"],
+      "keywords": ["cacheReadTokens", "remainingFraction", "settled", "ttl"]
+    },
+    {
+      "path": "lib/lifecycle.mjs",
+      "bytes": 22384,
+      "sha256": "ce9852bcd50aee162516d95925fc1827eb02033702c6de35df34500d3453d6d6",
+      "signatures": ["deploy"],
+      "keywords": ["deploy"]
+    },
+    {
+      "path": "lib/priority.mjs",
+      "bytes": 3894,
+      "sha256": "9a8447cced60a39a47406af346ef625b83f046cf376ef65b11b08eb9a7b1a86b",
+      "signatures": ["priority"],
+      "keywords": ["priority"]
+    }
+  ]
+}

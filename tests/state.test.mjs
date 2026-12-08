@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  arm, defaultState, disarm, getConversation, isArmed, loadState, normalizeState, pruneState, recordInjection,
+  saveState, setConfig, updateConversation, wasInjected,
+} from '../src/state.mjs';
+
+function tmpDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ember-state-'));
+}
+
+test('a missing state file yields defaults instead of throwing', () => {
+  const file = path.join(tmpDir(), 'state.json');
+  const state = loadState(file);
+  assert.equal(state.version, 1);
+  assert.equal(state.config.targetWarmMinutes, 45);
+  assert.deepEqual(state.conversations, {});
+});
+
+test('saveState writes atomically and leaves no temp files behind', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  const state = defaultState();
+  getConversation(state, 'cid-a');
+  saveState(state, file);
+
+  const names = fs.readdirSync(dir);
+  assert.deepEqual(names, ['state.json']);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).conversations['cid-a'].cascadeId, 'cid-a');
+});
+
+test('loadState repairs a corrupt file', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{ not json');
+  const state = loadState(file);
+  assert.equal(state.version, 1);
+});
+
+test('normalizeState re-validates the config it finds on disk', () => {
+  const state = normalizeState({ config: { targetWarmMinutes: '9999', hotCompactEnabled: false } });
+  assert.equal(state.config.targetWarmMinutes, 1440);
+  assert.equal(state.config.hotCompactEnabled, false);
+  assert.equal(state.config.warmMinTokens, 120000);
+});
+
+test('injection is recorded exactly once', () => {
+  const state = defaultState();
+  getConversation(state, 'cid-a');
+  assert.equal(wasInjected(state, 'cid-a'), false);
+  assert.equal(recordInjection(state, 'cid-a', 7), true);
+  assert.equal(recordInjection(state, 'cid-a', 9), false);
+  assert.equal(wasInjected(state, 'cid-a'), true);
+  assert.equal(state.conversations['cid-a'].injectedAtStepIndex, 7);
+});
+
+test('updateConversation creates the record on demand', () => {
+  const state = defaultState();
+  const record = updateConversation(state, 'cid-new', { model: 'MODEL_PLACEHOLDER_M532' });
+  assert.equal(record.model, 'MODEL_PLACEHOLDER_M532');
+  assert.ok(record.lastSeenAt);
+});
+
+test('pruneState forgets conversations nobody touched', () => {
+  const now = Date.UTC(2026, 11, 8);
+  const state = defaultState(now);
+  getConversation(state, 'old', now - 40 * 86400000);
+  getConversation(state, 'fresh', now);
+  state.conversations.old.lastSeenAt = new Date(now - 40 * 86400000).toISOString();
+  state.conversations.fresh.lastSeenAt = new Date(now).toISOString();
+
+  assert.equal(pruneState(state, { now, maxAgeDays: 14 }), 1);
+  assert.equal(Boolean(state.conversations.old), false);
+  assert.equal(Boolean(state.conversations.fresh), true);
+});
+
+test('setConfig clamps through the config module', () => {
+  const state = defaultState();
+  const config = setConfig(state, { minQuotaPercent: '500', hotCompactEnabled: false });
+  assert.equal(config.minQuotaPercent, 100);
+  assert.equal(config.hotCompactEnabled, false);
+});
+
+test('a fresh state is unarmed, and arming is explicit', () => {
+  const now = Date.UTC(2026, 11, 8);
+  const state = defaultState(now);
+  assert.equal(isArmed(state), false, 'installing must not start spending');
+
+  arm(state, now);
+  assert.equal(isArmed(state), true);
+  assert.equal(state.armedAt, new Date(now).toISOString());
+
+  disarm(state);
+  assert.equal(isArmed(state), false);
+});
+
+test('an unarmed state survives a round trip through disk', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  const state = defaultState();
+  arm(state);
+  saveState(state, file);
+  assert.equal(isArmed(loadState(file)), true);
+});

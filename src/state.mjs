@@ -1,0 +1,157 @@
+/**
+ * One JSON file holds everything that must survive a restart:
+ * the config overrides, the TTL learner, per-conversation windows, the handoff
+ * pointer, and — most importantly — the "systemMessage was already injected here"
+ * ledger. Injection happens exactly once per conversation; a second injection would
+ * rewrite the cache prefix and defeat the whole plugin.
+ *
+ * All writes go through paths.writeJsonAtomic (tmp file + rename), so a crash can
+ * never leave a truncated state.json behind.
+ */
+
+import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
+import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
+
+export const STATE_VERSION = 1;
+
+export function defaultState(now = Date.now()) {
+  return {
+    version: STATE_VERSION,
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+    // Nothing spends money until a human arms it. Installing a plugin must never be
+    // enough on its own: Antigravity launches the sidecar the moment the directory
+    // exists, and an unarmed ember does no LS work at all.
+    armed: false,
+    armedAt: null,
+    config: normalizeConfig(DEFAULTS),
+    learner: { warmGapMs: null, coldGapMs: null, samples: 0 },
+    activeCascadeId: null,
+    conversations: {},
+  };
+}
+
+export function normalizeState(raw, now = Date.now()) {
+  const base = defaultState(now);
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    ...base,
+    ...raw,
+    version: STATE_VERSION,
+    config: mergeConfig(base.config, raw.config ?? {}),
+    learner: { ...base.learner, ...(raw.learner ?? {}) },
+    conversations: { ...(raw.conversations ?? {}) },
+  };
+}
+
+export function loadState(file = statePath(), now = Date.now()) {
+  return normalizeState(readJson(file, null), now);
+}
+
+export function saveState(state, file = statePath(), now = Date.now()) {
+  state.updatedAt = new Date(now).toISOString();
+  writeJsonAtomic(file, state);
+  return state;
+}
+
+export function getConversation(state, cascadeId, now = Date.now()) {
+  const existing = state.conversations[cascadeId];
+  if (existing) return existing;
+  const created = {
+    cascadeId,
+    title: '',
+    model: null,
+    status: null,
+    attachedAt: new Date(now).toISOString(),
+    lastSeenAt: new Date(now).toISOString(),
+    lastUserInputStepIndex: null,
+    lastUserInputTime: null,
+    stepCount: 0,
+    generatorCount: 0,
+    contextTokens: null,
+    maxContextTokens: null,
+    windowEndsAt: null,
+    expiringAt: null,
+    pingIntervalMs: null,
+    ttlMs: null,
+    nextPingAt: null,
+    pings: 0,
+    lastPingAt: null,
+    lastGapMs: null,
+    state: 'ACTIVE',
+    tripReason: null,
+    dirtyTail: 0,
+    handoffAt: null,
+    handoffFiles: 0,
+    compactAt: null,
+    injectedAtStepIndex: null,
+    injectedAt: null,
+  };
+  state.conversations[cascadeId] = created;
+  return created;
+}
+
+export function updateConversation(state, cascadeId, patch, now = Date.now()) {
+  const record = getConversation(state, cascadeId, now);
+  Object.assign(record, patch, { lastSeenAt: new Date(now).toISOString() });
+  return record;
+}
+
+/** Returns true when this call is the one that recorded the injection. */
+export function recordInjection(state, cascadeId, stepIndex, now = Date.now()) {
+  const record = getConversation(state, cascadeId, now);
+  if (record.injectedAtStepIndex !== null && record.injectedAtStepIndex !== undefined) return false;
+  record.injectedAtStepIndex = stepIndex ?? 0;
+  record.injectedAt = new Date(now).toISOString();
+  return true;
+}
+
+export function wasInjected(state, cascadeId) {
+  const record = state.conversations?.[cascadeId];
+  return Boolean(record) && record.injectedAtStepIndex !== null && record.injectedAtStepIndex !== undefined;
+}
+
+export function setConfig(state, patch) {
+  state.config = mergeConfig(state.config, patch);
+  return state.config;
+}
+
+export function setActive(state, cascadeId) {
+  state.activeCascadeId = cascadeId;
+  return state;
+}
+
+/** Arming is the explicit human "yes, you may spend my quota" signal. */
+export function arm(state, now = Date.now()) {
+  state.armed = true;
+  state.armedAt = new Date(now).toISOString();
+  return state;
+}
+
+export function disarm(state) {
+  state.armed = false;
+  return state;
+}
+
+export function isArmed(state) {
+  return state?.armed === true;
+}
+
+/** Drop conversations that have not been seen for `maxAgeDays`. */
+export function pruneState(state, { now = Date.now(), maxAgeDays = DEFAULTS.stateMaxAgeDays } = {}) {
+  const cutoff = now - maxAgeDays * 86400000;
+  let removed = 0;
+  for (const [cascadeId, record] of Object.entries(state.conversations ?? {})) {
+    const seen = Date.parse(record?.lastSeenAt ?? record?.attachedAt ?? '');
+    if (Number.isFinite(seen) && seen < cutoff) {
+      delete state.conversations[cascadeId];
+      removed += 1;
+    }
+  }
+  if (state.activeCascadeId && !state.conversations[state.activeCascadeId]) state.activeCascadeId = null;
+  return removed;
+}
+
+export function listConversations(state) {
+  return Object.values(state.conversations ?? {});
+}

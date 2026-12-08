@@ -1,0 +1,72 @@
+NOTICE
+======
+
+agy-ember
+Copyright (c) 2026 luck7x
+Licensed under the MIT License (see LICENSE).
+
+This product studies the observable behaviour of the Antigravity language
+server and re-implements a small, deliberately narrow slice of cache-warming
+logic. It contains no third-party source code copied verbatim, but several
+ideas, thresholds and naming choices were derived from the projects below.
+Their licenses and copyright notices are reproduced here as an
+acknowledgement of that debt.
+
+
+1. agy-max  —  https://github.com/wangbingnan136/agy-max
+   License: MIT
+   Copyright (c) 2026 WhiteBr1ck
+   Copyright (c) 2026 agy-fast contributors (bundled lib/vendor/agy-fast)
+   Copyright (c) 2026 wangbingnan136
+
+   Ideas taken (re-implemented from scratch, no verbatim copying):
+
+   - `lib/cache.mjs` (TTL learning, warm/cold gap bucketing, safe-tier
+     snapping)  →  our `src/ttl.mjs`.
+     We kept the *shape* of the estimator (measure the gap between a cache
+     hit and the next cache miss, then snap the ping interval down to a safe
+     tier below the measured TTL) and dropped the 30 KB of surrounding
+     platform-specific machinery.
+
+   - `lib/cache.mjs` (`verifyKeepAlivePingResult`: a keep-alive ping only
+     counts if the response reports cached input tokens)  →  our tier-3
+     `cacheHitRate` breaker in `src/guard.mjs`.
+
+   - `lib/quota.mjs` (the observation that `remainingFraction` settles with a
+     delay, so a breaker must evaluate against a *settled* checkpoint instead
+     of a value read immediately after the request)  →  our delayed,
+     double-confirmed marginal-cost breaker in `src/guard.mjs` and
+     `src/quota.mjs`.
+
+   - `lib/native-client.js` (`revertToIndex` bookkeeping: record
+     `lastStepIndex` before a keep-alive ping and revert afterwards so no
+     dirty tail is left behind)  →  our `src/ping.mjs`.
+
+   - The warm/cold state machine vocabulary (`deploy` / `expiring`)  →
+     our `WARM` / `PREHEAT_COMPACT` / `HIBERNATING` / `TRIPPED` states in
+     `src/scheduler.mjs`.
+
+   Explicitly NOT taken from agy-max:
+
+   - DOM / CSS injection, `native-*.js` renderer patches, `installRequestOverrides`,
+     `configureRequest`, prefix-lock tail injection.
+   - Multi-account handling, SSH remoting, proxy support, i18n, long-paste and
+     image-compression helpers, memory/goal/subagent features.
+   - The bundled `lib/vendor/agy-fast` code.
+
+   agy-ember talks to the language server over its local Connect/JSON endpoint
+   only; it never opens a CDP session and never touches a renderer.
+
+
+2. Antigravity (Google)  —  proprietary application
+   The local Connect RPC surface
+   (`exa.language_server_pb.LanguageServerService/*`), the `sidecar_sdk`
+   contract and the lifecycle-hook contract (`hooks.json`) are the documented
+   or observed integration points of the Antigravity application. No
+   Antigravity code is redistributed here. `docs/PROTOCOL.md` records only
+   first-hand observed request/response shapes.
+
+
+3. Node.js  —  https://nodejs.org
+   Runtime only; no source is bundled. agy-ember has zero runtime
+   dependencies and uses only the Node standard library.

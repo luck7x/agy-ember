@@ -1,0 +1,13 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "EMBER_SIDECAR": "1"
+  },
+  "restart_policy": "always",
+  "display_name": "Ember",
+  "description": "Time-budgeted KV-cache warming, hot compaction and lossless handoff for Antigravity conversations. Headless: control it from the `ember` CLI.",
+  "has_web_ui": false
+}

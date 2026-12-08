@@ -1,0 +1,28 @@
+{
+  "note": "Trimmed copy of a real GetSlashCommands response (27 commands → 3). Field shapes are exact.",
+  "commands": [
+    {
+      "info": {
+        "name": "goal",
+        "modelFacingText": "The user has marked this task with /goal.",
+        "type": "SLASH_COMMAND_TYPE_SYSTEM",
+        "icon": "flag"
+      }
+    },
+    {
+      "info": {
+        "name": "compact",
+        "type": "SLASH_COMMAND_TYPE_SYSTEM",
+        "icon": "collapse_all"
+      }
+    },
+    {
+      "info": {
+        "name": "writing-skills",
+        "modelFacingText": "<SKILL>The user requested you read and use the \"writing-skills\" skill.",
+        "type": "SLASH_COMMAND_TYPE_SKILL",
+        "icon": "lightbulb"
+      }
+    }
+  ]
+}

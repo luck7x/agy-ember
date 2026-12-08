@@ -1,0 +1,120 @@
+# Architecture
+
+## Shape
+
+```
+plugin.json                    no skills, no rules, no mcp_config
+hooks.json                     exactly one PreInvocation handler
+sidecars/ember/sidecar.json    has_web_ui: false, restart_policy: always
+sidecars/ember/main.mjs        ~130 lines: handshake → connect → runDaemon, never throws
+hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
+bin/ember.mjs                  CLI
+bin/probe-ls.mjs               live contract self-check
+src/*.mjs                      19 modules, pure logic separated from I/O
+tests/*.test.mjs               115 offline tests
+```
+
+Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
+from a checkout, from `~/.gemini/config/plugins/agy-ember`, or from a sidecar launched by
+Antigravity's own binary.
+
+## Why the logic lives in `src/`, not in the sidecar
+
+`sidecars/<name>/sidecar.json` is a de-facto convention, not a documented one. Keeping the sidecar
+a thin shell means the plugin keeps working if that convention changes: `node bin/ember.mjs daemon`
+runs the identical scheduler from a terminal or a scheduled task.
+
+## Data flow of one tick
+
+```
+tick()
+ ├─ armed?                              → no: idle `not_armed`, no LS call at all
+ ├─ GetUserStatus                        → budgetPercent, per-model remainingFraction
+ ├─ GetAllCascadeTrajectories            → summaries (stepCount, status, lastUserInputTime)
+ ├─ pickActive()                         → explicit choice, else newest user input
+ ├─ user returned?                       → reset window, ACTIVE, return (no spend)
+ ├─ not attached yet?                    → GetCascadeTrajectory (once) → model, cascadeConfig, ctx
+ ├─ decide()                             → pure function, the whole policy in one place
+ └─ act:
+     ├─ trip    → TRIPPED, audit
+     ├─ ping    → SendUserCascadeMessage → poll tail → RevertToCascadeStep → verify stepCount
+     │            → settled quota sample → evaluateGuard → learner update
+     ├─ compact → slashCommand('compact') → require CHECKPOINT → writeHandoff → HIBERNATING
+     └─ hibernate → writeHandoff → HIBERNATING
+```
+
+`decide()` is pure: `(record, config, now, quotaPercent) → {action, reason, waitMs}`. That is why
+the whole state machine is testable without a server, a clock, or quota.
+
+## The five design decisions that matter
+
+**1. Time is the budget, not a ping count.** `targetWarmMinutes` × 60 000 is divided by the
+*measured* TTL × 0.85 to get a cadence and a ping count (45 min / 255 s ≈ 11 pings). Nothing is
+hardcoded to `maxPings: 10`. The budget is a ceiling: if the guard trips or the user comes back, the
+window ends early, and that is not a failure.
+
+**2. Compact while hot, never after.** Compaction is a full-context model call. While the cache is
+alive it is almost all `cacheReadTokens`; after the window closes it is a full cold read, which
+costs more than not compacting. So compaction happens in the last `ttl × 0.15` of the window, and a
+closed window goes straight to `HIBERNATING`.
+
+**3. Cheap observation.** A 1.6 MB trajectory read per tick would be absurd. The loop uses the 5 KB
+account listing; the tail read (6 KB) only happens after a ping; the full read happens once per
+conversation, at attach time.
+
+**4. Injection is a one-shot resource.** `systemMessage` persists in the trajectory, so a hook that
+injects every turn would rewrite the prefix every turn — the exact damage this plugin prevents. The
+ledger is `state.conversations[cid].injectedAtStepIndex`; it is re-armed only when a *new* handoff is
+written, which happens at most once per window cycle.
+
+**5. One writer.** Sidecar and CLI share `plugin-data/ember.lock` (JSON + pid + heartbeat). A dead
+holder is reclaimed by pid liveness or a stale heartbeat; a live holder is respected and the loser
+stands down instead of double-spending. The stale threshold is generous (10 min) because a single
+tick can legitimately block for minutes — pid liveness is the primary check, the heartbeat is the
+safety net for a recycled pid.
+
+**6. Installing is not arming.** Antigravity starts a sidecar as soon as the plugin directory
+exists, which would otherwise mean "install → immediately spend quota on whatever conversation is
+newest". `state.armed` gates the whole tick: unarmed, the scheduler makes zero language-server
+calls and idles slowly. `ember warm <minutes>` arms it; `ember off` disarms it.
+
+## Module map
+
+| Module | Responsibility | Tested offline |
+| :-- | :-- | :-- |
+| `config.mjs` | defaults, clamping, `parseMinutes` | yes |
+| `paths.mjs` | plugin / data / daemon roots, atomic JSON writes | indirectly |
+| `discovery.mjs` | env → hub file endpoint resolution | yes (in-memory fs) |
+| `ls.mjs` | Connect client, error classification | yes (fake fetch) |
+| `quota.mjs` | `GetUserStatus` parsing, settled sampling | yes |
+| `ttl.mjs` | TTL learner, cadence, window plan | yes |
+| `guard.mjs` | three breakers | yes |
+| `trajectory.mjs` | step/usage/model/config extraction | yes (fixtures) |
+| `handoff.mjs` | index extraction + budgeted rendering | yes (fixtures) |
+| `state.mjs` | state file, injection ledger, pruning | yes |
+| `audit.mjs` | append-only paid-action log | yes (via state tests) |
+| `lock.mjs` | single-writer lock | yes |
+| `ping.mjs` | send → read usage → revert → verify | yes (fake LS) |
+| `compact.mjs` | slash-command compaction + checkpoint proof | yes (fake LS) |
+| `scheduler.mjs` | `decide()` + tick + daemon loop | yes (`decide`) |
+| `install.mjs` | deploy + hash manifest | yes |
+| `util.mjs` / `log.mjs` | clock, polling, logging | indirectly |
+
+## Failure behaviour
+
+| Failure | Behaviour |
+| :-- | :-- |
+| LS not reachable | `ember` exits 3 with a hint; the sidecar retries with backoff, never throws |
+| 401 | reported as an auth error; no retry storm |
+| conversation running | no ping, next tick |
+| send rejected | error surfaced from `ERROR_MESSAGE.shortError`, tail still reverted, audit written |
+| revert does not truncate | retry ×2, then `dirtyTail` recorded; the ping still counts |
+| compaction without `CHECKPOINT` | reported as a failure, never retried (it is paid) |
+| corrupt `state.json` | defaults are used, nothing crashes |
+| another writer holds the lock | the loser stands down |
+
+## Size discipline
+
+Target is < 3000 lines of source including docs. The thing being replaced (a renderer-injecting
+plugin) is ~200 files and 3 MB, and 95% of that is unrelated to cache economics. When in doubt the
+answer here is "do not add it".

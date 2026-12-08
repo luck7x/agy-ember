@@ -1,0 +1,34 @@
+{
+  "note": "Synthetic fixture shaped exactly like LS 2.38.0 GetUserStatus (38 KB in reality, trimmed here).",
+  "userStatus": {
+    "name": "fixture",
+    "email": "fixture@example.invalid",
+    "userTier": "TEAMS_TIER_PRO",
+    "planStatus": {
+      "planInfo": {
+        "planName": "Pro",
+        "teamsTier": "TEAMS_TIER_PRO",
+        "monthlyPromptCredits": 50000,
+        "monthlyFlowCredits": 150000
+      },
+      "availablePromptCredits": 25000,
+      "availableFlowCredits": 100
+    },
+    "cascadeModelConfigData": {
+      "clientModelConfigs": [
+        {
+          "label": "Gemini 4 Neon (High)",
+          "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M532" },
+          "modelId": "gemini-4-neon-high",
+          "quotaInfo": { "remainingFraction": 0.6341683, "resetTime": "2026-12-08T11:54:59Z" }
+        },
+        {
+          "label": "Claude Sonnet 4.5 (Thinking)",
+          "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M427" },
+          "modelId": "claude-sonnet-4-5-thinking",
+          "quotaInfo": { "remainingFraction": 0.9812345, "resetTime": "2026-12-08T11:54:59Z" }
+        }
+      ]
+    }
+  }
+}

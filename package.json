@@ -1,0 +1,42 @@
+{
+  "name": "agy-ember",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Keep Antigravity conversations' KV cache warm, compact while hot, and hand off losslessly. Zero DOM, zero CDP, zero MCP, zero system-prompt tax.",
+  "license": "MIT",
+  "author": "luck7x",
+  "homepage": "https://github.com/luck7x/agy-ember",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/luck7x/agy-ember.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ember": "bin/ember.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "probe": "node bin/probe-ls.mjs",
+    "status": "node bin/ember.mjs status",
+    "check-upstream": "node scripts/check-upstream.mjs",
+    "install-plugin": "node bin/ember.mjs install"
+  },
+  "files": [
+    "assets/",
+    "bin/",
+    "docs/",
+    "hooks/",
+    "hooks.json",
+    "plugin.json",
+    "scripts/",
+    "sidecars/",
+    "src/",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "README.zh-CN.md"
+  ]
+}

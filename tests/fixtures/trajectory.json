@@ -1,0 +1,178 @@
+{
+  "note": "Synthetic fixture shaped exactly like LS 2.38.0 output. No real conversation content.",
+  "numTotalSteps": 12,
+  "numTotalGeneratorMetadata": 2,
+  "status": "CASCADE_RUN_STATUS_IDLE",
+  "trajectory": {
+    "steps": [
+      {
+        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:00.000Z",
+          "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT",
+          "sourceTrajectoryStepInfo": { "trajectoryId": "traj-fixture", "cascadeId": "cid-fixture" }
+        },
+        "userInput": {
+          "items": [{ "text": "refactor the scheduler" }],
+          "userResponse": "refactor the scheduler",
+          "userConfig": { "plannerConfig": { "planModel": "MODEL_PLACEHOLDER_M532" } }
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:02.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "modelUsage": {
+            "model": "MODEL_PLACEHOLDER_M532",
+            "inputTokens": "18000",
+            "outputTokens": "900",
+            "thinkingOutputTokens": "600",
+            "responseOutputTokens": "300",
+            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI"
+          },
+          "generatorModel": "MODEL_PLACEHOLDER_M532"
+        },
+        "plannerResponse": { "response": "reading the index first" }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:03.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_1", "name": "read_file", "argumentsJson": "{\"Path\":\"d:\\\\repo\\\\.ai-state\\\\INDEX.md\"}" }
+        },
+        "viewFile": {
+          "absolutePathUri": "file:///d:/repo/.ai-state/INDEX.md",
+          "endLine": 48,
+          "numLines": 48
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:04.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_2", "name": "read_file", "argumentsJson": "{}" }
+        },
+        "viewFile": {
+          "absolutePathUri": "file:///d:/repo/src/scheduler.mjs",
+          "endLine": 420,
+          "numLines": 120
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:05.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_3", "name": "run_command", "argumentsJson": "{\"CommandLine\":\"node --test tests/\"}" }
+        },
+        "runCommand": {
+          "commandLine": "node --test tests/",
+          "cwd": "d:\\repo",
+          "exitCode": 1,
+          "shellName": "pwsh"
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_GENERIC",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:06.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_4", "name": "write_file", "argumentsJson": "{\"TargetFile\":\"d:\\\\repo\\\\src\\\\scheduler.mjs\"}" }
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:07.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_5", "name": "read_file", "argumentsJson": "{}" }
+        },
+        "viewFile": {
+          "absolutePathUri": "file:///d:/repo/docs/PROTOCOL.md",
+          "endLine": 90,
+          "numLines": 90
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:08.000Z",
+          "source": "CORTEX_STEP_SOURCE_USER_EXPLICIT"
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:09.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "toolCall": { "id": "call_6", "name": "run_command", "argumentsJson": "{}" }
+        },
+        "runCommand": {
+          "commandLine": "git status --porcelain",
+          "cwd": "d:\\repo",
+          "exitCode": 0,
+          "shellName": "pwsh"
+        }
+      },
+      {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {
+          "createdAt": "2026-12-08T08:00:10.000Z",
+          "source": "CORTEX_STEP_SOURCE_MODEL",
+          "modelUsage": {
+            "model": "MODEL_PLACEHOLDER_M532",
+            "inputTokens": "2408",
+            "outputTokens": "88",
+            "thinkingOutputTokens": "53",
+            "responseOutputTokens": "35",
+            "cacheReadTokens": "167490",
+            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI"
+          },
+          "generatorModel": "MODEL_PLACEHOLDER_M532"
+        },
+        "plannerResponse": { "response": "done" }
+      }
+    ],
+    "generatorMetadata": [
+      {
+        "stepIndices": [1, 2, 3, 4],
+        "chatModel": {
+          "model": "MODEL_PLACEHOLDER_M532",
+          "usage": { "model": "MODEL_PLACEHOLDER_M532", "inputTokens": "18000", "outputTokens": "900" },
+          "chatStartMetadata": {
+            "checkpointIndex": -1,
+            "contextWindowMetadata": { "estimatedTokensUsed": 25498, "maxContextTokens": 512000 }
+          }
+        }
+      },
+      {
+        "stepIndices": [5, 6, 7, 8, 9],
+        "chatModel": {
+          "model": "MODEL_PLACEHOLDER_M532",
+          "usage": { "model": "MODEL_PLACEHOLDER_M532", "inputTokens": "2408", "cacheReadTokens": "167490" },
+          "chatStartMetadata": {
+            "checkpointIndex": -1,
+            "contextWindowMetadata": {
+              "estimatedTokensUsed": 186302,
+              "maxContextTokens": 512000,
+              "tokenBreakdown": { "totalTokens": 186302 }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

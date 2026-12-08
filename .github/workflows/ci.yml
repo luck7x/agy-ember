@@ -1,0 +1,118 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['22', '24']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: unit tests
+        run: node --test "tests/*.test.mjs"
+        env:
+          EMBER_LOG_LEVEL: silent
+
+      - name: syntax check every module
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.mjs')
+
+      - name: manifests are valid JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in plugin.json hooks.json package.json scripts/baseline.json sidecars/ember/sidecar.json; do
+            node -e "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8'))" "$file"
+          done
+
+      - name: plugin manifest stays minimal
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "
+            const p = require('./plugin.json');
+            for (const key of ['skills', 'rules', 'mcp_config', 'mcpServers']) {
+              if (key in p) { console.error('plugin.json must not declare ' + key); process.exit(1); }
+            }
+            if (!p.logo || !require('node:fs').existsSync(p.logo)) { console.error('logo missing'); process.exit(1); }
+            console.log('plugin.json ok');
+          "
+
+      - name: hooks.json points at a real file
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs = require('node:fs');
+            const hooks = JSON.parse(fs.readFileSync('hooks.json', 'utf8'));
+            const names = Object.keys(hooks);
+            if (names.length !== 1) { console.error('expected exactly one named hook'); process.exit(1); }
+            for (const handler of hooks[names[0]].PreInvocation) {
+              const file = handler.command.replace(/^node\s+/, '').replace(/^\.\//, '');
+              if (!fs.existsSync(file)) { console.error('missing hook file: ' + file); process.exit(1); }
+            }
+            console.log('hooks.json ok');
+          "
+
+      - name: sidecar and plugin ids agree
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "
+            const plugin = require('./plugin.json');
+            const pkg = require('./package.json');
+            if (plugin.version !== pkg.version) { console.error('version mismatch'); process.exit(1); }
+            if (!require('node:fs').existsSync('sidecars/ember/sidecar.json')) { console.error('sidecar.json missing'); process.exit(1); }
+            console.log(plugin.name + ' ' + plugin.version);
+          "
+
+      - name: CLI smoke test (no language server needed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EMBER_DATA_DIR="$(mktemp -d)"
+          node bin/ember.mjs status --json | node -e "
+            let raw = '';
+            process.stdin.on('data', (chunk) => { raw += chunk; });
+            process.stdin.on('end', () => {
+              const state = JSON.parse(raw);
+              if (state.config.targetWarmMinutes !== 45) { console.error('unexpected default'); process.exit(1); }
+              if (!Array.isArray(state.conversations)) { console.error('conversations must be a list'); process.exit(1); }
+              console.log('status ok');
+            });
+          "
+
+      - name: install into a throwaway target
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EMBER_HOME="$(mktemp -d)"
+          node bin/ember.mjs install --json | node -e "
+            let raw = '';
+            process.stdin.on('data', (chunk) => { raw += chunk; });
+            process.stdin.on('end', () => {
+              const result = JSON.parse(raw);
+              if (!result.ok || !result.files.length) { console.error('install failed'); process.exit(1); }
+              console.log('installed ' + result.files.length + ' files');
+            });
+          "

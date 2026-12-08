@@ -1,0 +1,27 @@
+{
+  "note": "Synthetic fixture shaped exactly like LS 2.38.0 GetAllCascadeTrajectories (8.8 KB in reality, trimmed here).",
+  "trajectorySummaries": {
+    "cid-fixture": {
+      "summary": "Fixture Conversation",
+      "stepCount": 12,
+      "status": "CASCADE_RUN_STATUS_IDLE",
+      "lastUserInputStepIndex": 0,
+      "lastUserInputTime": "2026-12-08T08:00:00.000Z",
+      "workspaceUri": "file:///d:/repo"
+    },
+    "cid-running": {
+      "summary": "Running Conversation",
+      "stepCount": 40,
+      "status": "CASCADE_RUN_STATUS_RUNNING",
+      "lastUserInputStepIndex": 30,
+      "lastUserInputTime": "2026-12-08T09:30:00.000Z"
+    },
+    "cid-small": {
+      "summary": "Tiny Chat",
+      "stepCount": 3,
+      "status": "CASCADE_RUN_STATUS_IDLE",
+      "lastUserInputStepIndex": 0,
+      "lastUserInputTime": "2026-12-07T09:00:00.000Z"
+    }
+  }
+}
