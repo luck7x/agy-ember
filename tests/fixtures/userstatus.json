@@ -1,5 +1,5 @@
 {
-  "note": "Synthetic fixture shaped exactly like LS 2.38.0 GetUserStatus (38 KB in reality, trimmed here).",
+  "note": "Shaped like a real Antigravity 2.38.0 GetUserStatus on this machine: planStatus.availablePromptCredits / monthlyPromptCredits is a legacy Codeium placeholder (500 / 50000 = 1%), while the real per-model budget lives in clientModelConfigs[].quotaInfo.remainingFraction.",
   "userStatus": {
     "name": "fixture",
     "email": "fixture@example.invalid",
@@ -11,8 +11,8 @@
         "monthlyPromptCredits": 50000,
         "monthlyFlowCredits": 150000
       },
-      "availablePromptCredits": 25000,
-      "availableFlowCredits": 100
+      "availablePromptCredits": 500,
+      "availableFlowCredits": 50
     },
     "cascadeModelConfigData": {
       "clientModelConfigs": [
@@ -21,6 +21,12 @@
           "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M532" },
           "modelId": "gemini-4-neon-high",
           "quotaInfo": { "remainingFraction": 0.6341683, "resetTime": "2026-12-08T11:54:59Z" }
+        },
+        {
+          "label": "Gemini 4 Neon (XHigh)",
+          "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M535" },
+          "modelId": "gemini-4-neon-xhigh",
+          "quotaInfo": { "remainingFraction": 0.8123456, "resetTime": "2026-12-08T11:54:59Z" }
         },
         {
           "label": "Claude Sonnet 4.5 (Thinking)",

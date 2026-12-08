@@ -84,3 +84,11 @@ test('resolveTtlMs uses the model default until a bucket has observations', () =
   assert.equal(resolveTtlMs({ warmGapMs: null, coldGapMs: null }, 'MODEL_PLACEHOLDER_CARBON'), 120000);
   assert.equal(resolveTtlMs({ warmGapMs: 300000, coldGapMs: null, samples: 2 }, 'MODEL_PLACEHOLDER_CARBON'), 300000, 'once measured, the learner wins');
 });
+
+test('on the real machine the enum says nothing, so the label decides the TTL', () => {
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, ''), 300000, 'enum alone carries no carbon/neon');
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 204000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'gemini 4 carbon (high)'), 120000, 'label matching is case-insensitive');
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 204000);
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Carbon (High)'), 120000);
+});

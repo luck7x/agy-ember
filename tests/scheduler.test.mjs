@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
+import { budgetPercent, parseUserStatus } from '../src/quota.mjs';
 import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, recordPingObservation, startWindow, tick } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
 import { listSummaries } from '../src/trajectory.mjs';
@@ -428,4 +429,107 @@ test('the handoff is written before the compaction runs', async () => {
     else process.env.EMBER_DATA_DIR = previous;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const userStatusFixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'userstatus.json'), 'utf8'));
+const realQuota = parseUserStatus(userStatusFixture);
+
+test('the legacy 1% plan placeholder no longer trips the guard', () => {
+  const state = defaultState(NOW);
+  const record = getConversation(state, 'cid-real', NOW);
+  Object.assign(record, {
+    contextTokens: 229944,
+    model: 'MODEL_PLACEHOLDER_M532',
+    state: SCHEDULER_STATE.WARM,
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+    expiringAt: new Date(NOW + 19 * 60000).toISOString(),
+    nextPingAt: new Date(NOW + 1000).toISOString(),
+  });
+
+  const legacy = budgetPercent(realQuota);
+  const real = budgetPercent(realQuota, 'MODEL_PLACEHOLDER_M532');
+  assert.equal(realQuota.promptPercent, 1);
+  assert.ok(Math.abs(real - 63.41683) < 1e-9);
+
+  assert.notEqual(decide({ record, config, nowMs: NOW, quotaPercent: real }).action, 'trip');
+  assert.equal(decide({ record, config, nowMs: NOW, quotaPercent: realQuota.promptPercent }).action, 'trip', 'the legacy 1% reading would still trip — that is the bug being fixed');
+});
+
+test('settle resolves the human model label, its real budget and a label-based TTL', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 40000,
+    model: 'MODEL_PLACEHOLDER_OLD',
+    modelLabel: null,
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_OLD' } },
+    state: SCHEDULER_STATE.WARM,
+    activityPending: true,
+    windowEndsAt: new Date(NOW - 60000).toISOString(),
+    expiringAt: new Date(NOW - 120000).toISOString(),
+    nextPingAt: new Date(NOW - 30000).toISOString(),
+  });
+
+  const ls = settleLs({ steps: settleSteps, generatorMetadata: settleGenerator });
+  ls.getUserStatus = async () => userStatusFixture;
+
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+
+  assert.equal(result.reason, 'settled');
+  assert.equal(record.model, 'MODEL_PLACEHOLDER_M535');
+  assert.equal(record.modelLabel, 'Gemini 4 Neon (XHigh)', 'the enum is mapped to the readable label');
+  assert.equal(record.ttlMs, 204000, 'Neon starts at 204 s because the label says Neon');
+  assert.ok(Math.abs(record.budgetPercent - 81.23456) < 1e-9, 'budget comes from this model, not the legacy 1%');
+  assert.equal(record.generatorCount, 2);
+});
+
+test('a Carbon label wins over the enum when seeding the TTL', () => {
+  const record = { cascadeId: 'cid-carbon', model: 'MODEL_PLACEHOLDER_M532', modelLabel: 'Gemini 4 Carbon (High)' };
+  startWindow({ record, config, learner: null, now: NOW });
+  assert.equal(record.ttlMs, 120000);
+  assert.equal(record.pingIntervalMs, Math.round(120000 * 0.85));
+});
+
+test('a tripped guard survives a new user turn and a settle', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 11,
+    contextTokens: 200000,
+    model: 'MODEL_PLACEHOLDER_M532',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    state: SCHEDULER_STATE.TRIPPED,
+    tripReason: 'cache_miss',
+    activityPending: false,
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+    expiringAt: new Date(NOW + 19 * 60000).toISOString(),
+    nextPingAt: new Date(NOW + 1000).toISOString(),
+  });
+
+  const ls = settleLs({
+    summary: summaryOf({ stepCount: 13, lastUserInputStepIndex: 12 }),
+    steps: settleSteps,
+    generatorMetadata: settleGenerator,
+  });
+
+  const returned = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(returned.reason, 'user_returned');
+  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'the user message does not clear the breaker');
+  assert.equal(record.tripReason, 'cache_miss');
+
+  const settled = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(settled.reason, 'settled');
+  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'settling does not clear the breaker either');
+  assert.equal(record.tripReason, 'cache_miss');
+
+  const afterwards = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(afterwards.action, 'idle');
+  assert.match(afterwards.reason, /tripped:cache_miss/);
 });

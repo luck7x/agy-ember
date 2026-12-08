@@ -68,13 +68,28 @@ export function modelQuota(parsed, model) {
 }
 
 /**
- * The fraction of the monthly prompt budget that is left.
- * `remainingFraction` is per model, so the global floor uses plan credits.
+ * The share of budget that is left, as a percentage.
+ *
+ * Measured on Antigravity 2.38.0: `planStatus.availablePromptCredits` /
+ * `monthlyPromptCredits` is a legacy Codeium placeholder (500 / 50000 = 1% on an account that
+ * is really at ~63%), and the peer plugin never reads it either. The real, per-model number is
+ * `clientModelConfigs[].quotaInfo.remainingFraction`.
+ *
+ * Order: the conversation's own model → the most pessimistic model with a fraction → the legacy
+ * plan pair, only when no model reports a fraction at all.
  */
-export function budgetPercent(parsed) {
+export function budgetPercent(parsed, model = null) {
   if (!parsed) return null;
-  if (parsed.promptPercent !== null && parsed.promptPercent !== undefined) return parsed.promptPercent;
-  return parsed.flowPercent;
+
+  const own = model ? modelQuota(parsed, model)?.remainingFraction : null;
+  if (Number.isFinite(own)) return own * 100;
+
+  const fractions = (parsed.models ?? [])
+    .map((entry) => entry.remainingFraction)
+    .filter((value) => Number.isFinite(value));
+  if (fractions.length) return Math.min(...fractions) * 100;
+
+  return parsed.promptPercent ?? parsed.flowPercent ?? null;
 }
 
 /** Δ as a share of what was left before the ping. */
@@ -123,10 +138,18 @@ function defaultSleep(ms) {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
-export function formatQuota(parsed) {
+/** The model with the least budget left — used when the caller has no specific model. */
+export function worstModelQuota(parsed) {
+  const list = (parsed?.models ?? []).filter((entry) => Number.isFinite(entry.remainingFraction));
+  if (!list.length) return null;
+  return list.reduce((worst, entry) => (entry.remainingFraction < worst.remainingFraction ? entry : worst));
+}
+
+export function formatQuota(parsed, model = null) {
   if (!parsed) return 'quota: unavailable';
-  const bits = [];
-  if (parsed.promptPercent !== null) bits.push(`prompt ${parsed.promptPercent.toFixed(1)}%`);
-  if (parsed.flowPercent !== null) bits.push(`flow ${parsed.flowPercent.toFixed(1)}%`);
-  return `quota: ${bits.join(' · ') || 'unknown'}`;
+  const entry = model ? modelQuota(parsed, model) : worstModelQuota(parsed);
+  const percent = budgetPercent(parsed, model);
+  if (!Number.isFinite(percent)) return 'quota: unknown';
+  const label = entry?.label || entry?.model;
+  return `quota: ${percent.toFixed(1)}%${label ? ` (${label})` : ''}`;
 }

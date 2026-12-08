@@ -15,7 +15,7 @@ import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
 export const STATE_VERSION = 1;
 
-export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0 };
+export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null };
 
 export function defaultState(now = Date.now()) {
   return {
@@ -89,6 +89,7 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     cascadeId,
     title: '',
     model: null,
+    modelLabel: null,
     status: null,
     attachedAt: new Date(now).toISOString(),
     lastSeenAt: new Date(now).toISOString(),
@@ -98,6 +99,8 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     generatorCount: 0,
     contextTokens: null,
     maxContextTokens: null,
+    budgetPercent: null,
+    modelRemainingFraction: null,
     windowEndsAt: null,
     expiringAt: null,
     pingIntervalMs: null,

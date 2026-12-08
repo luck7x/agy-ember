@@ -12,11 +12,12 @@ const fixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtu
 test('parseUserStatus reads the settled plan credits and every model quota', () => {
   const parsed = parseUserStatus(fixture);
   assert.equal(parsed.planName, 'Pro');
-  assert.equal(parsed.availablePromptCredits, 25000);
+  assert.equal(parsed.availablePromptCredits, 500, 'the legacy plan pair is still parsed, just not trusted');
   assert.equal(parsed.monthlyPromptCredits, 50000);
-  assert.equal(parsed.promptPercent, 50);
-  assert.equal(parsed.models.length, 2);
+  assert.equal(parsed.promptPercent, 1);
+  assert.equal(parsed.models.length, 3);
   assert.equal(parsed.models[0].model, 'MODEL_PLACEHOLDER_M532');
+  assert.equal(parsed.models[0].label, 'Gemini 4 Neon (High)');
   assert.equal(parsed.models[0].remainingFraction, 0.6341683);
   assert.equal(parsed.models[0].resetTime, '2026-12-08T11:54:59Z');
 });
@@ -74,7 +75,38 @@ test('sampleSettled reports honestly when it never stabilises', async () => {
   assert.equal(result.reads, 3);
 });
 
-test('formatQuota stays one line', () => {
-  assert.match(formatQuota(parseUserStatus(fixture)), /^quota: prompt 50\.0% · flow 0\.1%$/);
+test('formatQuota shows the conversation model and its real percentage', () => {
+  const parsed = parseUserStatus(fixture);
+  assert.equal(formatQuota(parsed, 'MODEL_PLACEHOLDER_M532'), 'quota: 63.4% (Gemini 4 Neon (High))');
+  assert.equal(formatQuota(parsed), 'quota: 63.4% (Gemini 4 Neon (High))', 'no model → the most pessimistic one');
   assert.equal(formatQuota(null), 'quota: unavailable');
+});
+
+test('the legacy 1% plan pair is never the budget when a model reports a fraction', () => {
+  const parsed = parseUserStatus(fixture);
+  assert.equal(parsed.promptPercent, 1, 'this is the placeholder that used to trip the guard');
+  assert.ok(Math.abs(budgetPercent(parsed, 'MODEL_PLACEHOLDER_M532') - 63.41683) < 1e-9);
+  assert.ok(Math.abs(budgetPercent(parsed, 'MODEL_PLACEHOLDER_M427') - 98.12345) < 1e-9);
+  assert.ok(Math.abs(budgetPercent(parsed) - 63.41683) < 1e-9, 'without a model, the worst model wins');
+});
+
+test('budgetPercent falls back to the plan pair only when no model has a fraction', () => {
+  const legacyOnly = parseUserStatus({
+    userStatus: {
+      planStatus: { planInfo: { monthlyPromptCredits: 50000 }, availablePromptCredits: 20000 },
+      cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' } }] },
+    },
+  });
+  assert.equal(budgetPercent(legacyOnly, 'MODEL_PLACEHOLDER_M532'), 40);
+});
+
+test('an exhausted model reports 0%, which must trip the guard', () => {
+  const empty = parseUserStatus({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0 } }],
+      },
+    },
+  });
+  assert.equal(budgetPercent(empty, 'MODEL_PLACEHOLDER_M532'), 0);
 });

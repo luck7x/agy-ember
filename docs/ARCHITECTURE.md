@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               128 offline tests
+tests/*.test.mjs               141 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -63,7 +63,12 @@ stale because the conversation grew or the model changed.
 **1c. One learner per model.** `state.learners[modelKey]`; the pre-v1.1 global `state.learner` is
 still read as a fallback bucket. `defaultTtlForModel()` seeds Carbon at 120 s and Neon at 204 s, and
 the tier ladder reaches 1 h, so an explicit-cache model can be learned upwards without letting a
-short-lived model drag a long-lived one down.
+short-lived model drag a long-lived one down. The match runs against the model **and its label**
+(`Gemini 4 Neon (High)`), because the trajectory enum `MODEL_PLACEHOLDER_M532` carries neither word.
+
+**1d. The floor reads the model, not the plan.** `planStatus.availablePromptCredits` is a legacy
+Codeium placeholder on 2.0 (1% on an account at 63%), so the budget comes from the conversation
+model's `remainingFraction`, then the worst model, then the plan pair.
 
 **2. Compact while hot, never after.** Compaction is a full-context model call. While the cache is
 alive it is almost all `cacheReadTokens`; after the window closes it is a full cold read, which

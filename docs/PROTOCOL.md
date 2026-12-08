@@ -48,7 +48,13 @@ userStatus.cascadeModelConfigData.clientModelConfigs[]{
   quotaInfo.{remainingFraction, resetTime} }
 ```
 
-`remainingFraction` is per model, 7 decimals. `availablePromptCredits` is the monthly budget.
+`remainingFraction` is per model, 7 decimals. **`availablePromptCredits` is a legacy Codeium
+placeholder on 2.0** — measured at 500 / 50 000 (1%) on an account whose models reported 63–98%.
+Never use it as the budget floor; use the conversation model's `remainingFraction` (ember falls back
+to the worst model, and only then to the plan pair).
+
+`clientModelConfigs[].label` is also the only place the human model name lives: the trajectory's
+`plannerConfig.planModel` is an enum such as `MODEL_PLACEHOLDER_M532`, with no "Carbon"/"Neon" in it.
 
 **Settlement delay.** A value read immediately after a request can spike and drop again minutes
 later. ember therefore reads twice, 25 s apart, and only acts when both reads agree

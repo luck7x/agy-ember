@@ -3,6 +3,27 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [1.0.1] — 2026-12-08
+
+Real-machine correction: the budget floor was reading a dead field.
+
+### Fixed
+
+- **`budget_floor` no longer misfires.** `planStatus.availablePromptCredits` /
+  `monthlyPromptCredits` is a legacy Codeium placeholder on Antigravity 2.0 (500 / 50 000 = 1% on
+  an account that is really at ~63%), so a fully healthy account was tripping the 25% floor and
+  doing nothing. `budgetPercent(parsed, model)` now prefers the conversation model's
+  `quotaInfo.remainingFraction`, then the most pessimistic model that reports one, and only falls
+  back to the legacy plan pair when no model reports a fraction at all.
+- **The enum is mapped to the real model name.** Trajectories carry `MODEL_PLACEHOLDER_M532`, which
+  says nothing about Carbon or Neon; the readable name lives in
+  `GetUserStatus.clientModelConfigs[].label`. `record.modelLabel` is now resolved every tick,
+  `defaultTtlForModel()` matches the model *and* the label, so the Carbon 120 s / Neon 204 s
+  defaults actually hit on a real machine, and `ember status` shows `Gemini 4 Neon (High)` instead
+  of an enum.
+- `ember status` also shows the live budget percentage per conversation, and the TTL line labels
+  each learner bucket with its model name.
+
 ## [1.0.0] — 2026-12-08
 
 First release. Everything here was built against contracts measured on Antigravity 2.38.0

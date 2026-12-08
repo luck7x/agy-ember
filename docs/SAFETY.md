@@ -18,6 +18,15 @@ enabled or configured anything. So `ember` separates the two:
 A fresh `state.json` has `armed: false`. That is the only place the flag lives, so deleting the data
 directory is also a full disarm.
 
+## 0.1 v1.0.1 — the budget floor reads the model, not the plan
+
+Antigravity 2.0's `planStatus.availablePromptCredits / monthlyPromptCredits` is a legacy Codeium
+placeholder: this machine reports 500 / 50 000 (1%) while `clientModelConfigs[].quotaInfo.
+remainingFraction` says 63–98%. v1.0.0 trusted the placeholder and tripped `budget_floor` on a
+perfectly healthy account. v1.0.1 judges the floor on the conversation's own model, and maps the
+trajectory enum (`MODEL_PLACEHOLDER_M532`) to the readable label (`Gemini 4 Neon (High)`) so the
+Carbon 120 s / Neon 204 s TTL defaults actually apply.
+
 ## 1. What costs money
 
 | Action | Cost | Frequency | Guarded by |
@@ -33,6 +42,9 @@ directory is also a full disarm.
 1. **Budget floor** — `availablePromptCredits / monthlyPromptCredits < minQuotaPercent` (25%) →
    `TRIPPED`, no further pings at all. Compaction is also blocked, because it is the more expensive
    of the two.
+   *Correction (v1.0.1):* on Antigravity 2.0 that pair is a legacy Codeium placeholder (500 / 50 000,
+   i.e. 1%, on an account that is really at ~63%). The tier now reads the conversation model's
+   `quotaInfo.remainingFraction`, then the most pessimistic model, and only then the plan pair.
 2. **Marginal cost** — `(before − after) / before > costPerPingThreshold` (0.2%) means this ping was
    billed at full price instead of as a cache read → `TRIPPED`.
    *Sign convention, once:* a **large** positive ratio is **bad**.

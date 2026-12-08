@@ -132,6 +132,12 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 | `hotCompactMinTokens` | `180000` | and only once the context is this big |
 | `maxConcurrentSessions` | `1` | one conversation at a time |
 | `minQuotaPercent` | `25` | monthly floor; below it, no paid pings at all |
+
+> The floor is judged on **the conversation's own model**
+> (`clientModelConfigs[].quotaInfo.remainingFraction`). The legacy
+> `planStatus.availablePromptCredits` pair is a static placeholder on Antigravity 2.0 and is only used
+> when no model reports a fraction at all. Model names come from `clientModelConfigs[].label`, because
+> the trajectory only carries enums like `MODEL_PLACEHOLDER_M532`.
 | `costPerPingThreshold` | `0.002` | a ping costing more than 0.2% of what was left is a full-price read |
 | `hitRateThreshold` | `0.5` | below this cache-hit share the ping warmed nothing |
 | `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
@@ -143,7 +149,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 128 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 141 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

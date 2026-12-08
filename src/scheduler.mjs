@@ -90,11 +90,12 @@ export function pickActive(state, summaries) {
 }
 
 /** Attach = the one expensive read per conversation. Everything after that is tail reads. */
-export async function attachConversation({ ls, state, cascadeId, config, now = Date.now() }) {
+export async function attachConversation({ ls, state, cascadeId, config, quota = null, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
   const model = modelOf(trajectory);
-  const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs);
+  const modelLabel = modelQuota(quota, model)?.label ?? null;
+  const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs, modelLabel);
   const plan = planWarm({
     targetWarmMinutes: config.targetWarmMinutes,
     ttlMs,
@@ -104,6 +105,7 @@ export async function attachConversation({ ls, state, cascadeId, config, now = D
   });
   const record = updateConversation(state, cascadeId, {
     model,
+    modelLabel,
     cascadeConfig: cascadeConfigFor(trajectory),
     contextTokens: contextTokens(trajectory),
     stepCount: numSteps(json) || (trajectory.steps?.length ?? 0),
@@ -136,7 +138,9 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
     contextTokens: null,
     cascadeConfig: null,
     model: null,
-    state: SCHEDULER_STATE.ACTIVE,
+    // A tripped guard stays tripped until a human clears it: a breaker that resets itself on the
+    // next user message would retry forever.
+    state: record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
     activityPending: true,
     compactAt: null,
     lastSeenAt: iso(now),
@@ -150,7 +154,7 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
  * Carbon conversation never inherits a Neon-sized interval.
  */
 export function startWindow({ record, config, learner = null, now = Date.now() }) {
-  const ttlMs = resolveTtlMs(learner, record.model, config.ttlFallbackMs);
+  const ttlMs = resolveTtlMs(learner, record.model, config.ttlFallbackMs, record.modelLabel ?? '');
   const plan = planWarm({
     targetWarmMinutes: config.targetWarmMinutes,
     ttlMs,
@@ -164,6 +168,17 @@ export function startWindow({ record, config, learner = null, now = Date.now() }
     windowEndsAt: iso(plan.windowEndsAt),
     expiringAt: iso(plan.expiringAt),
     nextPingAt: iso(now + plan.pingIntervalMs),
+  });
+  return record;
+}
+
+/** Resolve the readable label and the real budget for the record's current model. */
+export function annotateQuota(record, quota) {
+  const entry = modelQuota(quota, record.model);
+  Object.assign(record, {
+    modelLabel: entry?.label ?? record.modelLabel ?? null,
+    budgetPercent: budgetPercent(quota, record.model),
+    modelRemainingFraction: entry?.remainingFraction ?? null,
   });
   return record;
 }
@@ -209,11 +224,11 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
 }
 
 /** Fold one ping observation into the right per-model bucket. */
-export function recordPingObservation(state, model, { gapMs, usage, config }) {
+export function recordPingObservation(state, model, { gapMs, usage, config, label = null }) {
   const current = learnerFor(state, model);
   const learner = observePing(current, { gapMs, usage });
-  setLearner(state, model, learner);
-  const ttlMs = learnerTtlMs(learner, defaultTtlForModel(model, config.ttlFallbackMs));
+  const ttlMs = learnerTtlMs(learner, defaultTtlForModel(model, config.ttlFallbackMs, label ?? ''));
+  setLearner(state, model, { ...learner, label: label ?? current.label ?? null });
   return { learner, ttlMs, pingIntervalMs: pingIntervalMs(ttlMs, config.pingIntervalRatio) };
 }
 
@@ -291,7 +306,6 @@ export async function tick({
   }
 
   const quota = await readQuota(ls);
-  const quotaPercent = budgetPercent(quota);
   const all = await ls.getAllCascadeTrajectories();
   const summaries = listSummaries(all);
   const active = pickActive(state, summaries);
@@ -337,8 +351,13 @@ export async function tick({
     }
     if (refreshed) {
       // The agent has settled: this is the moment the idle clock starts.
+      annotateQuota(record, quota);
       startWindow({ record, config, learner: learnerFor(state, record.model), now });
-      Object.assign(record, { activityPending: false, state: SCHEDULER_STATE.WARM, compactAt: null });
+      Object.assign(record, {
+        activityPending: false,
+        state: record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
+        compactAt: null,
+      });
       if (audit) {
         appendAudit(auditEvent('settle', {
           cascadeId: active.cascadeId,
@@ -354,7 +373,7 @@ export async function tick({
 
   if (!record.cascadeConfig || record.contextTokens === null || !record.model) {
     try {
-      record = await attachConversation({ ls, state, cascadeId: active.cascadeId, config, now });
+      record = await attachConversation({ ls, state, cascadeId: active.cascadeId, config, quota, now });
       if (audit) {
         appendAudit(auditEvent('attach', {
           cascadeId: active.cascadeId,
@@ -369,6 +388,11 @@ export async function tick({
       return { action: 'idle', reason: 'attach_failed', waitMs: config.pollIntervalMs };
     }
   }
+
+  // The budget floor is judged on the conversation's own model, because the legacy plan pair
+  // (availablePromptCredits) is a static placeholder on 2.0.
+  annotateQuota(record, quota);
+  const quotaPercent = record.budgetPercent;
 
   const decision = decide({ record, config, nowMs: now, quotaPercent });
   log('debug', 'decision', { cascadeId: active.cascadeId, ...decision });
@@ -418,7 +442,12 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
   });
 
   const observation = outcome.ok
-    ? recordPingObservation(state, record.model, { gapMs: gapMs ?? config.ttlFallbackMs, usage: outcome.usage, config })
+    ? recordPingObservation(state, record.model, {
+      gapMs: gapMs ?? config.ttlFallbackMs,
+      usage: outcome.usage,
+      config,
+      label: record.modelLabel ?? modelBefore?.label ?? null,
+    })
     : null;
   const ttlMs = observation?.ttlMs ?? learnerTtlMs(learnerFor(state, record.model), defaultTtlForModel(record.model, config.ttlFallbackMs));
   const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);

@@ -29,7 +29,7 @@ import {
 } from '../src/paths.mjs';
 import { writeHandoff } from '../src/scheduler.mjs';
 import { arm, disarm, getConversation, listConversations, listLearners, loadState, saveState, setConfig } from '../src/state.mjs';
-import { defaultTtlForModel } from '../src/ttl.mjs';
+import { defaultTtlForModel, learnerTtlMs } from '../src/ttl.mjs';
 import { formatDuration, iso } from '../src/util.mjs';
 
 const log = createLogger('ember');
@@ -95,6 +95,8 @@ function cmdStatus(flags) {
       title: record.title,
       state: record.state,
       model: record.model,
+      modelLabel: record.modelLabel ?? null,
+      budgetPercent: record.budgetPercent ?? null,
       contextTokens: record.contextTokens,
       pings: record.pings,
       tripReason: record.tripReason,
@@ -119,7 +121,7 @@ function cmdStatus(flags) {
   out.push(`budget   ${config.targetWarmMinutes} min · warm≥${config.warmMinTokens} tok · compact≥${config.hotCompactMinTokens} tok ${config.hotCompactEnabled ? 'on' : 'off'} · floor ${config.minQuotaPercent}%`);
   const learners = listLearners(state);
   if (learners.length) {
-    out.push(`ttl      ${learners.map((entry) => `${entry.model}: ${formatDuration(entry.warmGapMs ?? defaultTtlForModel(entry.model, config.ttlFallbackMs))} (${entry.samples})`).join(' · ')}`);
+    out.push(`ttl      ${learners.map((entry) => `${entry.label ?? entry.model}: ${formatDuration(learnerTtlMs(entry, defaultTtlForModel(entry.model, config.ttlFallbackMs, entry.label ?? '')))} (${entry.samples})`).join(' · ')}`);
   } else {
     out.push(`ttl      ${formatDuration(config.ttlFallbackMs)} (no samples yet; carbon ${formatDuration(defaultTtlForModel('carbon', config.ttlFallbackMs))}, neon ${formatDuration(defaultTtlForModel('neon', config.ttlFallbackMs))})`);
   }
@@ -128,8 +130,13 @@ function cmdStatus(flags) {
   for (const record of payload.conversations) {
     const title = record.title ? ` “${record.title}”` : '';
     out.push('', `${record.state.padEnd(15)} ${record.cascadeId}${title}`);
-    out.push(`  model    ${record.model ?? 'unknown'}`);
-    out.push(`  context  ${record.contextTokens ?? '?'} tok · pings ${record.pings ?? 0} · hit ${record.lastHitRate === null || record.lastHitRate === undefined ? 'n/a' : `${(record.lastHitRate * 100).toFixed(0)}%`}`);
+    const modelText = record.modelLabel && record.modelLabel !== record.model
+      ? `${record.modelLabel} (${record.model})`
+      : (record.modelLabel ?? record.model ?? 'unknown');
+    const hitText = record.lastHitRate === null || record.lastHitRate === undefined ? 'n/a' : `${(record.lastHitRate * 100).toFixed(0)}%`;
+    const budgetText = record.budgetPercent === null || record.budgetPercent === undefined ? 'n/a' : `${record.budgetPercent.toFixed(1)}%`;
+    out.push(`  model    ${modelText}`);
+    out.push(`  context  ${record.contextTokens ?? '?'} tok · pings ${record.pings ?? 0} · hit ${hitText} · budget ${budgetText}`);
     if (record.windowEndsAt) out.push(`  window   ends ${record.windowEndsAt} · next ping ${record.nextPingAt ?? 'n/a'}`);
     if (record.tripReason) out.push(`  tripped  ${record.tripReason}`);
     if (record.dirtyTail) out.push(`  dirty    ${record.dirtyTail} unreverted tail step(s)`);
@@ -292,10 +299,14 @@ function cmdClearTrip() {
   const state = loadState();
   let cleared = 0;
   for (const record of listConversations(state)) {
-    if (record.state === 'TRIPPED') {
+    const wasTripped = record.state === 'TRIPPED';
+    if (wasTripped) {
       record.state = 'ACTIVE';
-      record.tripReason = null;
       cleared += 1;
+    }
+    if (record.tripReason) {
+      record.tripReason = null;
+      if (!wasTripped) cleared += 1;
     }
   }
   saveState(state);

@@ -122,6 +122,11 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 | `hotCompactMinTokens` | `180000` | 且上下文达到这个规模才压缩 |
 | `maxConcurrentSessions` | `1` | 同一时间只保温一个对话 |
 | `minQuotaPercent` | `25` | 月度地板，低于它一律不 ping |
+
+> 地板看的是**当前对话模型自己的** `clientModelConfigs[].quotaInfo.remainingFraction`。
+> `planStatus.availablePromptCredits` 那一对在 Antigravity 2.0 上是静态占位值，只有所有模型都不报
+> 比例时才会回退到它。模型可读名取自 `clientModelConfigs[].label`——轨迹里只有
+> `MODEL_PLACEHOLDER_M532` 这类枚举名。
 | `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
 | `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
 | `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
@@ -133,7 +138,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 128 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 141 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

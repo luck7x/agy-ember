@@ -36,13 +36,17 @@ export function modelKey(model) {
 }
 
 /**
- * Starting TTL for a model bucket. Kept deliberately small for Carbon: warming a Carbon
- * conversation with a Neon-sized interval would simply miss the window every time.
+ * Starting TTL for a model bucket. Matched against the enum *and* the human label, because the
+ * trajectory only carries `MODEL_PLACEHOLDER_M532` while the readable name ("Gemini 4 Neon
+ * (High)") lives in `GetUserStatus.clientModelConfigs[].label`.
+ *
+ * Kept deliberately small for Carbon: warming a Carbon conversation with a Neon-sized interval
+ * would simply miss the window every time.
  */
-export function defaultTtlForModel(model, fallbackMs = 300000) {
-  const key = modelKey(model).toLowerCase();
+export function defaultTtlForModel(model, fallbackMs = 300000, modelLabel = '') {
+  const haystack = `${modelKey(model)} ${String(modelLabel ?? '')}`.toLowerCase();
   for (const [needle, ttl] of Object.entries(MODEL_DEFAULT_TTL_MS)) {
-    if (key.includes(needle)) return ttl;
+    if (haystack.includes(needle)) return ttl;
   }
   return Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : 300000;
 }
@@ -142,10 +146,10 @@ export function learnerTtlMs(learner, fallbackMs = 300000) {
  * verbatim (no tier snapping — snapping exists to *reduce* a measured estimate, and 204 s is
  * a deliberate starting point for Neon, not an accident).
  */
-export function resolveTtlMs(learner, model, fallbackMs = 300000) {
+export function resolveTtlMs(learner, model, fallbackMs = 300000, modelLabel = '') {
   const observed = Boolean(learner && (learner.warmGapMs || learner.coldGapMs));
-  if (!observed) return defaultTtlForModel(model, fallbackMs);
-  return learnerTtlMs(learner, defaultTtlForModel(model, fallbackMs));
+  if (!observed) return defaultTtlForModel(model, fallbackMs, modelLabel);
+  return learnerTtlMs(learner, defaultTtlForModel(model, fallbackMs, modelLabel));
 }
 
 function numeric(value) {

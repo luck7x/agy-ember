@@ -114,7 +114,7 @@ test('TTL learners are per model and never bleed into each other', () => {
 
   assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_CARBON').warmGapMs, 90000);
   assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_M532 neon').warmGapMs, 240000);
-  assert.deepEqual(learnerFor(state, 'MODEL_PLACEHOLDER_UNKNOWN'), { warmGapMs: null, coldGapMs: null, samples: 0 });
+  assert.deepEqual(learnerFor(state, 'MODEL_PLACEHOLDER_UNKNOWN'), { warmGapMs: null, coldGapMs: null, samples: 0, label: null });
   assert.equal(listLearners(state).length, 2);
 });
 
