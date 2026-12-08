@@ -197,6 +197,13 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 > `planStatus.availablePromptCredits` pair is a static placeholder on Antigravity 2.0 and is only used
 > when no model reports a fraction at all. Model names come from `clientModelConfigs[].label`, because
 > the trajectory only carries enums like `MODEL_PLACEHOLDER_M532`.
+
+A trip is not permanent by accident: `budget_floor` releases itself as soon as the model's real
+budget is back above the floor (new account, or a lowered slider), `cache_miss` releases itself on
+your next message, and only `marginal_cost` waits for a manual clear. Switching accounts clears the
+trips the old account caused and pauses pinging until your own first message warms the new cache; a
+conversation above ~300K that even *your* turns cannot cache gets a `建议 /compact` hint instead of
+blind pings.
 | `costPerPingThreshold` | `0.002` | a ping costing more than 0.2% of what was left is a full-price read |
 | `hitRateThreshold` | `0.5` | below this cache-hit share the ping warmed nothing |
 | `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
@@ -210,7 +217,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 215 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 228 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

@@ -181,6 +181,11 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 > `planStatus.availablePromptCredits` 那一对在 Antigravity 2.0 上是静态占位值，只有所有模型都不报
 > 比例时才会回退到它。模型可读名取自 `clientModelConfigs[].label`——轨迹里只有
 > `MODEL_PLACEHOLDER_M532` 这类枚举名。
+
+熔断不是"一碰就死"：`budget_floor` 在模型真实额度回到地板以上时自动解除（换号或调低滑块），
+`cache_miss` 在你下一句话后自动解除，只有 `marginal_cost` 需要手动清理。**切换账号**会自动清掉旧号
+造成的熔断，并暂停 ping 直到你亲自发出第一句话把新缓存热起来；上下文超过 ~300K 且连你自己的连续
+发言都命中不了缓存时，会提示 `建议 /compact` 而不再盲发 ping。
 | `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
 | `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
 | `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
@@ -194,7 +199,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 215 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 228 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

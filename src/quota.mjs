@@ -11,9 +11,25 @@
  * 25 s apart, and only accepted when both reads agree (see `sampleSettled`).
  */
 
+import crypto from 'node:crypto';
+
 /** Strip the `MODEL_PLACEHOLDER_` indirection and compare loosely. */
 export function normalizeModelId(model) {
   return String(model ?? '').trim();
+}
+
+/**
+ * A short, irreversible fingerprint of the signed-in account.
+ *
+ * The email never leaves this function: it is hashed with a fixed salt and truncated, which is
+ * enough to notice "the account changed" and useless for anything else.
+ */
+export function accountHashOf({ email = null, userId = null, name = null } = {}) {
+  const seed = String(email ?? '').trim().toLowerCase()
+    || String(userId ?? '').trim()
+    || String(name ?? '').trim();
+  if (!seed) return null;
+  return crypto.createHash('sha256').update(`agy-ember:${seed}`).digest('hex').slice(0, 12);
 }
 
 export function parseUserStatus(json) {
@@ -36,6 +52,7 @@ export function parseUserStatus(json) {
   return {
     planName: info.planName ?? '',
     userTier: status.userTier ?? '',
+    accountHash: accountHashOf({ email: status.email, userId: status.userId ?? status.user_id, name: status.name }),
     monthlyPromptCredits,
     availablePromptCredits,
     monthlyFlowCredits,

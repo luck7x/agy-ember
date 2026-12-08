@@ -170,6 +170,24 @@ conversations, so it never has one to clean up.
 
 ## 4. Step types observed
 
+Measured on a real 344-step Carbon (High) conversation (`f55fac60…`):
+
+| Step | Payload |
+| :-- | :-- |
+| `USER_INPUT` (UI turn) | `items`, `userResponse`, `userAgentSpec`, `media`, `clientMessageId` — **no `userConfig`** |
+| `USER_INPUT` (sent over RPC by ember) | the same, plus `userConfig` echoing what we sent |
+| `PLANNER_RESPONSE` | `metadata.modelUsage` with `inputTokens` and `cacheReadTokens` (absent when 0) |
+
+Two consequences that matter:
+
+1. **The real UI never persists `userConfig`**, so a ping cannot reconstruct the user's thinking tier
+   from the trajectory. ember keeps the last full config it saw and only rebuilds it when the model
+   changes; it never invents a config.
+2. **A 333K context is still cacheable for the user's own continuous turns**: step 316 (the user's
+   first message after an account switch) came back `300699 in / 0 cached`, and step 318 (their next
+   message, two minutes later) came back `3154 in / 300494 cached`. The singular miss was the account
+   switch wiping the prefix, not the context size.
+
 | Type | Payload ember reads |
 | :-- | :-- |
 | `USER_INPUT` | `userInput.items[].text`, `userInput.userConfig` |

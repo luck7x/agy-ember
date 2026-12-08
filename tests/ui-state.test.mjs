@@ -117,6 +117,17 @@ test('a small conversation gets a friendly gate hint instead of silence', () => 
   const ui = buildUiState({ state: stateWith({ contextTokens: 45000 }), config, audit: [], now: NOW });
   assert.equal(ui.conversation.gate.open, false);
   assert.equal(ui.conversation.gate.hint, '当前 45K，满 120K 自动启动保温');
+  assert.equal(ui.conversation.notice, null);
+});
+
+test('the notice explains an account switch or a context above the cache limit', () => {
+  const switching = buildUiState({ state: stateWith({ awaitingAccountWarm: true }), config, audit: [], now: NOW });
+  assert.equal(switching.conversation.notice.kind, 'account');
+  assert.match(switching.conversation.notice.text, /已切换账号 · 待发言预热缓存/);
+
+  const tooBig = buildUiState({ state: stateWith({ contextOverCacheLimit: true }), config, audit: [], now: NOW });
+  assert.equal(tooBig.conversation.notice.kind, 'context');
+  assert.match(tooBig.conversation.notice.text, /建议 \/compact/);
 });
 
 test('an empty state still produces a renderable payload', () => {

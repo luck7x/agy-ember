@@ -67,6 +67,8 @@ const STYLE = `
   .guard-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .guard-model { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .guard-hint { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+  .notice { color: var(--accent); }
+  .notice[hidden] { display: none; }
 
   .trip {
     display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10.5px;
@@ -162,6 +164,9 @@ const SCRIPT = `
     $('#title').textContent = c.title || s.headline || '暂无守护会话';
     $('#model').textContent = c.modelText || '未接入任何对话';
     $('#gate').textContent = c.gate ? c.gate.hint : '';
+    const notice = $('#notice');
+    notice.textContent = c.notice ? c.notice.text : '';
+    notice.hidden = !c.notice;
 
     const trip = $('#trip');
     trip.hidden = s.status !== 'TRIPPED';
@@ -301,6 +306,7 @@ export function renderPanelHtml() {
     <div class="guard-title" id="title">暂无守护会话</div>
     <div class="guard-model" id="model">未接入任何对话</div>
     <div class="guard-hint" id="gate"></div>
+    <div class="guard-hint notice" id="notice" hidden></div>
   </div>
 
   <div class="trip" id="trip" data-act="clear-trip" hidden>

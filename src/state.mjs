@@ -28,6 +28,7 @@ export function defaultState(now = Date.now()) {
     armed: false,
     armedAt: null,
     pinnedCascadeId: null,
+    accountHash: null,
     config: normalizeConfig(DEFAULTS),
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
     learners: {},
@@ -114,6 +115,10 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     tripReason: null,
     dirtyTail: 0,
     activityPending: false,
+    awaitingAccountWarm: false,
+    contextOverCacheLimit: false,
+    settledAt: null,
+    turnGapMs: null,
     handoffAt: null,
     handoffFiles: 0,
     compactAt: null,

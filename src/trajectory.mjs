@@ -100,18 +100,29 @@ export function modelOf(trajectory) {
  * and the conversation gets a CORTEX_STEP_TYPE_ERROR_MESSAGE step. With
  * `{plannerConfig:{planModel}}` it succeeds and produces a normal PLANNER_RESPONSE.
  *
- * The renderer's own revert call passes the conversation's full config as `overrideConfig`,
- * so we prefer a config that was persisted on a previous user step and only fall back to
- * the minimal `{plannerConfig:{planModel}}` shape.
+ * But `plannerConfig.planModel` alone is *not* the user's real config: a UI-sent message carries
+ * `userConfig` with the thinking tier and other fields, and pinging with a stripped config would
+ * change the request shape and risk the prefix. So whatever the trajectory gives us is deep-copied
+ * verbatim; the caller decides whether a fallback is allowed (see refreshConversation).
  */
 export function cascadeConfigFor(trajectory, { model = null } = {}) {
   const steps = stepsOf(trajectory);
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const config = steps[i]?.userInput?.userConfig;
-    if (config?.plannerConfig?.planModel) return { plannerConfig: { ...config.plannerConfig } };
+    if (config && typeof config === 'object' && Object.keys(config).length) {
+      return JSON.parse(JSON.stringify(config));
+    }
   }
   const resolved = model ?? modelOf(trajectory);
   return resolved ? { plannerConfig: { planModel: resolved } } : null;
+}
+
+/** True when a step actually carries a user-supplied config (not our fallback shape). */
+export function hasUserConfig(steps) {
+  return (steps ?? []).some((step) => {
+    const config = step?.userInput?.userConfig;
+    return Boolean(config && typeof config === 'object' && Object.keys(config).length);
+  });
 }
 
 /** Context size the model saw last, straight from the generator metadata. */

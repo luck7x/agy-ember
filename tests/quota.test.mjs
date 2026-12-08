@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  budgetPercent, formatQuota, isSettled, marginalRatio, modelQuota, parseUserStatus, sampleSettled,
+  accountHashOf, budgetPercent, formatQuota, isSettled, marginalRatio, modelQuota, parseUserStatus, sampleSettled,
 } from '../src/quota.mjs';
 
 const fixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'userstatus.json'), 'utf8'));
@@ -98,6 +98,17 @@ test('budgetPercent falls back to the plan pair only when no model has a fractio
     },
   });
   assert.equal(budgetPercent(legacyOnly, 'MODEL_PLACEHOLDER_M532'), 40);
+});
+
+test('parseUserStatus derives a short, irreversible account fingerprint', () => {
+  const parsed = parseUserStatus(fixture);
+  assert.match(parsed.accountHash, /^[0-9a-f]{12}$/);
+  assert.equal(JSON.stringify(parsed).includes('fixture@example.invalid'), false, 'the email is never kept');
+
+  const other = parseUserStatus({ userStatus: { email: 'someone-else@example.invalid' } });
+  assert.notEqual(other.accountHash, parsed.accountHash);
+  assert.equal(accountHashOf({}), null);
+  assert.equal(accountHashOf({ email: 'A@B.c' }), accountHashOf({ email: 'a@b.c' }), 'case-insensitive');
 });
 
 test('an exhausted model reports 0%, which must trip the guard', () => {

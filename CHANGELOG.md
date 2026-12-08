@@ -3,6 +3,42 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [1.1.2] — 2026-12-08
+
+Four fixes, all of them observable in `audit.jsonl` + `state.json` after an account switch.
+
+### Fixed
+
+- **The ping config was silently downgraded.** `refreshConversation()` read only the last step
+  (`stepCount - 1`), which is a `PLANNER_RESPONSE` with no `userInput` — so `cascadeConfigFor()` fell
+  back to a bare `{plannerConfig:{planModel}}` and dropped the thinking tier with it. It now reaches
+  back far enough to include the newest `USER_INPUT` (`lastUserInputStepIndex`, at least 8 steps),
+  deep-copies the whole `userConfig`, and — when a build exposes no `userConfig` at all (this one
+  does not: UI turns carry `userAgentSpec` instead) — keeps the full config it already had instead of
+  degrading. The config is only rebuilt when the model actually changed.
+- **Account switches are detected and handled.** `parseUserStatus()` now derives a 12-hex
+  `accountHash` (SHA-256 of email/userId, never the email itself) stored as `state.accountHash`; when
+  it changes (or, for builds with no account field, when every model's `remainingFraction` jumps up
+  by more than 10 points) the plugin clears the `budget_floor` / `cache_miss` trips that the switch
+  invalidates and marks idle conversations `awaitingAccountWarm` — no guaranteed-cold 300K ping
+  before the user's own first message. That message clears the flag at settle.
+- **Trip recovery is differentiated.** `budget_floor` releases itself as soon as the conversation
+  model's real budget is back above the floor (new account or lowered slider); `cache_miss` releases
+  itself when the user speaks again; only `marginal_cost` stays sticky. If the user's *own* continuous
+  turn (over 300K context, gap under 2 minutes, same account) also came back with
+  `cacheReadTokens: 0`, the context is above the server's cache limit: the plugin says so
+  (`上下文已超后端缓存上限（~330K），建议 /compact`) and stops pinging instead of buying cold reads.
+- **The first ping no longer invents a 300 s gap.** `lastPingAt` is null on the first ping, and the
+  old code passed `ttlFallbackMs` into the learner — which is how a 2-minute Carbon model was
+  observed at 4.3 minutes. The gap is now measured from `settledAt` (or `lastSeenAt`), and a cold
+  miss can only ever *lower* the estimate below the model default.
+
+### Added
+
+- `accountHash` / `awaitingAccountWarm` / `contextOverCacheLimit` / `settledAt` / `turnGapMs` state
+  fields, and the two gentle notices in both surfaces.
+- **228 offline tests** (was 215).
+
 ## [1.1.1] — 2026-12-08
 
 Three fixes that came straight from a screenshot of the live window.
@@ -63,7 +99,7 @@ Two visual surfaces, one view model.
   `POST /api/action`, whitelisted config keys, token-gated writes, 405/404 that mean something.
 - **`ember ui`** — live capsule health per chat page (`--json`), plus `--serve` for the panel.
 - `showCapsule` config key.
-- **215 offline tests** (was 141): the view model, the HTTP routes, the CDP client (against a fake
+- **201 offline tests** (was 141): the view model, the HTTP routes, the CDP client (against a fake
   socket), the injector state machine, the capsule asset's contracts and the panel's contents.
 
 ### Measured, then chosen

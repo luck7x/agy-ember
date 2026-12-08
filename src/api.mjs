@@ -16,7 +16,7 @@ import { arm, disarm, getConversation, listConversations, saveState, setConfig }
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '1.1.1';
+export const VERSION = '1.1.2';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([

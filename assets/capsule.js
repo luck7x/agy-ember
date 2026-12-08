@@ -10,7 +10,7 @@
  * No HTTP, no polling from the page, no CSP surface.
  */
 (() => {
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = {
@@ -148,6 +148,9 @@
     .guard-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .guard-model { font-size: 10.5px; opacity: .7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .guard-hint { font-size: 10.5px; opacity: .62; margin-top: 2px; }
+    .notice { color: #ffd79a; opacity: .95; }
+    :host([data-theme="light"]) .notice { color: #8a5312; }
+    .notice[hidden] { display: none; }
 
     /* ---------- trip bar ---------- */
     .trip {
@@ -409,6 +412,7 @@
         title: shadow.querySelector('[data-f="title"]'),
         model: shadow.querySelector('[data-f="model"]'),
         gate: shadow.querySelector('[data-f="gate"]'),
+        notice: shadow.querySelector('[data-f="notice"]'),
         chip: shadow.querySelector('[data-f="chip"]'),
         trip: shadow.querySelector('[data-f="trip"]'),
         tripReason: shadow.querySelector('[data-f="tripReason"]'),
@@ -596,6 +600,10 @@
       if (r.title) r.title.textContent = c?.title || s.headline || '暂无守护会话';
       if (r.model) r.model.textContent = c ? c.modelText : '未接入任何对话';
       if (r.gate) r.gate.textContent = c?.gate?.hint ?? '';
+      if (r.notice) {
+        r.notice.textContent = c?.notice?.text ?? '';
+        r.notice.hidden = !c?.notice;
+      }
 
       if (r.trip) {
         const tripped = s.status === 'TRIPPED';
@@ -689,6 +697,7 @@
         <div class="guard-title" data-f="title">暂无守护会话</div>
         <div class="guard-model" data-f="model">未接入任何对话</div>
         <div class="guard-hint" data-f="gate"></div>
+        <div class="guard-hint notice" data-f="notice" hidden></div>
       </div>
 
       <div class="trip" data-f="trip" data-act="clear-trip" hidden>

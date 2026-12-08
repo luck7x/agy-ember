@@ -12,7 +12,7 @@ const asset = capsuleSource();
 
 test('the capsule asset is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '1\.1\.1'/);
+  assert.match(asset, /const VERSION = '1\.1\.2'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /ember\.capsule\.min/);
@@ -121,7 +121,7 @@ test('the asset ships in the installed file list', () => {
 });
 
 test('the capsule version is readable from the asset, so upgrades can hot-replace it', () => {
-  assert.equal(capsuleVersion(), '1.1.1');
+  assert.equal(capsuleVersion(), '1.1.2');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
 });
 

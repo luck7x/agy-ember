@@ -6,9 +6,9 @@ import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
 import { budgetPercent, parseUserStatus } from '../src/quota.mjs';
-import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, recordPingObservation, startWindow, tick } from '../src/scheduler.mjs';
+import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, startWindow, tick } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
-import { listSummaries } from '../src/trajectory.mjs';
+import { cascadeConfigFor, listSummaries } from '../src/trajectory.mjs';
 
 const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
 const config = normalizeConfig({});
@@ -118,17 +118,25 @@ test('a hibernating conversation is left alone', () => {
   assert.equal(decision.reason, 'hibernating');
 });
 
-test('applyUserReturn throws away the cached numbers and does not start the window yet', () => {
+test('applyUserReturn drops stale numbers but keeps the full config it already had', () => {
   const state = defaultState(NOW);
   const record = getConversation(state, 'cid-fixture', NOW);
+  const fullConfig = {
+    plannerConfig: {
+      planModel: 'MODEL_PLACEHOLDER_OLD',
+      thinkingLevel: 'THINKING_LEVEL_HIGH',
+      conversationalConfig: { temperature: 0.2 },
+    },
+  };
   Object.assign(record, {
     ttlMs: 300000,
     contextTokens: 40000,
     model: 'MODEL_PLACEHOLDER_OLD',
-    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_OLD' } },
+    cascadeConfig: fullConfig,
     compactAt: new Date(NOW - 60000).toISOString(),
     windowEndsAt: new Date(NOW + 5 * 60000).toISOString(),
     lastUserInputStepIndex: 0,
+    lastUserInputTime: new Date(NOW - 45000).toISOString(),
   });
 
   applyUserReturn({
@@ -144,10 +152,28 @@ test('applyUserReturn throws away the cached numbers and does not start the wind
   assert.equal(record.lastUserInputStepIndex, 12);
   assert.equal(record.activityPending, true, 'the idle clock waits for the agent to settle');
   assert.equal(record.contextTokens, null, 'a grown conversation must be re-measured');
-  assert.equal(record.model, null, 'the user may have switched models mid-conversation');
-  assert.equal(record.cascadeConfig, null);
+  assert.equal(record.model, 'MODEL_PLACEHOLDER_OLD', 'the model stays until the tail proves otherwise');
+  assert.deepEqual(record.cascadeConfig, fullConfig, 'the full user config is never downgraded to a bare planModel');
+  assert.equal(record.turnGapMs, 45000, 'the gap between the two user messages is measured');
   assert.equal(record.windowEndsAt, new Date(NOW + 5 * 60000).toISOString(), 'the old window is not extended by a user message');
   assert.equal(state.activeCascadeId, 'cid-fixture');
+});
+
+test('a cache_miss trip clears itself when the user speaks again', () => {
+  const state = defaultState(NOW);
+  const record = getConversation(state, 'cid-fixture', NOW);
+  Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: 'cache_miss' });
+
+  applyUserReturn({
+    state,
+    record,
+    summary: { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 5, stepCount: 6 },
+    config,
+    now: NOW,
+  });
+
+  assert.equal(record.state, SCHEDULER_STATE.ACTIVE);
+  assert.equal(record.tripReason, null);
 });
 
 test('startWindow starts the clock from now and uses the per-model TTL', () => {
@@ -272,9 +298,30 @@ function settleLs({ summary = summaryOf(), steps, generatorMetadata }) {
     calls,
     async getUserStatus() { return { userStatus: {} }; },
     async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': summary } }; },
-    async getTrajectorySteps(cid, offset) { calls.push(`steps:${offset}`); return { steps }; },
+    // Honour the offset like the real server: return everything from `offset` to the end.
+    async getTrajectorySteps(cid, offset) {
+      calls.push(`steps:${offset}`);
+      return { steps: steps.slice(Math.max(0, offset)) };
+    },
     async getGeneratorMetadata(cid, offset) { calls.push(`gm:${offset}`); return { generatorMetadata }; },
   };
+}
+
+/** A 13-step conversation whose newest user turn (index 11) and answer (index 12) matter. */
+function fullTrail(userConfig = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } }) {
+  const filler = Array.from({ length: 11 }, () => ({ type: 'CORTEX_STEP_TYPE_GENERIC' }));
+  return [
+    ...filler,
+    {
+      type: 'CORTEX_STEP_TYPE_USER_INPUT',
+      metadata: { createdAt: '2026-12-08T09:59:00.000Z' },
+      userInput: { items: [{ text: 'go on' }], userConfig },
+    },
+    {
+      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+      metadata: { createdAt: '2026-12-08T10:00:00.000Z', modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '1000' } },
+    },
+  ];
 }
 
 const settleSteps = [
@@ -318,7 +365,7 @@ test('a settled agent starts the idle clock from now and re-reads context, model
     nextPingAt: new Date(NOW - 30000).toISOString(),
   });
 
-  const ls = settleLs({ steps: settleSteps, generatorMetadata: settleGenerator });
+  const ls = settleLs({ steps: fullTrail(), generatorMetadata: settleGenerator });
   const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
 
   assert.equal(result.reason, 'settled');
@@ -376,7 +423,7 @@ test('a running agent never starts the idle clock', async () => {
 
   const ls = settleLs({
     summary: summaryOf({ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 20 }),
-    steps: settleSteps,
+    steps: fullTrail(),
     generatorMetadata: settleGenerator,
   });
   const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
@@ -481,7 +528,7 @@ test('settle resolves the human model label, its real budget and a label-based T
     nextPingAt: new Date(NOW - 30000).toISOString(),
   });
 
-  const ls = settleLs({ steps: settleSteps, generatorMetadata: settleGenerator });
+  const ls = settleLs({ steps: fullTrail(), generatorMetadata: settleGenerator });
   ls.getUserStatus = async () => userStatusFixture;
 
   const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
@@ -501,7 +548,7 @@ test('a Carbon label wins over the enum when seeding the TTL', () => {
   assert.equal(record.pingIntervalMs, Math.round(120000 * 0.85));
 });
 
-test('a tripped guard survives a new user turn and a settle', async () => {
+test('a marginal_cost trip survives a new user turn and a settle', async () => {
   const state = defaultState(NOW);
   arm(state, NOW);
   const record = getConversation(state, 'cid-1', NOW);
@@ -513,7 +560,7 @@ test('a tripped guard survives a new user turn and a settle', async () => {
     model: 'MODEL_PLACEHOLDER_M532',
     cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
     state: SCHEDULER_STATE.TRIPPED,
-    tripReason: 'cache_miss',
+    tripReason: 'marginal_cost',
     activityPending: false,
     windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
     expiringAt: new Date(NOW + 19 * 60000).toISOString(),
@@ -522,21 +569,275 @@ test('a tripped guard survives a new user turn and a settle', async () => {
 
   const ls = settleLs({
     summary: summaryOf({ stepCount: 13, lastUserInputStepIndex: 12 }),
-    steps: settleSteps,
+    steps: fullTrail(),
     generatorMetadata: settleGenerator,
   });
 
   const returned = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
   assert.equal(returned.reason, 'user_returned');
-  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'the user message does not clear the breaker');
-  assert.equal(record.tripReason, 'cache_miss');
+  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'an expensive ping stays sticky');
+  assert.equal(record.tripReason, 'marginal_cost');
 
   const settled = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
   assert.equal(settled.reason, 'settled');
-  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'settling does not clear the breaker either');
-  assert.equal(record.tripReason, 'cache_miss');
+  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'settling does not clear it either');
+  assert.equal(record.tripReason, 'marginal_cost');
 
   const afterwards = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
   assert.equal(afterwards.action, 'idle');
-  assert.match(afterwards.reason, /tripped:cache_miss/);
+  assert.match(afterwards.reason, /tripped:marginal_cost/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// v1.1.2
+// ---------------------------------------------------------------------------------------------
+
+function fakeTailLs(steps) {
+  return {
+    async getTrajectorySteps(cid, offset) { return { steps: steps.slice(Math.max(0, offset)) }; },
+    async getGeneratorMetadata() { return { generatorMetadata: [] }; },
+  };
+}
+
+function trailWithUserConfig(userConfig, { model = 'MODEL_PLACEHOLDER_M427' } = {}) {
+  const filler = Array.from({ length: 11 }, () => ({ type: 'CORTEX_STEP_TYPE_GENERIC' }));
+  return [
+    ...filler,
+    {
+      type: 'CORTEX_STEP_TYPE_USER_INPUT',
+      metadata: { createdAt: new Date(NOW - 30000).toISOString() },
+      userInput: { items: [{ text: 'hi' }], userConfig },
+    },
+    {
+      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+      metadata: { createdAt: new Date(NOW).toISOString(), modelUsage: { model, inputTokens: '300', cacheReadTokens: '300000' } },
+    },
+  ];
+}
+
+test('refreshConversation reaches back far enough to include the newest USER_INPUT', async () => {
+  const state = defaultState(NOW);
+  const record = getConversation(state, 'cid-x', NOW);
+  const fullConfig = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427', thinkingLevel: 'THINKING_LEVEL_HIGH' }, conversational: { temperature: 0.2 } };
+  Object.assign(record, { stepCount: 12, lastUserInputStepIndex: 12, model: 'MODEL_PLACEHOLDER_M427' });
+
+  const ls = fakeTailLs(trailWithUserConfig(fullConfig));
+  const result = await refreshConversation({ ls, record, now: NOW });
+
+  assert.equal(result.steps.length, 9, 'offset 4 → 9 tail steps, not just the last one');
+  assert.deepEqual(record.cascadeConfig, fullConfig, 'the whole userConfig is kept, including the thinking tier');
+  assert.equal(record.stepCount, 13);
+});
+
+test('cascadeConfigFor deep-copies every userConfig field', () => {
+  const config = { plannerConfig: { planModel: 'M', thinkingLevel: 'HIGH' }, extra: { nested: [1, 2] } };
+  const copy = cascadeConfigFor({ steps: [{ userInput: { userConfig: config } }] });
+  assert.deepEqual(copy, config);
+  assert.notEqual(copy, config, 'a copy, so nothing can mutate the source');
+});
+
+test('refreshConversation never downgrades a full config when the tail has no userConfig', async () => {
+  const state = defaultState(NOW);
+  const record = getConversation(state, 'cid-y', NOW);
+  const fullConfig = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427', thinkingLevel: 'THINKING_LEVEL_HIGH' } };
+  Object.assign(record, { stepCount: 12, lastUserInputStepIndex: 12, model: 'MODEL_PLACEHOLDER_M427', cascadeConfig: fullConfig });
+
+  const trail = trailWithUserConfig(null);
+  await refreshConversation({ ls: fakeTailLs(trail), record, now: NOW });
+  assert.deepEqual(record.cascadeConfig, fullConfig, 'no userConfig + same model → keep what we had');
+});
+
+test('refreshConversation rebuilds the config when the model actually changed', async () => {
+  const state = defaultState(NOW);
+  const record = getConversation(state, 'cid-z', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    lastUserInputStepIndex: 12,
+    model: 'MODEL_PLACEHOLDER_M427',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427', thinkingLevel: 'HIGH' } },
+  });
+
+  await refreshConversation({
+    ls: fakeTailLs(trailWithUserConfig(null, { model: 'MODEL_PLACEHOLDER_M535' })),
+    record,
+    now: NOW,
+  });
+  assert.equal(record.model, 'MODEL_PLACEHOLDER_M535');
+  assert.deepEqual(record.cascadeConfig, { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } });
+});
+
+test('the first ping measures against settledAt, not a fake 300 s gap', () => {
+  assert.equal(pingAnchorGapMs({ lastPingAt: null, settledAt: new Date(NOW - 45000).toISOString(), lastSeenAt: new Date(NOW - 900000).toISOString() }, NOW), 45000);
+  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 120000).toISOString(), settledAt: new Date(NOW - 45000).toISOString() }, NOW), 120000, 'a real ping gap wins');
+  assert.equal(pingAnchorGapMs({}, NOW), 0);
+});
+
+test('a cold miss can never raise a model TTL above its default', () => {
+  const state = defaultState(NOW);
+  const observation = recordPingObservation(state, 'MODEL_PLACEHOLDER_M427', {
+    gapMs: 300000,
+    usage: { inputTokens: '300699' },
+    config,
+    label: 'Gemini 4 Carbon (High)',
+  });
+  assert.equal(observation.ttlMs, 120000, 'Carbon default is 2.0m; a 300 s miss must not inflate it');
+  assert.ok(observation.ttlMs <= 120000);
+});
+
+test('a warm hit may still raise the estimate above the default', () => {
+  const state = defaultState(NOW);
+  const observation = recordPingObservation(state, 'MODEL_PLACEHOLDER_M427', {
+    gapMs: 300000,
+    usage: { inputTokens: '300', cacheReadTokens: '300000' },
+    config,
+    label: 'Gemini 4 Carbon (High)',
+  });
+  assert.ok(observation.ttlMs >= 120000);
+});
+
+test('an account switch clears the invalid trips and waits for the user to warm up', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  state.accountHash = 'aaaaaaaaaaaa';
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 200000,
+    model: 'MODEL_PLACEHOLDER_M427',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427' } },
+    state: SCHEDULER_STATE.TRIPPED,
+    tripReason: 'cache_miss',
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+  });
+
+  const ls = {
+    async getUserStatus() {
+      return { userStatus: { email: 'new-account@example.invalid', planStatus: {}, cascadeModelConfigData: { clientModelConfigs: [] } } };
+    },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': summaryOf({ stepCount: 12 }) } }; },
+    async getTrajectorySteps() { return { steps: [] }; },
+    async getGeneratorMetadata() { return { generatorMetadata: [] }; },
+  };
+
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(result.reason, 'awaiting_account_warm');
+  assert.equal(record.state, SCHEDULER_STATE.ACTIVE, 'the cache_miss trip is cleared');
+  assert.equal(record.tripReason, null);
+  assert.equal(record.awaitingAccountWarm, true);
+  assert.notEqual(state.accountHash, 'aaaaaaaaaaaa');
+  assert.match(state.accountHash, /^[0-9a-f]{12}$/);
+
+  // The user speaks → awaiting clears and normal warming resumes.
+  applyUserReturn({
+    state,
+    record,
+    summary: { status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 13, stepCount: 14 },
+    config,
+    now: NOW,
+  });
+  assert.equal(record.awaitingAccountWarm, false);
+  assert.equal(record.settledAfterAccountSwitch, true);
+});
+
+test('budget_floor clears itself once the real budget is back above the floor', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 200000,
+    model: 'MODEL_PLACEHOLDER_M427',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427' } },
+    state: SCHEDULER_STATE.TRIPPED,
+    tripReason: 'budget_floor',
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+    expiringAt: new Date(NOW + 19 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+  });
+
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'same@example.invalid',
+          planStatus: {},
+          cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M427' }, quotaInfo: { remainingFraction: 0.9 } }] },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': summaryOf({ stepCount: 12 }) } }; },
+  };
+  state.accountHash = 'aaaaaaaaaaaa';
+
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.notEqual(record.state, SCHEDULER_STATE.TRIPPED, 'a recovered budget releases the trip on its own');
+  assert.equal(record.tripReason, null);
+  assert.notEqual(result.reason, 'tripped:budget_floor');
+});
+
+test('a stale cache_miss trip clears at settle when the user turn was cached', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 200000,
+    model: 'MODEL_PLACEHOLDER_M427',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427' } },
+    state: SCHEDULER_STATE.TRIPPED,
+    tripReason: 'cache_miss',
+    activityPending: true,
+    turnGapMs: 60000,
+  });
+
+  const ls = settleLs({ steps: fullTrail(), generatorMetadata: settleGenerator });
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+
+  assert.equal(result.reason, 'settled');
+  assert.equal(record.state, SCHEDULER_STATE.WARM, 'the user turn answered the cache question');
+  assert.equal(record.tripReason, null);
+});
+
+test('a cold user turn above the server cache limit is flagged instead of pinged', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    generatorCount: 2,
+    lastUserInputStepIndex: 12,
+    contextTokens: 330000,
+    model: 'MODEL_PLACEHOLDER_M427',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427' } },
+    state: SCHEDULER_STATE.ACTIVE,
+    activityPending: true,
+    turnGapMs: 60000,
+    settledAfterAccountSwitch: false,
+  });
+
+  const trail = trailWithUserConfig(null);
+  trail[12].metadata.modelUsage = { model: 'MODEL_PLACEHOLDER_M427', inputTokens: '300699' }; // cold
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': summaryOf({ stepCount: 13 }) } }; },
+    async getTrajectorySteps(cid, offset) { return { steps: trail.slice(Math.max(0, offset)) }; },
+    async getGeneratorMetadata() {
+      return { generatorMetadata: [{ chatModel: { model: 'MODEL_PLACEHOLDER_M427', chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 330000 } } } }] };
+    },
+  };
+
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(result.reason, 'settled');
+  assert.equal(record.contextOverCacheLimit, true);
+
+  const decision = decide({ record, config, nowMs: NOW + 60000, quotaPercent: 90 });
+  assert.equal(decision.action, 'idle');
+  assert.equal(decision.reason, 'context_over_cache_limit', 'no blind ping above the cache limit');
 });

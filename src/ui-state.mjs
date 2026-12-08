@@ -234,6 +234,15 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     }
     : null;
 
+  // Gentle, specific notices — never a blind ping and never a scary red banner.
+  const notice = record
+    ? (record.awaitingAccountWarm === true
+      ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
+      : record.contextOverCacheLimit === true
+        ? { kind: 'context', text: '上下文已超后端缓存上限（~330K），建议 /compact' }
+        : null)
+    : null;
+
   const modelName = modelTextOf({ label, model: record?.model });
   const ttlMs = record?.ttlMs ?? null;
 
@@ -265,6 +274,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
         tripReason: record.tripReason ?? null,
         tripText: record.tripReason ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护') : null,
         gate,
+        notice,
         windowEndsAt: record.windowEndsAt ?? null,
         remainingMs,
         remainingText: formatCountdown(remainingMs),

@@ -27,9 +27,12 @@ import { pingConversation } from './ping.mjs';
 import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
 import { evaluateGuard } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
-import { cascadeConfigFor, contextTokens, isRunning, listSummaries, modelOf, numSteps } from './trajectory.mjs';
+import { cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastUsage, listSummaries, modelOf, numSteps } from './trajectory.mjs';
 import { defaultTtlForModel, learnerTtlMs, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
+
+/** Above this the server stops serving the prefix from cache, even for the user's own turns. */
+export const SERVER_CACHE_LIMIT_TOKENS = 300000;
 
 export const SCHEDULER_STATE = {
   ACTIVE: 'ACTIVE',
@@ -49,6 +52,11 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   if (!record) return { action: 'idle', reason: 'no_active_conversation' };
   if (record.state === SCHEDULER_STATE.TRIPPED) return { action: 'idle', reason: `tripped:${record.tripReason ?? 'unknown'}` };
   if (isRunning(record.status)) return { action: 'idle', reason: 'conversation_busy' };
+  // A brand-new account has no cache for this conversation: the first ping would be a full-price
+  // 300K read. Wait for the user's own first message to warm the prefix.
+  if (record.awaitingAccountWarm === true) return { action: 'idle', reason: 'awaiting_account_warm' };
+  // The server stopped caching this context; pinging would just buy cold reads.
+  if (record.contextOverCacheLimit === true) return { action: 'idle', reason: 'context_over_cache_limit' };
 
   if (quotaPercent !== null && quotaPercent !== undefined && quotaPercent < config.minQuotaPercent) {
     return { action: 'trip', reason: 'budget_floor', waitMs: config.pollIntervalMs };
@@ -144,17 +152,28 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
  * when the user's message landed.
  */
 export function applyUserReturn({ state, record, summary, config, now = Date.now() }) {
+  const previousInputAt = parseTime(record.lastUserInputTime);
+  const trip = record.tripReason;
+  // A user message re-warms the cache by itself, so a cache_miss trip is meaningless now. A quota
+  // trip and an expensive-ping trip are not: those stay until they clear on their own or a human
+  // clears them.
+  const clearTrip = record.state === SCHEDULER_STATE.TRIPPED && trip === 'cache_miss';
+  const keepTrip = record.state === SCHEDULER_STATE.TRIPPED && !clearTrip;
+  const wasAwaiting = record.awaitingAccountWarm === true;
+
   Object.assign(record, {
     status: summary.status,
     lastUserInputStepIndex: summary.lastUserInputStepIndex ?? record.lastUserInputStepIndex,
     lastUserInputTime: summary.lastUserInputTime ?? record.lastUserInputTime,
     stepCount: summary.stepCount ?? record.stepCount,
     contextTokens: null,
-    cascadeConfig: null,
-    model: null,
-    // A tripped guard stays tripped until a human clears it: a breaker that resets itself on the
-    // next user message would retry forever.
-    state: record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
+    turnGapMs: previousInputAt ? Math.max(0, now - previousInputAt) : null,
+    // The user spoke: whatever account warm-up we were waiting for just happened.
+    awaitingAccountWarm: false,
+    settledAfterAccountSwitch: wasAwaiting,
+    contextOverCacheLimit: false,
+    state: keepTrip ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
+    tripReason: keepTrip ? trip : null,
     activityPending: true,
     compactAt: null,
     lastSeenAt: iso(now),
@@ -198,19 +217,38 @@ export function annotateQuota(record, quota) {
 }
 
 /**
- * Cheap refresh after the conversation moved on by itself: tail steps for the model and the
- * cascade config (~6 KB), generator-metadata tail for the context size. Throws when the tail
- * tells us nothing, so the caller can fall back to a full attach.
+ * Cheap refresh after the conversation moved on by itself: tail steps for the model, the user's
+ * config and the context size.
+ *
+ * The tail must include the newest USER_INPUT — reading only `stepCount - 1` returns the last
+ * PLANNER_RESPONSE, whose `userInput` does not exist, and `cascadeConfigFor` would then degrade to
+ * a bare `{plannerConfig:{planModel}}` and drop the thinking tier. So we look back far enough to
+ * cover `lastUserInputStepIndex` (and at least a handful of steps).
  */
 export async function refreshConversation({ ls, record, now = Date.now() }) {
-  const offset = Math.max(0, (record.stepCount ?? 1) - 1);
+  const stepCount = record.stepCount ?? 0;
+  const base = Math.max(0, stepCount - 1);
+  const wanted = Math.min(record.lastUserInputStepIndex ?? base, Math.max(0, stepCount - 8));
+  const offset = Math.max(0, Math.min(base, wanted));
+
   const tail = await ls.getTrajectorySteps(record.cascadeId, offset);
   const steps = tail?.steps ?? [];
   if (!steps.length) throw new Error('empty trajectory tail');
 
   const model = modelOf({ steps }) ?? record.model ?? null;
-  const cascadeConfig = cascadeConfigFor({ steps })
-    ?? (model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null);
+  const modelChanged = Boolean(model && record.model && model !== record.model);
+
+  let cascadeConfig;
+  if (hasUserConfig(steps)) {
+    // A real userConfig is present: deep-copy it verbatim (thinking tier and friends included).
+    cascadeConfig = cascadeConfigFor({ steps });
+  } else if (!modelChanged && record.cascadeConfig) {
+    // No userConfig in this build's USER_INPUT steps — keep the full config we already had rather
+    // than downgrading to a bare planModel.
+    cascadeConfig = record.cascadeConfig;
+  } else {
+    cascadeConfig = model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null;
+  }
 
   let context = record.contextTokens ?? null;
   let generatorCount = record.generatorCount ?? 0;
@@ -234,16 +272,66 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
     stepCount: offset + steps.length,
     lastSeenAt: iso(now),
   });
-  return record;
+  return { record, steps, usage: lastUsage(steps) };
 }
 
 /** Fold one ping observation into the right per-model bucket. */
 export function recordPingObservation(state, model, { gapMs, usage, config, label = null }) {
   const current = learnerFor(state, model);
   const learner = observePing(current, { gapMs, usage });
-  const ttlMs = learnerTtlMs(learner, defaultTtlForModel(model, config.ttlFallbackMs, label ?? ''));
+  const fallbackTtl = defaultTtlForModel(model, config.ttlFallbackMs, label ?? '');
+  let ttlMs = learnerTtlMs(learner, fallbackTtl);
+  // A cold miss may only ever *lower* the estimate: a 300K cold read must not raise a 2-minute
+  // Carbon model to 4.3 minutes just because the gap happened to be large.
+  const cached = Number(usage?.cacheReadTokens ?? 0);
+  if (!(cached > 0)) ttlMs = Math.min(ttlMs, fallbackTtl);
   setLearner(state, model, { ...learner, label: label ?? current.label ?? null });
   return { learner, ttlMs, pingIntervalMs: pingIntervalMs(ttlMs, config.pingIntervalRatio) };
+}
+
+/**
+ * Did the signed-in account change?
+ *
+ * Primary signal: a short hash of the account identity. Fallback for builds that expose no account
+ * field: every model's remainingFraction jumping up by more than 10 points (usage only goes down,
+ * so a jump means a different account).
+ */
+export function detectAccountSwitch(state, quota) {
+  if (!quota) return { switched: false, reason: 'no-quota' };
+
+  const incoming = quota.accountHash ?? null;
+  const known = state.accountHash ?? null;
+  const hashChanged = Boolean(incoming && known && incoming !== known);
+  if (incoming) state.accountHash = incoming;
+  if (hashChanged) return { switched: true, reason: 'account_changed' };
+
+  // The fallback runs whether or not an account field exists: usage only ever goes down, so a
+  // jump of more than 10 points means a different account (or a monthly reset).
+  const fractions = (quota.models ?? [])
+    .map((entry) => entry.remainingFraction)
+    .filter((value) => Number.isFinite(value));
+  if (!fractions.length) return { switched: false, reason: incoming ? 'account_same' : 'no-signal' };
+
+  const worst = Math.min(...fractions);
+  const previous = state.lastRemainingFraction;
+  state.lastRemainingFraction = worst;
+  if (Number.isFinite(previous) && worst - previous > 0.10) return { switched: true, reason: 'quota_jump' };
+  return { switched: false, reason: incoming ? 'account_same' : 'no-signal' };
+}
+
+/** Clear the trips a new account invalidates; the rest stay sticky. */
+export function clearAccountTrips(state) {
+  let cleared = 0;
+  for (const record of Object.values(state.conversations ?? {})) {
+    const reason = record.tripReason;
+    if (record.state !== SCHEDULER_STATE.TRIPPED) continue;
+    if (reason !== 'budget_floor' && reason !== 'cache_miss') continue;
+    record.state = SCHEDULER_STATE.ACTIVE;
+    record.tripReason = null;
+    record.contextOverCacheLimit = false;
+    cleared += 1;
+  }
+  return cleared;
 }
 
 /** Write the handoff index and re-arm the one-shot injection. */
@@ -320,6 +408,23 @@ export async function tick({
   }
 
   const quota = await readQuota(ls);
+
+  // A different account has no cache for these conversations: clear the trips that switch
+  // invalidates, and wait for the user's own first message to warm the prefix instead of firing a
+  // guaranteed-cold 300K ping.
+  const accountEvent = detectAccountSwitch(state, quota);
+  if (accountEvent.switched) {
+    const cleared = clearAccountTrips(state);
+    let waiting = 0;
+    for (const entry of Object.values(state.conversations ?? {})) {
+      if (entry.state === SCHEDULER_STATE.TRIPPED) continue;
+      entry.awaitingAccountWarm = true;
+      waiting += 1;
+    }
+    if (audit) appendAudit(auditEvent('account_switch', { reason: accountEvent.reason, cleared, waiting }, { now }));
+    log('info', 'account switch detected', { reason: accountEvent.reason, cleared, waiting });
+  }
+
   const all = await ls.getAllCascadeTrajectories();
   const summaries = listSummaries(all);
   const active = pickActive(state, summaries);
@@ -366,6 +471,26 @@ export async function tick({
     if (refreshed) {
       // The agent has settled: this is the moment the idle clock starts.
       annotateQuota(record, quota);
+
+      // Did the user's own just-finished turn also come back cold at a huge context? If the cache
+      // is genuinely above the server's limit, pinging would only buy cold reads — say so instead.
+      const usage = refreshed.usage;
+      const cached = Number(usage?.cacheReadTokens ?? 0);
+      const continued = Number.isFinite(record.turnGapMs) && record.turnGapMs < 120000;
+      const huge = (record.contextTokens ?? 0) > SERVER_CACHE_LIMIT_TOKENS;
+      if (!cached && continued && huge && record.settledAfterAccountSwitch !== true) {
+        record.contextOverCacheLimit = true;
+      }
+      record.settledAt = iso(now);
+      record.settledAfterAccountSwitch = false;
+
+      // The user's own turn just finished, so the cache question is settled: a cache_miss trip from
+      // before it is stale. (A cold, huge, continuous turn is handled by the notice above instead.)
+      if (record.state === SCHEDULER_STATE.TRIPPED && record.tripReason === 'cache_miss') {
+        record.state = SCHEDULER_STATE.WARM;
+        record.tripReason = null;
+      }
+
       startWindow({ record, config, learner: learnerFor(state, record.model), now });
       Object.assign(record, {
         activityPending: false,
@@ -378,6 +503,7 @@ export async function tick({
           stepCount: record.stepCount,
           model: record.model,
           contextTokens: record.contextTokens,
+          userTurnCached: Boolean(cached),
         }, { now }));
       }
       if (save) saveState(state);
@@ -407,6 +533,16 @@ export async function tick({
   // (availablePromptCredits) is a static placeholder on 2.0.
   annotateQuota(record, quota);
   const quotaPercent = record.budgetPercent;
+
+  // (a) budget_floor clears itself the moment the real budget is back above the floor — a new
+  // account, or a lowered slider. cache_miss clears on the user's next message; marginal_cost
+  // stays sticky on purpose.
+  if (record.state === SCHEDULER_STATE.TRIPPED && record.tripReason === 'budget_floor'
+    && Number.isFinite(quotaPercent) && quotaPercent >= config.minQuotaPercent) {
+    record.state = SCHEDULER_STATE.WARM;
+    record.tripReason = null;
+    if (audit) appendAudit(auditEvent('recover', { cascadeId: active.cascadeId, reason: 'budget_recovered', budgetPercent: quotaPercent }, { now }));
+  }
 
   const decision = decide({ record, config, nowMs: now, quotaPercent });
   log('debug', 'decision', { cascadeId: active.cascadeId, ...decision });
@@ -439,10 +575,23 @@ export async function tick({
   return result;
 }
 
+/**
+ * The real idle gap before a ping. On the very first ping `lastPingAt` is null, and falling back to
+ * `ttlFallbackMs` would teach the learner a 300 s gap that never happened (that is how a 2-minute
+ * Carbon model got inflated to 4.3 minutes).
+ */
+export function pingAnchorGapMs(record, now = Date.now()) {
+  const anchor = parseTime(record?.lastPingAt)
+    ?? parseTime(record?.settledAt)
+    ?? parseTime(record?.lastSeenAt)
+    ?? now;
+  return Math.max(0, now - anchor);
+}
+
 async function runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit }) {
   const modelBefore = modelQuota(quota, record.model);
   const beforeFraction = modelBefore?.remainingFraction ?? null;
-  const gapMs = parseTime(record.lastPingAt) === null ? null : now - parseTime(record.lastPingAt);
+  const gapMs = pingAnchorGapMs(record, now);
 
   const outcome = await pingConversation({
     ls,
@@ -457,7 +606,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
 
   const observation = outcome.ok
     ? recordPingObservation(state, record.model, {
-      gapMs: gapMs ?? config.ttlFallbackMs,
+      gapMs,
       usage: outcome.usage,
       config,
       label: record.modelLabel ?? modelBefore?.label ?? null,
