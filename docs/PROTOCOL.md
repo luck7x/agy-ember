@@ -212,7 +212,62 @@ stdout → { injectSteps: [ { systemMessage: { systemMessage, metadata } } ], te
 either way: under `restart_policy: always` a throwing entry point becomes a crash loop, so nothing
 in `sidecars/ember/main.mjs` is allowed to throw.
 
-## 7. What is *not* used, and why
+## 6. Renderer CDP (used only by the capsule)
+
+Measured on this machine:
+
+```
+%APPDATA%/Antigravity/DevToolsActivePort   →  "50709\n/devtools/browser/<uuid>"
+GET http://127.0.0.1:50709/json/list      →  [ {type:'page',
+                                               url:'https://127.0.0.1:50812/c/<cid>?project=<id>',
+                                               webSocketDebuggerUrl:'ws://127.0.0.1:50709/devtools/page/<id>' },
+                                             {type:'iframe', url:'plugin://agy-powertools--inspector-<port>/…'} ]
+```
+
+Each page target exposes its own `webSocketDebuggerUrl`, so a client can connect straight to the page
+— no `Target.attachToTarget` and no session juggling. The capsule uses exactly four methods:
+
+```
+Runtime.enable
+Page.enable
+Runtime.addBinding            { name: '__emberHost' }          # page → node
+Runtime.evaluate              { expression }                   # node → page
+Page.addScriptToEvaluateOnNewDocument { source }               # survive a reload
+```
+
+The binding callback arrives as `Runtime.bindingCalled { name, payload }`; replies are just another
+`Runtime.evaluate` of `__emberCapsule.apply({...})`. Node 22's global `WebSocket` is enough — the
+plugin has no `ws` dependency.
+
+### CSP, measured rather than assumed
+
+`GET https://127.0.0.1:<httpsPort>/` returns:
+
+```
+Content-Security-Policy: frame-ancestors 'self' http://localhost:* https://localhost:* …
+```
+
+There is no `connect-src` and no `default-src`, and the HTML carries no CSP `<meta>`; loopback is
+also exempt from mixed-content blocking. An HTTP call from the page to a sidecar port would therefore
+have worked. The binding bridge is still the chosen path because it needs no HTTP at all, adds no
+polling in the renderer, and is the same channel the injection already uses.
+
+## 7. Sidecar UI contract
+
+`sidecars/ember/sidecar.json` declares the panel the same way agy-powertools does:
+
+```json
+{ "has_web_ui": true,
+  "agent_permissions": { "allows_user_interactions": false },
+  "ui_config": { "display_name": "Ember",
+    "views": [ { "path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "Ember" } ] } }
+```
+
+`sidecar_sdk`'s `SidecarApp` requires `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and
+`ANTIGRAVITY_SIDECAR_WEB_PORT`; GET pages are open, non-GET requests must carry the UI token
+(`x-sidecar-token` header or `?token=`). The panel reads the token out of `location.search`.
+
+## 8. What is *not* used, and why
 
 - CDP (`DevToolsActivePort` → 57312): not needed; the LS HTTP API covers observation, pinging,
   reverting and compaction.

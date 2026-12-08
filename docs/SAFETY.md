@@ -134,7 +134,30 @@ truncated file that would poison the next start.
 | two writers | lock, loser stands down | `lock held by …` in `ember status` |
 | corrupt state | defaults, no crash | the conversation is simply re-attached |
 
-## 8. The honest limitations
+## 9. The UI surface
+
+Both surfaces are read-mostly and both are contained:
+
+| | Capsule (in page) | Panel (Aux Pane) |
+| :-- | :-- | :-- |
+| Delivery | CDP `Runtime.evaluate` + `Runtime.addBinding` | served by the sidecar's own port |
+| Containment | one `<div>` + one open shadow root | its own `plugin://` iframe |
+| Global CSS | none — every rule is inside the shadow root | none — its own document |
+| Host DOM | never touched beyond appending the host `<div>` | never touched |
+| Writes | config patch / action over the binding | `POST /api/config`, `POST /api/action`, token-gated |
+| Off switch | `showCapsule: false` (panel stays) | not loaded when the sidecar is not running |
+
+- The capsule is **passive**: no port scan, no DOM discovery, nothing at all unless
+  `DevToolsActivePort` exists and a loopback https chat page is present. It re-mounts after a reload
+  via `Page.addScriptToEvaluateOnNewDocument`.
+- Config writes from the UI go through the same `validatePatch` whitelist as everything else, then
+  the same clamping in `config.mjs`. The UI cannot write a key the plugin does not know.
+- The panel's own CSP is `default-src 'none'; connect-src 'self'`, so it cannot reach anything but
+  its own routes even if someone injects markup into it.
+- The UI never spends quota by itself: the only paid actions are behind the four buttons, and
+  "Hibernate" is a read + local write.
+
+## 10. The honest limitations
 
 1. **`targetWarmMinutes` is a ceiling, not a promise.** The real constraint is quota, not the TTL: as
    long as each ping lands inside the window the conversation could in principle stay warm forever.

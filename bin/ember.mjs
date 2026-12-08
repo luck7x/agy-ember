@@ -51,6 +51,7 @@ async function main(argv) {
     case 'clear-trip': return cmdClearTrip();
     case 'audit': return cmdAudit(flags);
     case 'install': return cmdInstall(flags);
+    case 'ui': return cmdUi(flags);
     case 'help': case '--help': case '-h': printHelp(); return 0;
     default:
       process.stderr.write(`unknown command: ${command}\n`);
@@ -334,6 +335,78 @@ function cmdAudit(flags) {
   return 0;
 }
 
+async function cmdUi(flags) {
+  const [{ readActivePort, listTargets, pickChatTargets, CdpClient }, { buildProbeScript }] = await Promise.all([
+    import('../src/cdp.mjs'),
+    import('../src/capsule.mjs'),
+  ]);
+
+  if (flags.serve) {
+    const port = Number.parseInt(flags.port ?? process.env.EMBER_UI_PORT ?? '17381', 10);
+    const { createApi } = await import('../src/api.mjs');
+    const { startHttpServer } = await import('../src/sidecar-ui.mjs');
+    const { renderPanelHtml } = await import('../src/panel.mjs');
+    const { readAuditTail } = await import('../src/audit.mjs');
+    const { mergeConfig, DEFAULTS, configFromEnv } = await import('../src/config.mjs');
+    const handler = createApi({
+      readState: () => loadState(),
+      readConfig: () => mergeConfig(mergeConfig(DEFAULTS, loadState().config), configFromEnv()),
+      readAudit: (limit) => readAuditTail(undefined, limit),
+      persist: (state) => saveState(state),
+      panelHtml: renderPanelHtml,
+    });
+    const server = await startHttpServer({ handler, port, log });
+    process.stdout.write(`ember panel: ${server.url}\n`);
+    await new Promise((resolve) => { process.on('SIGINT', resolve); process.on('SIGTERM', resolve); });
+    await server.close();
+    return 0;
+  }
+
+  const port = readActivePort();
+  if (!port) {
+    process.stderr.write('no DevToolsActivePort — is Antigravity running?\n');
+    return 3;
+  }
+  const targets = await listTargets(port.port);
+  const chat = pickChatTargets(targets);
+  const rows = [];
+  for (const target of chat) {
+    const row = { target: target.id, title: String(target.title ?? '').slice(0, 48), health: null, error: null };
+    try {
+      const client = await new CdpClient(target.webSocketDebuggerUrl).connect();
+      try {
+        const probe = await client.evaluate(buildProbeScript());
+        row.health = probe.value;
+      } finally {
+        client.close();
+      }
+    } catch (error) {
+      row.error = error?.message ?? String(error);
+    }
+    rows.push(row);
+  }
+
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify({ port, chatTargets: chat.length, rows }, null, 2)}\n`);
+    return rows.some((row) => row.error) ? 1 : 0;
+  }
+
+  process.stdout.write(`devtools 127.0.0.1:${port.port} (${port.file})\n`);
+  process.stdout.write(`chat pages ${chat.length} of ${targets.length} targets\n`);
+  if (!rows.length) process.stdout.write('no chat page attached yet — open a conversation in Antigravity\n');
+  for (const row of rows) {
+    if (row.error) {
+      process.stdout.write(`  ✖ ${row.target} ${row.error}\n`);
+      continue;
+    }
+    const h = row.health ?? {};
+    process.stdout.write(`  ${h.installed ? '✔' : '·'} ${row.target} ${row.title}\n`);
+    process.stdout.write(`    installed=${h.installed} version=${h.version ?? '—'} bridge=${h.bridge} status=${h.status ?? '—'} theme=${h.theme ?? '—'}\n`);
+    if (h.rect) process.stdout.write(`    rect ${h.rect.x},${h.rect.y} ${h.rect.w}×${h.rect.h} · nodes ${h.nodes}\n`);
+  }
+  return 0;
+}
+
 function cmdInstall(flags) {
   const result = installPlugin({ dryRun: Boolean(flags['dry-run']) });
   if (flags.json) {
@@ -375,6 +448,8 @@ usage: ember <command> [options]
   clear-trip                   forget a tripped guard
   audit [-n 20]                recent paid actions
   install [--dry-run]          deploy into ${installedPluginRoot()}
+  ui [--json]                  CDP discovery + capsule health on the live chat page
+  ui --serve [--port 17381]    serve the panel over plain HTTP (no Antigravity needed)
 
 data: ${dataDir()}
 handoff: ${handoffDir()}

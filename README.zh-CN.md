@@ -74,6 +74,51 @@ agy-ember 用时钟而不是次数来修这两件事：在缓存窗口内追加�
    Neon 的估计拉低。首次观测前各用各的初值——Carbon 120 s、Neon 204 s、其余 300 s，档位最高到
    1 小时以支持显式缓存模型。
 
+## 可视化：悬浮胶囊 + 原生面板
+
+两个界面，共用同一份视图模型（`src/ui-state.mjs`），所以永远不会不同步。
+
+**悬浮胶囊**跑在聊天页面里：只有 `<div id="ember-capsule-host">` 加一个
+`attachShadow({mode:'open'})` 根节点，别的什么都没有。不注入全局样式、不占宿主类名、不动
+React 树、不改 `.lnk`。只在检测到 `DevToolsActivePort` 且存在聊天页面时被动附着，页面刷新后靠
+`Page.addScriptToEvaluateOnNewDocument` 自动重挂。
+
+```
+● 42:13 │ 234K │ 98% │ 36%
+  WARM   窗口    上下文   命中   额度
+```
+
+- 状态灯：WARM 琥珀呼吸 · ACTIVE 翠绿 · PREHEAT_COMPACT 炽橙 · HIBERNATING 冰蓝 · TRIPPED 警示红 · OFF 静默灰
+- 可拖到任意位置（坐标存 `localStorage`），点击原地展开配置浮窗，可折叠成迷你火苗圆点
+- 默认停靠输入框右上侧（`right:16px; bottom:104px`），避开 obsidian-prism 的底部居中 toast
+  与 agy-powertools 的右上 aux pane
+- 四个数字每秒本地跳动，sidecar 每约 3 秒推送真实状态
+
+**原生面板**是同一份内容的 Aux Pane 视图（`has_web_ui: true`，
+`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），由 sidecar 自己的端口提供。CDP 不可用、远程会话或加固构建
+下它就是兜底。
+
+两个界面都提供：
+
+- 遥测：对话标题、真实模型名、学习到的 TTL、下次续命倒计时与进度条、ping 次数、熔断原因
+- 快捷操作：Armed 总开关、重置保温窗口、立即冬眠、解除熔断
+- 配置：`targetWarmMinutes`（15/30/45/60/90 快捷键 + 自由输入）、`warmMinTokens`（K）、
+  `hotCompactEnabled` + `hotCompactMinTokens`（K）、`minQuotaPercent` 滑块，以及高级项里的两个
+  阈值与胶囊开关——每次修改立刻写 `state.json`，调度器下一拍生效
+- 底部：最近一次断点锚点数 + 最近 5 条审计
+
+### 为什么用 CDP 绑定而不是 HTTP
+
+渲染页是 `https://127.0.0.1:50812`。本机实测它的 CSP 只有 `frame-ancestors 'self' …`，没有
+`connect-src`/`default-src`，因此回环地址的 HTTP 调用其实不会被拦（回环也免于混合内容拦截）。
+我们仍然用 `Runtime.addBinding` + `Runtime.evaluate`，因为它严格更优：一条 WebSocket、页面零轮询、
+零 CSP 面，而且注入 UI 本来就要用这条通道。
+
+```bash
+node bin/ember.mjs ui            # CDP 发现 + 每个聊天页的胶囊健康状态
+node bin/ember.mjs ui --serve    # 纯 HTTP 提供面板（不需要 Antigravity）
+```
+
 ## 安装
 
 ```bash
@@ -108,6 +153,8 @@ ember config [key=value ...]          查看或修改配置
 ember clear-trip                      解除熔断
 ember audit [-n 20]                   最近的付费动作（只有 id 和数字）
 ember install [--dry-run]             部署插件
+ember ui [--json]                    实时聊天页上的胶囊健康检查（CDP，只读）
+ember ui --serve [--port 17381]      纯 HTTP 提供面板
 ```
 
 sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会重复花钱。
@@ -132,13 +179,15 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 | `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
 | `ttlFallbackMs` | `300000` | 无观测模型的起始 TTL（Carbon 120 s、Neon 204 s 已内置） |
 
+| `showCapsule` | `true` | 是否在聊天页显示悬浮胶囊 |
+
 `EMBER_LOG_LEVEL=silent|error|warn|info|debug` 控制 stderr。所有日志走 stderr，stdout 留给
 hook 和 CLI。
 
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 141 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 201 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

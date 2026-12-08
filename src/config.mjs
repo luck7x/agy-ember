@@ -18,6 +18,7 @@ export const DEFAULTS = {
   hotCompactMinTokens: 180000,
   maxConcurrentSessions: 1,
   minQuotaPercent: 25,
+  showCapsule: true,
 
   // --- how to warm --------------------------------------------------------
   pingText: 'Reply OK only. Do not call any tools.',
@@ -63,7 +64,7 @@ const NUMBER_BOUNDS = {
   auditMaxBytes: [4096, 104857600],
 };
 
-const BOOLEAN_KEYS = ['enabled', 'hotCompactEnabled'];
+const BOOLEAN_KEYS = ['enabled', 'hotCompactEnabled', 'showCapsule'];
 
 function clamp(value, [min, max]) {
   if (Number.isNaN(value)) return min;

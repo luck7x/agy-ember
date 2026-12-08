@@ -8,6 +8,19 @@
   },
   "restart_policy": "always",
   "display_name": "Ember",
-  "description": "Time-budgeted KV-cache warming, hot compaction and lossless handoff for Antigravity conversations. Headless: control it from the `ember` CLI.",
-  "has_web_ui": false
+  "description": "Time-budgeted KV-cache warming, hot compaction and lossless handoff for Antigravity conversations. Live telemetry in a Shadow-DOM capsule plus this native panel.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Ember",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Ember"
+      }
+    ]
+  }
 }

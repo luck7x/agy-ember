@@ -1,13 +1,13 @@
 /**
  * Sidecar entry point.
  *
- * Antigravity starts this with its own Electron binary in node mode and a loader that
- * registers `sidecar_sdk`. We do not depend on that SDK for anything functional — the
- * LS address and CSRF token it injects are enough — but we do try the handshake first so
- * that a future SDK-side change is visible in the log instead of silent.
+ * Three things run here, and none of them is allowed to take the others down:
+ *   1. the scheduler (`runDaemon`) — the only component that spends quota;
+ *   2. the native Aux Pane panel (`startUiServer`) — the no-CDP fallback surface;
+ *   3. the CDP capsule injector (`CapsuleInjector`) — the in-page surface.
  *
- * Under `restart_policy: always` a throwing sidecar becomes a crash loop, so this file
- * never throws: every failure is logged and retried with backoff.
+ * Under `restart_policy: always` a throwing entry point becomes a crash loop, so every failure is
+ * logged and retried with backoff; nothing in this file throws.
  */
 
 import path from 'node:path';
@@ -32,6 +32,14 @@ function sleep(ms) {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
+function safe(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
 let stopping = false;
 
 async function handshake() {
@@ -46,35 +54,99 @@ async function handshake() {
 }
 
 async function runOnce() {
-  const [{ connect }, { loadState }, { runDaemon }, { mergeConfig, DEFAULTS, configFromEnv }, { lockPath }] = await Promise.all([
+  const [
+    { connect },
+    stateModule,
+    { runDaemon },
+    { mergeConfig, DEFAULTS, configFromEnv },
+    { lockPath },
+    apiModule,
+    uiModule,
+    { CapsuleInjector },
+    uiStateModule,
+    auditModule,
+    panelModule,
+    { writeHandoff },
+  ] = await Promise.all([
     src('ls.mjs'),
     src('state.mjs'),
     src('scheduler.mjs'),
     src('config.mjs'),
     src('paths.mjs'),
+    src('api.mjs'),
+    src('sidecar-ui.mjs'),
+    src('inject.mjs'),
+    src('ui-state.mjs'),
+    src('audit.mjs'),
+    src('panel.mjs'),
+    src('scheduler.mjs'),
   ]);
 
   const ls = connect();
   write(`language server ${ls.describe?.() ?? ls.address}`);
 
-  const state = loadState();
-  const config = mergeConfig(mergeConfig(DEFAULTS, state.config), configFromEnv());
+  const readState = () => stateModule.loadState();
+  const readConfig = () => mergeConfig(mergeConfig(DEFAULTS, readState().config), configFromEnv());
+  const persist = (state) => stateModule.saveState(state);
+  const log = (level, message, extra) => write(`${level} ${message}${extra ? ` ${safe(extra)}` : ''}`);
 
-  return runDaemon({
-    ls,
-    state,
-    config,
-    lockFile: lockPath(),
-    shouldStop: () => stopping,
-    log: (level, message, extra) => write(`${level} ${message}${extra ? ` ${safe(extra)}` : ''}`),
+  const hibernate = async (cascadeId) => {
+    const state = readState();
+    await writeHandoff({ ls, state, cascadeId, config: readConfig(), now: Date.now(), reason: 'manual' });
+    stateModule.saveState(state);
+  };
+
+  const act = apiModule.createActions({ readState, readConfig, persist, hibernate, log });
+  const handler = apiModule.createApi({
+    readState,
+    readConfig,
+    readAudit: (limit) => auditModule.readAuditTail(undefined, limit),
+    persist,
+    act,
+    panelHtml: panelModule.renderPanelHtml,
   });
-}
 
-function safe(value) {
+  const ui = await uiModule.startUiServer({ handler, log });
+
+  const injector = new CapsuleInjector({
+    log,
+    getUiState: () => uiStateModule.buildUiState({
+      state: readState(),
+      config: readConfig(),
+      audit: auditModule.readAuditTail(undefined, 5),
+      now: Date.now(),
+    }),
+    onRequest: async (method, payload = {}) => {
+      if (method === 'config') {
+        const checked = apiModule.validatePatch(payload.patch ?? {});
+        if (!checked.ok) return checked;
+        const state = readState();
+        stateModule.setConfig(state, checked.patch);
+        if (checked.patch.enabled === true) stateModule.arm(state, Date.now());
+        if (checked.patch.enabled === false) stateModule.disarm(state);
+        stateModule.saveState(state);
+        return { ok: true, applied: checked.patch };
+      }
+      if (method === 'action') return act(payload.action, payload);
+      return { ok: false, error: `unknown method: ${method}` };
+    },
+  });
+  await injector.start();
+  const injection = injector.status();
+  write(`capsule injector ${injection.running ? 'running' : 'idle'} (${injection.targets.length} target(s))`);
+
   try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
+    return await runDaemon({
+      ls,
+      state: readState(),
+      config: readConfig(),
+      lockFile: lockPath(),
+      shouldStop: () => stopping,
+      log,
+    });
+  } finally {
+    injector.stop();
+    await ui.close();
   }
 }
 

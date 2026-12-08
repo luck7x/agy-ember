@@ -3,6 +3,42 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [1.1.0] — 2026-12-08
+
+Two visual surfaces, one view model.
+
+### Added
+
+- **Shadow-DOM capsule** (`assets/capsule.js`): amber/black-gold glass pill inside the chat page with
+  a status dot (WARM breathing / ACTIVE / PREHEAT_COMPACT / HIBERNATING / TRIPPED / OFF), the four
+  numbers that matter (window countdown, context size, cache hit rate, real model budget), drag to
+  move (persisted in `localStorage`), click to open, collapse to a mini flame dot, and a 1 s local
+  ticker so the countdown never stutters between pushes. Everything lives in one
+  `attachShadow({mode:'open'})` root — no global CSS, no host classes, no React mutation, no `.lnk`.
+- **Config popup** in the same shadow root: telemetry, four quick actions (Armed / Reset window /
+  Hibernate / Clear trip), the full warm-budget form with presets and K inputs, a quota slider, an
+  advanced section, the last handoff anchor count and the last five audit lines. Every change is
+  written to `state.json` and applies on the next scheduler tick.
+- **Native Aux Pane panel** (`src/panel.mjs` + `src/sidecar-ui.mjs`): `has_web_ui: true` with
+  `SIDECAR_UI_ENTRYPOINT_AUX_PANE`, served by the official `sidecar_sdk` server, with a plain
+  `node:http` fallback for `ember ui --serve`. Same routes, same view model.
+- **Zero-dependency CDP client** (`src/cdp.mjs`) built on Node 22's global `WebSocket`: port-file
+  parsing, `/json/list` target discovery, per-page socket, `Runtime.addBinding`, `Runtime.evaluate`,
+  and `Page.addScriptToEvaluateOnNewDocument` so the capsule survives a reload.
+- **HTTP API** (`src/api.mjs`): `GET /api/state|health|audit|conversations`, `POST /api/config`,
+  `POST /api/action`, whitelisted config keys, token-gated writes, 405/404 that mean something.
+- **`ember ui`** — live capsule health per chat page (`--json`), plus `--serve` for the panel.
+- `showCapsule` config key.
+- **201 offline tests** (was 141): the view model, the HTTP routes, the CDP client (against a fake
+  socket), the injector state machine, the capsule asset's contracts and the panel's contents.
+
+### Measured, then chosen
+
+The renderer's CSP is `frame-ancestors 'self' …` only, so a loopback HTTP call would have been
+allowed. The binding bridge is still used: one WebSocket, no polling from the page, no CSP surface.
+Default dock (`right:16px; bottom:104px`) avoids obsidian-prism's bottom-centre toast and
+agy-powertools' top-right aux pane.
+
 ## [1.0.1] — 2026-12-08
 
 Real-machine correction: the budget floor was reading a dead field.
@@ -64,7 +100,7 @@ First release. Everything here was built against contracts measured on Antigravi
   `activityPending`; `startWindow()` runs once the conversation leaves `RUNNING`, and
   `refreshConversation()` re-reads model, `cascadeConfig` and context size from the tail so a grown
   conversation or a mid-flight model switch is picked up.
-- **128 offline tests** across config, TTL, quota, guard, trajectory, handoff, scheduler, state,
+- **129 offline tests** across config, TTL, quota, guard, trajectory, handoff, scheduler, state,
   lock, client, ping, compaction, install and the hook itself.
 ### Notes
 

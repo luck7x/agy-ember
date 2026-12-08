@@ -1,0 +1,230 @@
+/**
+ * The HTTP surface shared by the native Aux Pane and by `ember` itself.
+ *
+ * Deliberately transport-free: `createApi(ctx)` returns an async handler
+ * `({method, path, body, query, token, expectedToken}) → {status, contentType, body}`, so the
+ * sidecar SDK server, a plain `node:http` server (tests, `ember ui --serve`) and the unit tests
+ * all drive exactly the same routing, validation and serialization.
+ *
+ * The capsule inside the chat page does NOT use this surface — it talks over the CDP binding,
+ * which is one WebSocket and zero HTTP. This API exists for the Aux Pane and for scripting.
+ */
+
+import { mergeConfig } from './config.mjs';
+import { formatQuota } from './quota.mjs';
+import { arm, disarm, getConversation, listConversations, saveState, setConfig } from './state.mjs';
+import { buildUiState, formatClock } from './ui-state.mjs';
+import { startWindow } from './scheduler.mjs';
+
+export const VERSION = '1.1.0';
+
+/** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
+export const WRITABLE_CONFIG = new Set([
+  'targetWarmMinutes',
+  'warmMinTokens',
+  'hotCompactEnabled',
+  'hotCompactMinTokens',
+  'minQuotaPercent',
+  'costPerPingThreshold',
+  'hitRateThreshold',
+  'showCapsule',
+  'enabled',
+]);
+
+export const ACTIONS = new Set(['arm', 'off', 'reset-window', 'hibernate', 'clear-trip']);
+
+/** path → the method it answers, so a wrong method is a 405 rather than a 404. */
+export const KNOWN_ROUTES = {
+  '/': 'GET',
+  '/index.html': 'GET',
+  '/api/health': 'GET',
+  '/api/state': 'GET',
+  '/api/audit': 'GET',
+  '/api/conversations': 'GET',
+  '/api/config': 'POST',
+  '/api/action': 'POST',
+};
+
+export function json(status, body) {
+  return { status, contentType: 'application/json', body: JSON.stringify(body) };
+}
+
+export function validatePatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { ok: false, error: 'patch must be an object' };
+  }
+  const unknown = Object.keys(patch).filter((key) => !WRITABLE_CONFIG.has(key));
+  if (unknown.length) return { ok: false, error: `unknown config key(s): ${unknown.join(', ')}` };
+  return { ok: true, patch };
+}
+
+/**
+ * @param {object} ctx
+ * @param {() => object} ctx.readState
+ * @param {() => object} ctx.readConfig
+ * @param {() => object|null} [ctx.readQuota]
+ * @param {(limit: number) => object[]} [ctx.readAudit]
+ * @param {() => void} [ctx.persist]
+ * @param {(action: string, payload: object) => Promise<object>|object} [ctx.act]
+ * @param {() => string} [ctx.panelHtml]
+ * @param {() => number} [ctx.now]
+ */
+export function createApi(ctx = {}) {
+  const now = ctx.now ?? (() => Date.now());
+  const readState = ctx.readState ?? (() => ({}));
+  const readConfig = ctx.readConfig ?? (() => ({}));
+  const readAudit = ctx.readAudit ?? (() => []);
+  const persist = ctx.persist ?? (() => {});
+
+  function snapshot() {
+    const state = readState();
+    return buildUiState({
+      state,
+      config: readConfig(),
+      quota: ctx.readQuota ? ctx.readQuota() : null,
+      audit: readAudit(5),
+      now: now(),
+    });
+  }
+
+  return async function handle({ method = 'GET', path = '/', body = {}, query = {}, token = null, expectedToken = null } = {}) {
+    const upper = String(method).toUpperCase();
+
+    if (expectedToken && upper !== 'GET' && token !== expectedToken) {
+      return json(401, { ok: false, error: 'unauthorized' });
+    }
+
+    if (upper === 'GET' && (path === '/' || path === '/index.html')) {
+      const html = ctx.panelHtml ? ctx.panelHtml() : '<!doctype html><title>ember</title><p>panel unavailable</p>';
+      return { status: 200, contentType: 'text/html; charset=utf-8', body: html };
+    }
+
+    if (upper === 'GET' && path === '/api/health') {
+      return json(200, { ok: true, version: VERSION, at: now() });
+    }
+
+    if (upper === 'GET' && path === '/api/state') {
+      return json(200, { ok: true, state: snapshot() });
+    }
+
+    if (upper === 'GET' && path === '/api/audit') {
+      const limit = Math.min(50, Math.max(1, Number.parseInt(query.n ?? '5', 10) || 5));
+      const events = readAudit(limit);
+      return json(200, {
+        ok: true,
+        events: events.map((event) => ({ ...event, clock: formatClock(event?.at) })),
+      });
+    }
+
+    if (upper === 'GET' && path === '/api/conversations') {
+      return json(200, {
+        ok: true,
+        conversations: listConversations(readState()).map((record) => ({
+          cascadeId: record.cascadeId,
+          title: record.title,
+          state: record.state,
+          model: record.model,
+          modelLabel: record.modelLabel ?? null,
+          contextTokens: record.contextTokens ?? null,
+          pings: record.pings ?? 0,
+        })),
+      });
+    }
+
+    if (upper === 'POST' && path === '/api/config') {
+      const checked = validatePatch(body?.patch ?? body);
+      if (!checked.ok) return json(400, { ok: false, error: checked.error });
+
+      const state = readState();
+      setConfig(state, checked.patch);
+      if (checked.patch.enabled === true) arm(state, now());
+      if (checked.patch.enabled === false) disarm(state);
+      persist(state);
+      return json(200, { ok: true, applied: checked.patch, state: snapshot() });
+    }
+
+    if (upper === 'POST' && path === '/api/action') {
+      const action = String(body?.action ?? '');
+      if (!ACTIONS.has(action)) return json(400, { ok: false, error: `unknown action: ${action || '(empty)'}` });
+      if (!ctx.act) return json(501, { ok: false, error: 'actions are not wired in this context' });
+
+      const result = await ctx.act(action, body?.payload ?? {});
+      return json(result?.ok === false ? 400 : 200, { ok: result?.ok !== false, action, result, state: snapshot() });
+    }
+
+    if (path.startsWith('/api/')) {
+      // A known path with the wrong method is a 405; an unknown one is a 404.
+      const known = KNOWN_ROUTES[path];
+      return known
+        ? json(405, { ok: false, error: `method not allowed: ${upper} ${path} (use ${known})` })
+        : json(404, { ok: false, error: `no route: ${upper} ${path}` });
+    }
+    if (upper !== 'GET') return json(405, { ok: false, error: `method not allowed: ${upper} ${path}` });
+    return { status: 404, contentType: 'text/plain', body: 'Not found' };
+  };
+}
+
+/**
+ * Local implementations of the five UI actions. Kept here (not in the HTTP layer) so both the
+ * panel and the capsule go through one code path, and so `ember hibernate` can reuse it.
+ */
+export function createActions({ readState, readConfig, persist, now = () => Date.now(), log = () => {}, hibernate = null } = {}) {
+  const config = () => (readConfig ? readConfig() : mergeConfig(readState().config, {}));
+  return async function act(action, payload = {}) {
+    const state = readState();
+    const cascadeId = payload.cascadeId ?? state.activeCascadeId;
+    const record = cascadeId ? getConversation(state, cascadeId, now()) : null;
+
+    switch (action) {
+      case 'arm':
+        setConfig(state, { enabled: true });
+        arm(state, now());
+        persist(state);
+        return { ok: true, armed: true };
+
+      case 'off':
+        setConfig(state, { enabled: false });
+        disarm(state);
+        persist(state);
+        return { ok: true, armed: false };
+
+      case 'reset-window':
+        if (!record) return { ok: false, error: 'no active conversation' };
+        record.state = record.state === 'TRIPPED' ? 'TRIPPED' : 'WARM';
+        record.compactAt = null;
+        startWindow({ record, config: config(), learner: null, now: now() });
+        persist(state);
+        return { ok: true, windowEndsAt: record.windowEndsAt };
+
+      case 'clear-trip': {
+        let cleared = 0;
+        for (const entry of listConversations(state)) {
+          if (entry.state === 'TRIPPED') {
+            entry.state = 'ACTIVE';
+            cleared += 1;
+          }
+          if (entry.tripReason) {
+            entry.tripReason = null;
+            cleared += 1;
+          }
+        }
+        persist(state);
+        return { ok: true, cleared };
+      }
+
+      case 'hibernate':
+        if (!record) return { ok: false, error: 'no active conversation' };
+        if (!hibernate) return { ok: false, error: 'handoff writer not wired' };
+        await hibernate(cascadeId);
+        record.state = 'HIBERNATING';
+        persist(state);
+        return { ok: true, hibernating: true };
+
+      default:
+        log('warn', 'unknown action', { action });
+        return { ok: false, error: `unknown action: ${action}` };
+    }
+  };
+}
+
+export { formatQuota };

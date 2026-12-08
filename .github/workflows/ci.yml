@@ -35,7 +35,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.mjs')
+          while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.mjs' '*.js')
+
+      - name: sidecar declares the aux pane panel
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs = require('node:fs');
+            const sidecar = JSON.parse(fs.readFileSync('sidecars/ember/sidecar.json', 'utf8'));
+            if (sidecar.has_web_ui !== true) { console.error('has_web_ui must be true'); process.exit(1); }
+            const view = (sidecar.ui_config?.views ?? [])[0];
+            if (!view || view.entrypoint !== 'SIDECAR_UI_ENTRYPOINT_AUX_PANE') { console.error('aux pane entrypoint missing'); process.exit(1); }
+            if (!fs.existsSync('assets/capsule.js')) { console.error('capsule asset missing'); process.exit(1); }
+            console.log('sidecar ui ok');
+          "
 
       - name: manifests are valid JSON
         shell: bash

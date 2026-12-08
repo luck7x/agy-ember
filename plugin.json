@@ -1,7 +1,7 @@
 {
   "name": "agy-ember",
   "displayName": "agy-ember",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Keeps a conversation's KV cache warm on a time budget, compacts while the cache is still hot, and hands off a lossless file/command index before hibernating. Zero DOM, zero CDP, zero MCP, zero rules, zero skills — no system-prompt bytes on a normal turn.",
   "author": "luck7x",
   "homepage": "https://github.com/luck7x/agy-ember",
@@ -10,9 +10,5 @@
     "url": "https://github.com/luck7x/agy-ember.git"
   },
   "logo": "assets/logo.svg",
-  "suggestedPrompts": [
-    "ember status",
-    "ember warm 45",
-    "ember handoff"
-  ]
+  "suggestedPrompts": ["ember status", "ember warm 45", "ember ui"]
 }

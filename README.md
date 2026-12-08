@@ -84,6 +84,56 @@ and goes to sleep.
    from its own plateau — Carbon 120 s, Neon 204 s, anything else 300 s — and the tiers reach up to
    1 h for explicit-cache models.
 
+## Live UI: capsule + panel
+
+Two surfaces, one view model (`src/ui-state.mjs`), so they can never disagree.
+
+**The capsule** rides inside the chat page: one `<div id="ember-capsule-host">` with an
+`attachShadow({mode:'open'})` root and nothing else. No global stylesheet, no host class names, no
+React tree edits, no `.lnk` changes. It appears only when `DevToolsActivePort` exists and a chat
+page is present, and it re-mounts itself after a reload (`Page.addScriptToEvaluateOnNewDocument`).
+
+```
+● 42:13 │ 234K │ 98% │ 36%
+  WARM   window  context  hit  budget
+```
+
+- status dot: WARM breathing amber · ACTIVE green · PREHEAT_COMPACT orange · HIBERNATING ice blue ·
+  TRIPPED red · OFF grey
+- drag it anywhere (position persisted in `localStorage`), click to open the panel, collapse to a
+  mini flame dot
+- default dock is bottom-right above the composer (`right:16px; bottom:104px`), which is free of
+  obsidian-prism's bottom-centre toast and of agy-powertools' top-right aux pane
+- the four numbers tick locally once a second; the sidecar pushes real state every ~3 s
+
+**The panel** is the same thing as a native Aux Pane view (`has_web_ui: true`,
+`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), served from the sidecar's own port. It works with CDP disabled,
+over a remote session, or in a hardened build.
+
+Both surfaces expose:
+
+- telemetry: conversation title, real model name, learned TTL, next-ping countdown + progress,
+  ping count, trip reason
+- actions: Armed ON/OFF, Reset window, Hibernate now, Clear trip
+- config: `targetWarmMinutes` (15/30/45/60/90 presets + free input), `warmMinTokens` in K,
+  `hotCompactEnabled` + `hotCompactMinTokens` in K, `minQuotaPercent` slider, and an advanced
+  section for the two thresholds and the capsule on/off switch — every change is written to
+  `state.json` immediately and picked up by the scheduler on its next tick
+- footer: last handoff anchor count and the last five audit lines
+
+### Why a CDP binding instead of HTTP
+
+The renderer is `https://127.0.0.1:50812`. Measured on this build, its CSP is
+`frame-ancestors 'self' …` only — no `connect-src`, no `default-src` — so an HTTP call to a loopback
+sidecar port would in fact be allowed, and loopback is exempt from mixed-content blocking. We still
+use `Runtime.addBinding` + `Runtime.evaluate` because it is strictly better: one WebSocket, zero
+polling from the page, zero CSP surface, and the same channel already needed to inject the UI.
+
+```bash
+node bin/ember.mjs ui            # DevTools discovery + live capsule health per chat page
+node bin/ember.mjs ui --serve    # serve the panel over plain HTTP (no Antigravity needed)
+```
+
 ## Install
 
 ```bash
@@ -118,6 +168,8 @@ ember config [key=value ...]          show or change config
 ember clear-trip                      forget a tripped guard
 ember audit [-n 20]                   recent paid actions (ids and numbers only)
 ember install [--dry-run]             deploy the plugin
+ember ui [--json]                    capsule health on the live chat page (CDP, read-only)
+ember ui --serve [--port 17381]      serve the panel over plain HTTP
 ```
 
 The sidecar and `ember daemon` share one file lock, so running both never double-spends.
@@ -143,13 +195,15 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 | `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
 | `ttlFallbackMs` | `300000` | starting TTL for a model with no observations (Carbon 120 s, Neon 204 s are built in) |
 
+| `showCapsule` | `true` | show the floating capsule in the chat page |
+
 `EMBER_LOG_LEVEL=silent|error|warn|info|debug` controls stderr. All logs go to stderr; stdout
 belongs to the hook and the CLI.
 
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 141 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 201 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

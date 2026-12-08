@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               141 offline tests
+tests/*.test.mjs               201 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -97,6 +97,29 @@ exists, which would otherwise mean "install → immediately spend quota on whate
 newest". `state.armed` gates the whole tick: unarmed, the scheduler makes zero language-server
 calls and idles slowly. `ember warm <minutes>` arms it; `ember off` disarms it.
 
+## Two surfaces, one view model
+
+```
+state.json ─┐
+config ─────┼─▶ ui-state.mjs (pure) ─┬─▶ assets/capsule.js  (Shadow DOM, in the chat page)
+quota/audit─┘                          └─▶ src/panel.mjs      (Aux Pane, in its own iframe)
+                    ▲                                    │
+                    └──── api.mjs / CDP binding ◀────────┘
+```
+
+Both surfaces render the same serialized payload, so a number can never disagree between them. The
+capsule is pushed state over a CDP binding; the panel pulls the same payload over HTTP from the
+sidecar's own port. `src/inject.mjs` owns the CDP lifecycle (discover → attach → install → push),
+`src/cdp.mjs` owns the protocol, `assets/capsule.js` owns the UI.
+
+Rules the UI layer follows:
+
+- one shadow root per page, appended to `<html>`; nothing else is created or mutated
+- no global CSS, no host class names, no React tree access, no `.lnk` changes
+- passive: only when `DevToolsActivePort` exists and a chat page is present
+- survives reloads through `Page.addScriptToEvaluateOnNewDocument`
+- writes are token-gated on the HTTP side and whitelisted by key on both sides
+
 ## Module map
 
 | Module | Responsibility | Tested offline |
@@ -116,6 +139,14 @@ calls and idles slowly. `ember warm <minutes>` arms it; `ember off` disarms it.
 | `ping.mjs` | send → read usage → revert → verify | yes (fake LS) |
 | `compact.mjs` | slash-command compaction + checkpoint proof | yes (fake LS) |
 | `scheduler.mjs` | `decide()` + `startWindow()` + `refreshConversation()` + tick + daemon loop | yes |
+| `ui-state.mjs` | the view model both surfaces render | yes |
+| `api.mjs` | HTTP routes, config validation, actions | yes |
+| `panel.mjs` | Aux Pane HTML (self-contained, CSP-restricted) | yes |
+| `sidecar-ui.mjs` | SDK panel server + plain `node:http` fallback | indirectly |
+| `cdp.mjs` | DevToolsActivePort, `/json/list`, WebSocket CDP client | yes (fake socket) |
+| `capsule.mjs` | injection payloads + health probe | yes |
+| `inject.mjs` | attach / install / push state machine | yes (fake client) |
+| `assets/capsule.js` | the in-page UI (shadow DOM) | yes (contracts) |
 | `install.mjs` | deploy + hash manifest | yes |
 | `util.mjs` / `log.mjs` | clock, polling, logging | indirectly |
 
