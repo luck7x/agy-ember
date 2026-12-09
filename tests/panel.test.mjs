@@ -46,6 +46,12 @@ test('the panel shows the three core metrics and the pool', () => {
   assert.match(html, /id="actions"/);
 });
 
+test('the panel drops the pool cap when the limit is 0', () => {
+  assert.match(html, /0 = 不限，默认全部守护/);
+  assert.match(html, /min="0" max="10" step="1" data-cfg="maxConcurrentSessions"/);
+  assert.match(html, /\(s\.poolLimit \|\| 0\) > 0/);
+});
+
 test('the panel exposes every config field', () => {
   for (const key of [
     'targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens',

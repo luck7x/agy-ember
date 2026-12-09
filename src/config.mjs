@@ -16,7 +16,7 @@ export const DEFAULTS = {
   warmMinTokens: 120000,
   hotCompactEnabled: true,
   hotCompactMinTokens: 180000,
-  maxConcurrentSessions: 3,
+  maxConcurrentSessions: 0,
   minQuotaPercent: 25,
   showCapsule: true,
 
@@ -46,7 +46,7 @@ const NUMBER_BOUNDS = {
   targetWarmMinutes: [1, 1440],
   warmMinTokens: [0, 5000000],
   hotCompactMinTokens: [0, 5000000],
-  maxConcurrentSessions: [1, 5],
+  maxConcurrentSessions: [0, 10],
   minQuotaPercent: [0, 100],
   pingIntervalRatio: [0.1, 1],
   ttlFallbackMs: [30000, 3600000],

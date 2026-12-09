@@ -76,6 +76,7 @@ const STYLE = `
   .pool .stop:hover { background: rgba(239,68,68,.22); border-color: rgba(239,68,68,.5); }
   .pool .here { color: var(--accent); }
   .empty { font-size: 10.5px; color: var(--muted); }
+  .hint { font-size: 10px; color: var(--muted); margin: -4px 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   .line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
   .line > .lbl { flex: 1 1 auto; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -173,7 +174,11 @@ const SCRIPT = `
       else if ((v.contextTokens || 0) > 20000) add('强制保活此会话', 'warm-conversation');
     }
 
-    $('#pool-title').textContent = '正在保活的会话 (' + (s.pool || []).length + '/' + (s.poolLimit || 3) + ')';
+    $('#pool-title').textContent = (s.poolLimit || 0) > 0
+      ? '正在保活的会话 (' + (s.pool || []).length + '/' + s.poolLimit + ')'
+      : '正在保活的会话 (' + (s.pool || []).length + ')';
+    const limit = (s.config && s.config.maxConcurrentSessions) || 0;
+    $('#pool-hint').textContent = limit > 0 ? '最多同时守护 ' + limit + ' 个' : '0 = 不限，默认全部守护';
     const pool = $('#pool');
     const poolSig = JSON.stringify(s.pool || []);
     if (pool.dataset.sig !== poolSig) {
@@ -372,8 +377,9 @@ export function renderPanelHtml() {
     </div>
     <div class="line">
       <span class="lbl">同时保活上限</span>
-      <span class="ctl"><input type="number" min="1" max="5" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
+      <span class="ctl"><input type="number" min="0" max="10" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
     </div>
+    <div class="hint" id="pool-hint">0 = 不限，默认全部守护</div>
     <div class="line">
       <span class="lbl">到期趁热压缩</span>
       <span class="ctl">

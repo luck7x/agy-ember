@@ -189,7 +189,7 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 | `warmMinTokens` | `120000` | do not warm conversations smaller than this |
 | `hotCompactEnabled` | `true` | compact during the last stretch of the window |
 | `hotCompactMinTokens` | `180000` | and only once the context is this big |
-| `maxConcurrentSessions` | `3` | how many conversations are kept warm at once (1–5) |
+| `maxConcurrentSessions` | `0` | how many conversations are kept warm at once — `0` = no limit (every eligible one), `1`–`10` caps it |
 | `minQuotaPercent` | `25` | monthly floor; below it, no paid pings at all |
 
 > The floor is judged on **the conversation's own model**
@@ -217,7 +217,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 250 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 259 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

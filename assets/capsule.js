@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '2.0.0';
+  const VERSION = '2.0.1';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -193,6 +193,7 @@
     .audit .e span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .audit .e i { flex: none; opacity: .5; font-style: normal; }
     .empty { font-size: 10.5px; opacity: .5; }
+    .hint { font-size: 10px; opacity: .55; margin: -4px 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .note { font-size: 10px; opacity: .55; margin-top: 6px; }
   `;
 
@@ -385,6 +386,7 @@
         actions: shadow.querySelector('[data-f="actions"]'),
         pool: shadow.querySelector('[data-f="pool"]'),
         poolTitle: shadow.querySelector('[data-f="pool-title"]'),
+        poolHint: shadow.querySelector('[data-f="pool-hint"]'),
         arm: shadow.querySelector('[data-f="arm"]'),
         audit: shadow.querySelector('[data-f="audit"]'),
         inputs: shadow.querySelectorAll('[data-cfg]'),
@@ -614,7 +616,15 @@
         }
       }
 
-      if (r.poolTitle) r.poolTitle.textContent = `正在保活的会话 (${s.pool?.length ?? 0}/${s.poolLimit ?? 3})`;
+      if (r.poolTitle) {
+        const limit = s.poolLimit ?? 0;
+        const count = s.pool?.length ?? 0;
+        r.poolTitle.textContent = limit > 0 ? `正在保活的会话 (${count}/${limit})` : `正在保活的会话 (${count})`;
+      }
+      if (r.poolHint) {
+        const limit = s.config?.maxConcurrentSessions ?? 0;
+        r.poolHint.textContent = limit > 0 ? `最多同时守护 ${limit} 个` : '0 = 不限，默认全部守护';
+      }
       if (r.pool) {
         const signature = JSON.stringify(s.pool ?? []);
         if (signature !== this.poolSignature) {
@@ -746,8 +756,9 @@
 
         <div class="line">
           <span class="lbl">同时保活上限</span>
-          <span class="ctl"><input type="number" min="1" max="5" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
+          <span class="ctl"><input type="number" min="0" max="10" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
         </div>
+        <div class="hint" data-f="pool-hint">0 = 不限，默认全部守护</div>
 
         <div class="line">
           <span class="lbl">到期趁热压缩</span>

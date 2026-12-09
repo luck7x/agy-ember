@@ -12,7 +12,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '2\.0\.0'/);
+  assert.match(asset, /const VERSION = '2\.0\.1'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -47,6 +47,13 @@ test('every input lives in the settings view', () => {
   }
   assert.match(asset, /data-f="gear"/);
   assert.match(asset, /data-f="back"/);
+});
+
+test('the pool header drops the cap when the limit is 0', () => {
+  assert.match(asset, /limit > 0 \? `正在保活的会话 \(\$\{count}\/\$\{limit}\)` : `正在保活的会话 \(\$\{count}\)`/);
+  assert.match(asset, /0 = 不限，默认全部守护/);
+  assert.match(asset, /data-cfg="maxConcurrentSessions"><span class="unit">个<\/span>/);
+  assert.match(asset, /min="0" max="10" step="1" data-cfg="maxConcurrentSessions"/);
 });
 
 test('the view follows the window URL', () => {
@@ -127,7 +134,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '2.0.0');
+  assert.equal(capsuleVersion(), '2.0.1');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });

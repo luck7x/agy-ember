@@ -116,7 +116,7 @@ export function pickActive(state, summaries) {
 }
 
 /** Attach = the one expensive read per conversation. Everything after that is tail reads. */
-export async function attachConversation({ ls, state, cascadeId, config, quota = null, now = Date.now() }) {
+export async function attachConversation({ ls, state, cascadeId, config, quota = null, lastActiveAt = null, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
   const steps = trajectory.steps ?? [];
@@ -125,12 +125,23 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs, modelLabel);
   const checkpointIdx = lastCheckpointIndex(steps, 0);
   const measured = measureContext({ steps, fromIndex: 0, checkpointIdx });
+
+  // Anchor the budget window on the conversation's *real* last activity, not on "now". A history
+  // conversation from yesterday would otherwise get a fresh 45-minute window and be pinged for
+  // nothing; if its window is already over it goes straight to sleep.
+  const existing = state.conversations?.[cascadeId] ?? null;
+  const forced = existing?.manualWarm === true;
+  const lastStepAt = parseTime(steps.length ? steps[steps.length - 1]?.metadata?.createdAt : null);
+  const anchor = Math.max(lastStepAt ?? 0, parseTime(lastActiveAt) ?? 0) || now;
+  const windowMs = Math.max(1, config.targetWarmMinutes) * 60000;
+  const expired = !forced && (now - anchor) > windowMs;
+
   const plan = planWarm({
     targetWarmMinutes: config.targetWarmMinutes,
     ttlMs,
     ratio: config.pingIntervalRatio,
     expiringRatio: config.expiringRatio,
-    nowMs: now,
+    nowMs: anchor,
   });
   const record = updateConversation(state, cascadeId, {
     model,
@@ -146,8 +157,8 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     pingIntervalMs: plan.pingIntervalMs,
     windowEndsAt: iso(plan.windowEndsAt),
     expiringAt: iso(plan.expiringAt),
-    nextPingAt: iso(now + plan.pingIntervalMs),
-    state: SCHEDULER_STATE.WARM,
+    nextPingAt: expired ? null : iso(anchor + plan.pingIntervalMs),
+    state: expired ? SCHEDULER_STATE.HIBERNATING : SCHEDULER_STATE.WARM,
     tripReason: null,
     activityPending: false,
     attachedAt: iso(now),
@@ -402,25 +413,52 @@ export async function readQuota(ls) {
 
 /** One scheduling pass. Returns the decision plus a suggested wait. */
 /**
- * The warming pool: up to `maxConcurrentSessions` conversations kept warm at the same time, each on
- * its own model TTL and its own window. Sorted by real user activity so the newest chat always wins
- * a slot; hibernating ones are only revisited when the user comes back to them.
+ * The warming pool.
+ *
+ * `maxConcurrentSessions: 0` means **no limit**: every conversation that is genuinely in play is
+ * warmed at the same time. "In play" is one of:
+ *   - running right now;
+ *   - already in a warming state (WARM / PREHEAT_COMPACT / pending settle / force-warmed) with its
+ *     window still open;
+ *   - really spoken in within the last `targetWarmMinutes`;
+ *   - the conversation this window is looking at.
+ * A conversation from yesterday never satisfies any of those, so it is never woken up to burn quota.
+ * A positive `maxConcurrentSessions` still caps the pool to that many.
  */
 export function selectPool(state, summaries, config, now = Date.now()) {
-  const limit = Math.max(1, Math.min(5, config.maxConcurrentSessions ?? 3));
+  const rawLimit = Number(config.maxConcurrentSessions ?? 0);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(10, Math.round(rawLimit)) : 0;
+  const windowMs = Math.max(1, config.targetWarmMinutes ?? 45) * 60000;
   const rows = [];
+
   for (const summary of summaries ?? []) {
     const record = state.conversations?.[summary.cascadeId] ?? null;
     if (record?.paused === true) continue;
-    rows.push({ summary, record, tripped: record?.state === SCHEDULER_STATE.TRIPPED, at: parseTime(summary.lastUserInputTime) ?? 0 });
+
+    const lastAt = parseTime(summary.lastUserInputTime);
+    const running = isRunning(summary.status);
+    const fresh = lastAt !== null && (now - lastAt) <= windowMs;
+    const warmish = Boolean(record) && (
+      record.state === SCHEDULER_STATE.WARM
+      || record.state === SCHEDULER_STATE.PREHEAT_COMPACT
+      || record.activityPending === true
+      || record.manualWarm === true
+    );
+    const viewed = state.viewCascadeId === summary.cascadeId;
+
+    if (!running && !warmish && !fresh && !viewed) continue;
+    rows.push({ summary, record, tripped: record?.state === SCHEDULER_STATE.TRIPPED, at: lastAt ?? 0 });
   }
+
   // Newest first, but a tripped conversation always ranks behind a healthy one: it is cheap to tick
   // (decide() returns idle) yet it must never take a slot from a conversation that is actually warm.
   rows.sort((a, b) => (a.tripped === b.tripped ? b.at - a.at : a.tripped ? 1 : -1));
+
+  if (limit === 0) return rows.map((row) => row.summary);
+
   const pool = rows.slice(0, limit).map((row) => row.summary);
   const viewed = state.viewCascadeId ? (summaries ?? []).find((s) => s.cascadeId === state.viewCascadeId) : null;
   if (viewed && !pool.some((s) => s.cascadeId === viewed.cascadeId)) pool.push(viewed);
-  void now;
   return pool;
 }
 
@@ -494,7 +532,13 @@ export async function tick({
 
   if (save) saveState(state);
   const busy = results.find((result) => result.action !== 'idle');
-  const wait = busy?.waitMs ?? results[0]?.waitMs ?? config.pollIntervalMs;
+  // Sleep until the *soonest* conversation needs attention, never past the poll interval. Taking
+  // `busy.waitMs` alone would oversleep when one conversation is 3 minutes out and another is 10
+  // seconds out.
+  const waits = results
+    .map((result) => result.waitMs)
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const wait = Math.min(config.pollIntervalMs, ...waits);
   return { ...(busy ?? results[0] ?? { action: 'idle', reason: 'no_conversations' }), pool: results.length, results, waitMs: wait };
 }
 
@@ -578,7 +622,7 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
 
   if (!record.cascadeConfig || record.contextTokens === null || !record.model) {
     try {
-      record = await attachConversation({ ls, state, cascadeId: active.cascadeId, config, quota, now });
+      record = await attachConversation({ ls, state, cascadeId: active.cascadeId, config, quota, lastActiveAt: active.lastUserInputTime, now });
       if (audit) {
         appendAudit(auditEvent('attach', {
           cascadeId: active.cascadeId,

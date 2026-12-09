@@ -3,6 +3,32 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [2.0.1] — 2026-12-09
+
+### Changed
+
+- **No pool cap by default.** `maxConcurrentSessions` is now `0`, meaning *unlimited*: every
+  conversation that is genuinely in play is warmed at the same time. "In play" means running right
+  now, already warming, spoken in within `targetWarmMinutes`, or the conversation this window is
+  looking at — so opening several chats keeps them all warm, and a chat from yesterday is still
+  never woken up to burn quota. A positive value (1–10) still caps the pool.
+- A v1 state file (stored `1`) and a v2 one (stored `3`) both migrate to `0`; an explicit positive
+  choice made on v3 is kept.
+- The pool header reads `正在保活的会话 (N)` when there is no cap, and the settings field explains
+  `0 = 不限，默认全部守护`.
+
+### Fixed
+
+- **Attaching an old conversation no longer starts a fresh 45-minute window.** The window is now
+  anchored on the conversation's real last activity (newest step `createdAt` or
+  `summary.lastUserInputTime`); if that window is already over, the record goes straight to
+  `HIBERNATING` with no `nextPingAt` — measured size still recorded, nothing spent.
+- **The tick no longer oversleeps.** It used to wait on the first non-idle conversation's
+  `waitMs`; with several in the pool that could sleep past a ping that was due sooner. It now takes
+  the minimum over every result (and the poll interval).
+
+- **259 offline tests** (was 250).
+
 ## [2.0.0] — 2026-12-09
 
 A rewrite of the kernel and the UI, driven by a day of real use.
@@ -53,7 +79,7 @@ A rewrite of the kernel and the UI, driven by a day of real use.
 
 ### Tests
 
-- **248 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
+- **259 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
   the URL-routing contract.
 
 ## [1.1.2] — 2026-12-08

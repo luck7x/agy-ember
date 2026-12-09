@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               250 offline tests
+tests/*.test.mjs               259 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -127,15 +127,21 @@ Rules the UI layer follows:
 
 ## The warming pool
 
-`selectPool()` picks up to `maxConcurrentSessions` (default 3, range 1–5) conversations by newest real
-user message, with two rules: a paused conversation is never scheduled, and a tripped one always
-ranks behind a healthy one (it is cheap to tick — `decide()` returns idle — but it must never take a
-slot from something that is actually warm). The conversation the window is looking at is always
-included so its numbers stay fresh.
+`selectPool()` warms **every conversation that is genuinely in play** by default
+(`maxConcurrentSessions: 0` = no limit). "In play" is one of: running right now; already in a
+warming state (WARM / PREHEAT_COMPACT / pending settle / force-warmed); really spoken in within
+`targetWarmMinutes`; or the conversation the window is looking at. A chat from yesterday satisfies
+none of those, so it is never woken up to burn quota. A positive `maxConcurrentSessions` (1–10) caps
+the pool, and a paused conversation is never scheduled. A tripped one always ranks behind a healthy
+one — it is cheap to tick (`decide()` returns idle) but it must never take a slot.
+
+`attachConversation()` anchors the budget window on the conversation's **real last activity**, not on
+"now": a history conversation whose window is already over goes straight to `HIBERNATING` with no
+`nextPingAt`, so attaching it measures the size without spending anything.
 
 Each pool member gets its own `tickConversation()`: its own settle/refresh, its own model TTL, its own
-window, its own hot compaction. That is what lets a 27K chat sit in front while a 235K conversation
-keeps warming behind it.
+window, its own hot compaction. The tick then sleeps until the **soonest** conversation needs
+attention (`Math.min` over every result and the poll interval), never past it.
 
 ## Context is measured, not guessed
 

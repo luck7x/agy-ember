@@ -156,7 +156,12 @@ test('the pool lists warming and hibernated conversations, view first', () => {
   assert.equal(ui.pool[0].isView, true);
   assert.equal(ui.pool[2].hibernated, true);
   assert.equal(ui.pool[2].remainingText, '已冬眠');
-  assert.equal(ui.poolLimit, 3);
+  assert.equal(ui.poolLimit, 0, '0 means no limit');
+});
+
+test('poolLimit reflects an explicit cap', () => {
+  const ui = buildUiState({ state: stateWith(), config: normalizeConfig({ maxConcurrentSessions: 2 }), audit: [], now: NOW });
+  assert.equal(ui.poolLimit, 2);
 });
 
 test('the audit keeps only spending and protection lines', () => {

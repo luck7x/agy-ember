@@ -16,7 +16,7 @@ function tmpDir() {
 test('a missing state file yields defaults instead of throwing', () => {
   const file = path.join(tmpDir(), 'state.json');
   const state = loadState(file);
-  assert.equal(state.version, 2);
+  assert.equal(state.version, 3);
   assert.equal(state.config.targetWarmMinutes, 45);
   assert.deepEqual(state.conversations, {});
 });
@@ -38,7 +38,7 @@ test('loadState repairs a corrupt file', () => {
   const file = path.join(dir, 'state.json');
   fs.writeFileSync(file, '{ not json');
   const state = loadState(file);
-  assert.equal(state.version, 2);
+  assert.equal(state.version, 3);
 });
 
 test('normalizeState re-validates the config it finds on disk', () => {
@@ -78,7 +78,7 @@ test('pruneState forgets conversations nobody touched', () => {
   assert.equal(Boolean(state.conversations.fresh), true);
 });
 
-test('a v1 state file migrates: no pin, and the old default pool size becomes 3', () => {
+test('a v1 state file migrates: no pin, and the old default pool size becomes 0 (unlimited)', () => {
   const state = normalizeState({
     version: 1,
     pinnedCascadeId: 'cid-old',
@@ -87,14 +87,18 @@ test('a v1 state file migrates: no pin, and the old default pool size becomes 3'
   });
   assert.equal('pinnedCascadeId' in state, false);
   assert.equal('pinnedCascadeId' in state.conversations['cid-old'], false);
-  assert.equal(state.config.maxConcurrentSessions, 3, 'a stored 1 was the v1 default, not a choice');
+  assert.equal(state.config.maxConcurrentSessions, 0, 'a stored 1 was the v1 default, not a choice');
   assert.equal(state.config.targetWarmMinutes, 30, 'a real choice is kept');
-  assert.equal(state.version, 2);
+  assert.equal(state.version, 3);
 });
 
-test('a v2 state keeps an explicit pool size of 1', () => {
-  const state = normalizeState({ version: 2, config: { maxConcurrentSessions: 1 } });
-  assert.equal(state.config.maxConcurrentSessions, 1);
+test('a v2 state file migrates its default pool size of 3 to unlimited', () => {
+  assert.equal(normalizeState({ version: 2, config: { maxConcurrentSessions: 3 } }).config.maxConcurrentSessions, 0);
+});
+
+test('a v3 state keeps an explicit positive limit', () => {
+  assert.equal(normalizeState({ version: 3, config: { maxConcurrentSessions: 2 } }).config.maxConcurrentSessions, 2);
+  assert.equal(normalizeState({ version: 3, config: { maxConcurrentSessions: 0 } }).config.maxConcurrentSessions, 0);
 });
 
 test('setConfig clamps through the config module', () => {

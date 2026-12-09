@@ -13,7 +13,7 @@ import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { modelKey } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 2;
+export const STATE_VERSION = 3;
 
 export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null };
 
@@ -53,9 +53,9 @@ export function normalizeState(raw, now = Date.now()) {
   for (const record of Object.values(state.conversations)) {
     if (record && typeof record === 'object') delete record.pinnedCascadeId;
   }
-  // v1 stored `maxConcurrentSessions: 1` as its default; v2 raises the default to 3, so a stored 1
-  // from a pre-v2 file means "never chosen" rather than a decision.
-  if ((raw.version ?? 1) < 2 && state.config.maxConcurrentSessions === 1) {
+  // v1 stored `maxConcurrentSessions: 1` as its default; v2 raised it to 3; v3 means "no limit".
+  // A stored 1 or 3 is one of those defaults, not a decision, so both become 0 (unlimited).
+  if ((raw.version ?? 1) < 3 && [1, 3].includes(state.config.maxConcurrentSessions)) {
     state.config.maxConcurrentSessions = base.config.maxConcurrentSessions;
   }
   if (raw.learner && typeof raw.learner === 'object') {

@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
 import { budgetPercent, parseUserStatus } from '../src/quota.mjs';
-import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, selectPool, startWindow, tick } from '../src/scheduler.mjs';
+import { SCHEDULER_STATE, applyUserReturn, attachConversation, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, selectPool, startWindow, tick } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
 import { cascadeConfigFor, listSummaries } from '../src/trajectory.mjs';
 
@@ -287,7 +287,7 @@ function summaryOf(overrides = {}) {
     stepCount: 13,
     status: 'CASCADE_RUN_STATUS_IDLE',
     lastUserInputStepIndex: 12,
-    lastUserInputTime: '2026-12-08T08:00:00.000Z',
+    lastUserInputTime: new Date(NOW - 60000).toISOString(),
     ...overrides,
   };
 }
@@ -889,11 +889,15 @@ test('selectPool keeps up to maxConcurrentSessions, newest first, tripped last',
     poolSummary('cid-paused', NOW - 200),
   ];
 
-  const pool = selectPool(state, summaries, config, NOW);
+  const capped = normalizeConfig({ maxConcurrentSessions: 3 });
+  const pool = selectPool(state, summaries, capped, NOW);
   assert.deepEqual(pool.map((s) => s.cascadeId), ['cid-new', 'cid-mid', 'cid-old'], 'paused excluded, tripped ranked last');
 
   const wider = selectPool(state, summaries, normalizeConfig({ maxConcurrentSessions: 5 }), NOW);
   assert.deepEqual(wider.map((s) => s.cascadeId), ['cid-new', 'cid-mid', 'cid-old', 'cid-tripped'], 'a tripped conversation only fills a free slot');
+
+  const unlimited = selectPool(state, summaries, config, NOW);
+  assert.deepEqual(unlimited.map((s) => s.cascadeId), ['cid-new', 'cid-mid', 'cid-old', 'cid-tripped'], '0 = every eligible conversation, tripped last');
 });
 
 test('the view conversation is always refreshed, even outside the pool', () => {
@@ -993,4 +997,119 @@ test('pause and force-warm are honoured by the scheduler', async () => {
 
   const decision = decide({ record: state.conversations['cid-small'], config, nowMs: NOW, quotaPercent: 80 });
   assert.notEqual(decision.reason, 'below_warm_min_tokens', 'manualWarm bypasses the 120K gate');
+});
+
+// ---------------------------------------------------------------------------------------------
+// v2.0.1 — unlimited pool, smart entry, anchored windows, safe sleep
+// ---------------------------------------------------------------------------------------------
+
+test('unlimited mode includes running, warm, fresh and viewed conversations — and nothing stale', () => {
+  const state = defaultState(NOW);
+  const running = poolRecord(state, 'cid-running', { state: 'ACTIVE', status: 'CASCADE_RUN_STATUS_RUNNING' });
+  running.lastUserInputTime = new Date(NOW - 6 * 3600000).toISOString();
+  const warm = poolRecord(state, 'cid-warm');
+  const stale = poolRecord(state, 'cid-stale', { state: 'HIBERNATING', contextTokens: 300000 });
+  const viewed = poolRecord(state, 'cid-viewed', { state: 'HIBERNATING' });
+  state.viewCascadeId = 'cid-viewed';
+  const freshOnly = poolRecord(state, 'cid-fresh', { state: 'HIBERNATING' });
+
+  const summaries = [
+    poolSummary('cid-running', NOW - 6 * 3600000, { status: 'CASCADE_RUN_STATUS_RUNNING' }),
+    poolSummary('cid-warm', NOW - 6 * 3600000), // old, but already WARM in state
+    poolSummary('cid-stale', NOW - 6 * 3600000), // old, hibernated, not viewed → out
+    poolSummary('cid-viewed', NOW - 6 * 3600000),
+    poolSummary('cid-fresh', NOW - 60000), // spoken a minute ago
+  ];
+  void stale;
+  void freshOnly;
+
+  const pool = selectPool(state, summaries, config, NOW).map((s) => s.cascadeId);
+  assert.ok(pool.includes('cid-running'), 'a running conversation is always in');
+  assert.ok(pool.includes('cid-warm'), 'already warming stays in');
+  assert.ok(pool.includes('cid-viewed'), 'the window view is always in');
+  assert.ok(pool.includes('cid-fresh'), 'a real message inside the window is in');
+  assert.equal(pool.includes('cid-stale'), false, 'a history conversation from hours ago is never woken');
+});
+
+test('a positive cap still limits the pool', () => {
+  const state = defaultState(NOW);
+  for (const id of ['cid-a', 'cid-b', 'cid-c']) poolRecord(state, id);
+  const summaries = [
+    poolSummary('cid-a', NOW - 1000), poolSummary('cid-b', NOW - 2000), poolSummary('cid-c', NOW - 3000),
+  ];
+  assert.equal(selectPool(state, summaries, normalizeConfig({ maxConcurrentSessions: 2 }), NOW).length, 2);
+  assert.equal(selectPool(state, summaries, config, NOW).length, 3, '0 = all of them');
+});
+
+test('attaching an old history conversation does not start a fresh window', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const longAgo = new Date(NOW - 3 * 3600000).toISOString();
+  const ls = {
+    async getCascadeTrajectory() {
+      return {
+        trajectory: {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: longAgo } },
+            { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { createdAt: longAgo, modelUsage: { inputTokens: '200', cacheReadTokens: '240000' } } },
+          ],
+          generatorMetadata: [],
+        },
+        numTotalSteps: 2,
+      };
+    },
+  };
+
+  const record = await attachConversation({ ls, state, cascadeId: 'cid-old', config, lastActiveAt: longAgo, now: NOW });
+  assert.equal(record.state, SCHEDULER_STATE.HIBERNATING, 'the window is long over');
+  assert.equal(record.nextPingAt, null, 'nothing is scheduled');
+  assert.ok(Date.parse(record.windowEndsAt) < NOW, 'the window ends in the past');
+  assert.equal(record.contextTokens, 240200, 'the size is still measured');
+});
+
+test('attaching a recently active conversation anchors the window on that activity', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const tenMinutesAgo = new Date(NOW - 10 * 60000).toISOString();
+  const ls = {
+    async getCascadeTrajectory() {
+      return {
+        trajectory: {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: tenMinutesAgo } },
+            { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { createdAt: tenMinutesAgo, modelUsage: { inputTokens: '200', cacheReadTokens: '240000' } } },
+          ],
+          generatorMetadata: [],
+        },
+        numTotalSteps: 2,
+      };
+    },
+  };
+
+  const record = await attachConversation({ ls, state, cascadeId: 'cid-recent', config, lastActiveAt: tenMinutesAgo, now: NOW });
+  assert.equal(record.state, SCHEDULER_STATE.WARM);
+  assert.equal(record.windowEndsAt, new Date(NOW - 10 * 60000 + 45 * 60000).toISOString(), 'window starts at the real activity');
+  // The first ping is due one interval after that activity, so a 10-minute-old conversation is
+  // already due — which is exactly right: its cache has most likely expired.
+  assert.equal(record.nextPingAt, new Date(NOW - 10 * 60000 + 255000).toISOString());
+});
+
+test('the tick sleeps until the soonest conversation, not the first one', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const slowConfig = normalizeConfig({ pollIntervalMs: 60000 });
+  poolRecord(state, 'cid-later', { nextPingAt: new Date(NOW + 180000).toISOString() });
+  poolRecord(state, 'cid-sooner', { nextPingAt: new Date(NOW + 10000).toISOString() });
+
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-later': poolSummary('cid-later', NOW - 1000), 'cid-sooner': poolSummary('cid-sooner', NOW - 2000) } };
+    },
+    async getTrajectorySteps() { return { steps: [] }; },
+  };
+
+  const result = await tick({ ls, state, config: slowConfig, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(result.waitMs, 10000, 'wakes for the conversation that needs attention first');
+  assert.equal(result.pool, 2);
 });

@@ -175,7 +175,7 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 | `warmMinTokens` | `120000` | 比这更小的对话不值得保温 |
 | `hotCompactEnabled` | `true` | 在窗口末段趁热压缩 |
 | `hotCompactMinTokens` | `180000` | 且上下文达到这个规模才压缩 |
-| `maxConcurrentSessions` | `3` | 同时保活多少个对话（1–5） |
+| `maxConcurrentSessions` | `0` | 同时保活多少个对话——`0` = 不限（所有达标且活跃的会话），`1`–`10` 才限制数量 |
 | `minQuotaPercent` | `25` | 月度地板，低于它一律不 ping |
 
 > 地板看的是**当前对话模型自己的** `clientModelConfigs[].quotaInfo.remainingFraction`。
@@ -200,7 +200,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 250 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 259 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西
