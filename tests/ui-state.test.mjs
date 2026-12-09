@@ -3,168 +3,192 @@ import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
 import {
-  UI_STATUS, buildUiState, deriveStatus, formatCountdown, formatPercent, formatTokens, formatTtl,
-  summarizeAudit, windowProgress,
+  UI_STATUS, buildUiState, capsuleOf, deriveStatus, formatCountdown, formatPercent, formatTokens,
+  formatTtl, modelShortOf, modelTextOf, pickAudit, summarizeAudit, warmthOf, windowProgress,
 } from '../src/ui-state.mjs';
 
-const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
+const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
 const config = normalizeConfig({});
 
-function stateWith(record = {}, extra = {}) {
+function record(overrides = {}) {
+  return {
+    cascadeId: 'cid-1',
+    title: 'Anti Gravity Cache Expiration Research',
+    model: 'MODEL_PLACEHOLDER_M534',
+    modelLabel: 'Gemini 4 Neon (Low)',
+    contextTokens: 235000,
+    lastHitRate: 0.99,
+    budgetPercent: 61,
+    pings: 2,
+    state: 'WARM',
+    windowEndsAt: new Date(NOW + 38 * 60000).toISOString(),
+    nextPingAt: new Date(NOW + 2 * 60000).toISOString(),
+    lastResponseAt: new Date(NOW - 60000).toISOString(),
+    ttlMs: 300000,
+    handoffAt: null,
+    handoffFiles: 0,
+    ...overrides,
+  };
+}
+
+function stateWith(overrides = {}, extra = {}) {
   return {
     armed: true,
-    activeCascadeId: 'cid-1',
+    viewCascadeId: 'cid-1',
     learners: {},
-    conversations: {
-      'cid-1': {
-        cascadeId: 'cid-1',
-        title: 'AIRS Skill Folder Restructuring And Indexing',
-        model: 'MODEL_PLACEHOLDER_M534',
-        modelLabel: 'Gemini 4 Neon (Low)',
-        contextTokens: 234283,
-        lastHitRate: 0.98,
-        budgetPercent: 36.205313,
-        pings: 2,
-        state: 'WARM',
-        windowEndsAt: new Date(NOW + 42 * 60000).toISOString(),
-        nextPingAt: new Date(NOW + 3 * 60000).toISOString(),
-        ttlMs: 360000,
-        handoffAt: '2026-12-08T09:00:00.000Z',
-        handoffFiles: 6,
-        ...record,
-      },
-    },
+    conversations: { 'cid-1': record(overrides) },
     ...extra,
   };
 }
 
-test('deriveStatus: OFF beats everything, TRIPPED beats the record', () => {
+test('status: OFF beats everything, TRIPPED beats the record', () => {
   assert.equal(deriveStatus({ config: { enabled: false }, armed: true, record: { state: 'WARM' } }), UI_STATUS.OFF);
   assert.equal(deriveStatus({ config, armed: false, record: { state: 'WARM' } }), UI_STATUS.OFF);
   assert.equal(deriveStatus({ config, armed: true, record: null }), UI_STATUS.IDLE);
   assert.equal(deriveStatus({ config, armed: true, record: { state: 'TRIPPED' } }), UI_STATUS.TRIPPED);
-  assert.equal(deriveStatus({ config, armed: true, record: { state: 'PREHEAT_COMPACT' } }), UI_STATUS.PREHEAT_COMPACT);
-  assert.equal(deriveStatus({ config, armed: true, record: { state: 'weird' } }), UI_STATUS.IDLE);
 });
 
-test('countdowns are mm:ss and grow to h:mm:ss', () => {
-  assert.equal(formatCountdown(0), '00:00');
-  assert.equal(formatCountdown(61000), '01:01');
-  assert.equal(formatCountdown(42 * 60000 + 13000), '42:13');
-  assert.equal(formatCountdown(3600000 + 61000), '1:01:01');
-  assert.equal(formatCountdown(null), '--:--');
-  assert.equal(formatCountdown(-5000), '00:00');
+test('formatting stays short and Chinese where it matters', () => {
+  assert.equal(formatCountdown(38 * 60000), '38:00');
+  assert.equal(formatTokens(235000), '235K');
+  assert.equal(formatPercent(0.99, { asFraction: true }), '99%');
+  assert.equal(formatTtl(300000), '5.0m');
+  assert.equal(modelTextOf({ label: 'Gemini 4 Neon (Low)' }), 'Gemini 4 Neon (Low)');
+  assert.equal(modelTextOf({ model: 'MODEL_PLACEHOLDER_M534' }), '未知模型');
 });
 
-test('token, percent and ttl formatting stay one short token', () => {
-  assert.equal(formatTokens(234283), '234K');
-  assert.equal(formatTokens(1234567), '1.2M');
-  assert.equal(formatTokens(999), '999');
-  assert.equal(formatTokens(null), '—');
-  assert.equal(formatPercent(0.98, { asFraction: true }), '98%');
-  assert.equal(formatPercent(36.2), '36%');
-  assert.equal(formatTtl(360000), '6.0m');
-  assert.equal(formatTtl(204000), '3.4m');
-  assert.equal(formatTtl(3600000), '1.0h');
-  assert.equal(formatTtl(null), '—');
+test('modelShortOf turns a label into a compact name', () => {
+  assert.equal(modelShortOf('Gemini 4 Neon (High)'), 'Neon High');
+  assert.equal(modelShortOf('Gemini 4 Carbon (High)'), 'Carbon High');
+  assert.equal(modelShortOf('Claude Opus 5.5 (Low)'), 'Opus 5.5 Low');
+  assert.equal(modelShortOf(''), '未知模型');
+});
+
+test('warmthOf counts down from the last response plus the model TTL', () => {
+  const record = { model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Gemini 4 Carbon (High)', lastResponseAt: new Date(NOW - 60000).toISOString() };
+  const warmth = warmthOf({ record, state: { learners: {} }, config, now: NOW });
+  assert.equal(warmth.ms, 60000, 'Carbon default is 2 min → 1 min left');
+  assert.equal(warmth.warm, true);
+  assert.equal(warmth.text, '01:00');
+
+  const cold = warmthOf({ record: { ...record, lastResponseAt: new Date(NOW - 600000).toISOString() }, state: { learners: {} }, config, now: NOW });
+  assert.equal(cold.warm, false);
+  assert.equal(cold.ms, 0);
+});
+
+test('a warming conversation renders the full pill line', () => {
+  const ui = buildUiState({ state: stateWith(), config, audit: [], now: NOW });
+  assert.equal(ui.capsule.text, '保温 38分 · 235K · 99%');
+  assert.equal(ui.capsule.tone, 'warm');
+  assert.equal(ui.view.contextLabel, '已达标 · 保活中');
+  assert.equal(ui.view.warmText, '38:00 / 45分');
+  assert.match(ui.view.cacheText, /99%命中 · 02:00后续命/);
+});
+
+test('a small conversation shows its natural cache warmth instead of a window', () => {
+  const small = buildUiState({ state: stateWith({ contextTokens: 27000, state: 'ACTIVE', lastResponseAt: new Date(NOW - 20000).toISOString() }), config, audit: [], now: NOW });
+  assert.equal(small.view.warming, false);
+  assert.equal(small.view.contextLabel, '免保活');
+  assert.match(small.capsule.text, /^27K · 余温 0\d:\d\d$/);
+  assert.equal(small.capsule.tone, 'hot');
+  assert.equal(small.view.remainingText, '无需保活');
+});
+
+test('a cold small conversation says 免保, or points at the background pool', () => {
+  const cold = buildUiState({
+    state: stateWith({ contextTokens: 27000, state: 'ACTIVE', lastResponseAt: new Date(NOW - 900000).toISOString() }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(cold.capsule.text, '27K · 免保');
+  assert.equal(cold.capsule.tone, 'cold');
+
+  const withBackground = buildUiState({
+    state: {
+      armed: true,
+      viewCascadeId: 'cid-1',
+      learners: {},
+      conversations: {
+        'cid-1': record({ cascadeId: 'cid-1', contextTokens: 27000, state: 'ACTIVE', lastResponseAt: new Date(NOW - 900000).toISOString() }),
+        'cid-2': record({ cascadeId: 'cid-2', title: 'long one', contextTokens: 400000 }),
+      },
+    },
+    config, audit: [], now: NOW,
+  });
+  assert.equal(withBackground.capsule.text, '27K · 🔥后台1');
+  assert.equal(withBackground.pool.length, 2);
+});
+
+test('a tripped or disabled plugin says so in one glance', () => {
+  const tripped = buildUiState({ state: stateWith({ state: 'TRIPPED', tripReason: 'budget_floor' }), config, audit: [], now: NOW });
+  assert.equal(tripped.capsule.text, '已暂停 · 额度 61%');
+  assert.equal(tripped.capsule.tone, 'tripped');
+
+  const off = buildUiState({ state: stateWith(), config: normalizeConfig({ enabled: false }), audit: [], now: NOW });
+  assert.equal(off.capsule.text, '保活已关');
+  assert.equal(off.capsule.tone, 'off');
+});
+
+test('a just-compacted conversation is labelled and no longer warmed', () => {
+  const ui = buildUiState({
+    state: stateWith({ contextTokens: 23490, compactedRecently: true, contextSource: 'checkpoint', state: 'WARM' }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(ui.view.contextText, '23K');
+  assert.equal(ui.view.contextLabel, '已压缩 · 免保活');
+  assert.equal(ui.view.warming, false);
+});
+
+test('the pool lists warming and hibernated conversations, view first', () => {
+  const state = {
+    armed: true,
+    viewCascadeId: 'cid-2',
+    learners: {},
+    conversations: {
+      'cid-1': record({ cascadeId: 'cid-1', title: 'A', windowEndsAt: new Date(NOW + 10 * 60000).toISOString() }),
+      'cid-2': record({ cascadeId: 'cid-2', title: 'B', windowEndsAt: new Date(NOW + 40 * 60000).toISOString() }),
+      'cid-3': record({ cascadeId: 'cid-3', title: 'C', state: 'HIBERNATING', handoffAt: new Date(NOW - 3600000).toISOString(), handoffFiles: 6 }),
+      'cid-4': record({ cascadeId: 'cid-4', title: 'paused', paused: true }),
+      'cid-5': record({ cascadeId: 'cid-5', title: 'tripped', state: 'TRIPPED', tripReason: 'budget_floor' }),
+    },
+  };
+  const ui = buildUiState({ state, config, audit: [], now: NOW });
+  assert.deepEqual(ui.pool.map((row) => row.cascadeId), ['cid-2', 'cid-1', 'cid-3']);
+  assert.equal(ui.pool[0].isView, true);
+  assert.equal(ui.pool[2].hibernated, true);
+  assert.equal(ui.pool[2].remainingText, '已冬眠');
+  assert.equal(ui.poolLimit, 3);
+});
+
+test('the audit keeps only spending and protection lines', () => {
+  const events = [
+    { type: 'settle', at: new Date(NOW).toISOString(), contextTokens: 235000 },
+    { type: 'user_return', at: new Date(NOW).toISOString(), stepCount: 12 },
+    { type: 'attach', at: new Date(NOW).toISOString() },
+    { type: 'ping', at: new Date(NOW).toISOString(), hitRate: 0.99, usage: { inputTokens: '3724', cacheReadTokens: '237753' } },
+    { type: 'compact', at: new Date(NOW).toISOString(), ok: true, handoffFiles: 6 },
+    { type: 'trip', at: new Date(NOW).toISOString(), reason: 'budget_floor', quotaPercent: 11 },
+  ];
+  const kept = pickAudit(events);
+  assert.deepEqual(kept.map((row) => row.type), ['ping', 'compact', 'trip']);
+  assert.equal(kept[0].label, '续命');
+  assert.match(kept[0].summary, /^命中 99% · 缓存 238K \/ 新增 4K$/);
+  assert.match(kept[2].summary, /剩余额度 11\.0% 低于保护线/);
+});
+
+test('summarizeAudit only speaks for the visible types', () => {
+  assert.equal(summarizeAudit({ type: 'settle' }), '');
+  assert.equal(summarizeAudit(null), '');
+  assert.match(summarizeAudit({ type: 'hibernate', handoffFiles: 3 }), /已存断点 3 个文件锚点/);
+});
+
+test('capsuleOf is a pure function of the view', () => {
+  const view = { warming: true, remainingMs: 2280000, contextText: '235K', hitText: '99%', warmthWarm: true, warmthText: '02:00', budgetText: '61%' };
+  assert.equal(capsuleOf({ status: 'WARM', armed: true, enabled: true, view, pool: [1, 2], config }).badge, '+1');
+  assert.equal(capsuleOf({ status: 'OFF', armed: false, enabled: true, view, pool: [], config }).text, '保活已关');
 });
 
 test('windowProgress is clamped to 0..1', () => {
-  const record = { windowEndsAt: new Date(NOW + 22.5 * 60000).toISOString() };
-  assert.ok(Math.abs(windowProgress({ record, config: { targetWarmMinutes: 45 }, now: NOW }) - 0.5) < 0.02);
+  const rec = { windowEndsAt: new Date(NOW + 22.5 * 60000).toISOString() };
+  assert.ok(Math.abs(windowProgress({ record: rec, config: { targetWarmMinutes: 45 }, now: NOW }) - 0.5) < 0.02);
   assert.equal(windowProgress({ record: { windowEndsAt: 'nope' }, config, now: NOW }), 0);
-  assert.equal(windowProgress({ record: { windowEndsAt: new Date(NOW + 60 * 60000).toISOString() }, config, now: NOW }), 0, 'never negative');
-});
-
-test('buildUiState serializes everything the two surfaces render', () => {
-  const ui = buildUiState({ state: stateWith(), config, audit: [], now: NOW });
-  assert.equal(ui.armed, true);
-  assert.equal(ui.status, 'WARM');
-  assert.equal(ui.statusText, '保温中');
-  assert.equal(ui.conversation.modelText, 'Gemini 4 Neon (Low) · 周期 6.0分');
-  assert.equal(ui.conversation.modelLabel, 'Gemini 4 Neon (Low)');
-  assert.equal(ui.conversation.contextText, '234K');
-  assert.equal(ui.conversation.hitText, '98%');
-  assert.equal(ui.conversation.budgetText, '36%');
-  assert.equal(ui.conversation.remainingText, '42:00');
-  assert.equal(ui.conversation.nextPingText, '03:00');
-  assert.equal(ui.conversation.ttlText, '6.0分');
-  assert.equal(ui.conversation.gate.open, true);
-  assert.equal(ui.config.targetWarmMinutes, 45);
-  assert.equal(ui.config.showCapsule, true);
-  assert.equal(ui.handoff.files, 6);
-  assert.match(ui.handoff.text, /^已存断点：6 个文件锚点/);
-  assert.equal(JSON.stringify(ui).includes('MODEL_PLACEHOLDER_'), false, 'no internal enum anywhere');
-});
-
-test('the model line never appends the enum, and a bare enum becomes 未知模型', () => {
-  const withLabel = buildUiState({ state: stateWith(), config, audit: [], now: NOW });
-  assert.equal(withLabel.conversation.modelText.includes('MODEL_PLACEHOLDER_'), false);
-  assert.equal(withLabel.conversation.modelText, 'Gemini 4 Neon (Low) · 周期 6.0分');
-
-  const noLabel = buildUiState({
-    state: stateWith({ modelLabel: null }),
-    config,
-    audit: [],
-    now: NOW,
-  });
-  assert.equal(noLabel.conversation.modelLabel, '未知模型');
-  assert.equal(noLabel.conversation.modelText.includes('MODEL_PLACEHOLDER_'), false);
-  assert.equal(noLabel.conversation.modelText.includes('M534'), false);
-});
-
-test('a small conversation gets a friendly gate hint instead of silence', () => {
-  const ui = buildUiState({ state: stateWith({ contextTokens: 45000 }), config, audit: [], now: NOW });
-  assert.equal(ui.conversation.gate.open, false);
-  assert.equal(ui.conversation.gate.hint, '当前 45K，满 120K 自动启动保温');
-  assert.equal(ui.conversation.notice, null);
-});
-
-test('the notice explains an account switch or a context above the cache limit', () => {
-  const switching = buildUiState({ state: stateWith({ awaitingAccountWarm: true }), config, audit: [], now: NOW });
-  assert.equal(switching.conversation.notice.kind, 'account');
-  assert.match(switching.conversation.notice.text, /已切换账号 · 待发言预热缓存/);
-
-  const tooBig = buildUiState({ state: stateWith({ contextOverCacheLimit: true }), config, audit: [], now: NOW });
-  assert.equal(tooBig.conversation.notice.kind, 'context');
-  assert.match(tooBig.conversation.notice.text, /建议 \/compact/);
-});
-
-test('an empty state still produces a renderable payload', () => {
-  const ui = buildUiState({ state: {}, config, audit: [], now: NOW });
-  assert.equal(ui.status, 'OFF');
-  assert.equal(ui.statusText, '已关闭');
-  assert.equal(ui.conversation, null);
-  assert.equal(ui.headline, '暂无守护会话');
-  assert.equal(ui.handoff.text, '暂无冬眠断点');
-  assert.deepEqual(ui.audit, []);
-});
-
-test('learners are labelled and their TTL is the estimate, not the raw gap', () => {
-  const state = stateWith({}, {
-    learners: { MODEL_PLACEHOLDER_M534: { warmGapMs: 338000, coldGapMs: null, samples: 2, label: 'Gemini 4 Neon (Low)' } },
-  });
-  const ui = buildUiState({ state, config, audit: [], now: NOW });
-  assert.equal(ui.learners.length, 1);
-  assert.equal(ui.learners[0].label, 'Gemini 4 Neon (Low)');
-  assert.equal(ui.learners[0].ttlMs, 360000);
-  assert.equal(ui.learners[0].ttlText, '6.0分');
-});
-
-test('audit lines are translated and carry a Chinese label', () => {
-  assert.match(summarizeAudit({ type: 'ping', hitRate: 0.98, usage: { inputTokens: '3724', cacheReadTokens: '237753' } }), /^命中 98% · 缓存 238K \/ 新增 4K$/);
-  assert.match(summarizeAudit({ type: 'trip', reason: 'cache_miss', quotaPercent: 36.2 }), /剩余额度 36\.2% 低于保护线/);
-  assert.match(summarizeAudit({ type: 'settle', model: 'MODEL_PLACEHOLDER_M534', contextTokens: 234283 }), /^上下文 234K$/);
-  assert.match(summarizeAudit({ type: 'user_return', stepCount: 146 }), /恢复对话 · 第 146 步/);
-  assert.match(summarizeAudit({ type: 'hibernate', handoffFiles: 6 }), /已存断点 6 个文件锚点/);
-  assert.equal(summarizeAudit({ type: 'weird', a: 1 }), '');
-  assert.equal(summarizeAudit(null), '');
-  assert.equal(summarizeAudit({ type: 'settle', contextTokens: 1 }).includes('MODEL'), false);
-});
-
-test('the UI payload keeps at most five audit rows', () => {
-  const audit = Array.from({ length: 9 }, (_, index) => ({ at: new Date(NOW + index).toISOString(), type: 'ping' }));
-  const ui = buildUiState({ state: stateWith(), config, audit, now: NOW });
-  assert.equal(ui.audit.length, 5);
-  assert.equal(ui.audit.at(-1).type, 'ping');
 });

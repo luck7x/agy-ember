@@ -3,6 +3,59 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [2.0.0] — 2026-12-09
+
+A rewrite of the kernel and the UI, driven by a day of real use.
+
+### Context is measured, not guessed
+
+- **`/compact` is now respected.** The old code read the newest `estimatedTokensUsed` from the generator
+  metadata, which after a compaction still reports the *pre*-compaction size (measured: 458,184 for a
+  conversation that had just been squashed). The context is now measured from the newest step after
+  the last `CORTEX_STEP_TYPE_CHECKPOINT`: `inputTokens + cacheReadTokens` of that request. Measured on
+  a real conversation: checkpoint read 433,763 tokens, the next turn measured 23,490 — the drop is
+  visible immediately.
+- **Right after a compaction** (no turn yet) the size is estimated from the checkpoint's own summary
+  (`outputTokens + 12k` prompt base, ~18K), the conversation is marked `compactedRecently`, and it
+  leaves the warming pool instead of being "kept warm" at a stale 472K.
+- A failed or stale `GetCascadeTrajectoryGeneratorMetadata` can no longer pin an old `contextTokens`:
+  every step-count advance or new checkpoint forces a fresh measurement.
+
+### The pool replaces the single-session bridge
+
+- `maxConcurrentSessions` is now **3** by default (1–5): every recently active conversation above
+  `warmMinTokens` is warmed independently, on its own model TTL, its own window and its own hot
+  compaction. Switching to a 27K chat no longer kills the 235K conversation behind you.
+- Per conversation: **暂停此会话** / **恢复此会话** / **强制保活此会话** (bypasses the 120K gate).
+- The window you are looking at is always the one described: the capsule hooks
+  `history.pushState`/`replaceState`, listens to `popstate` and polls the pathname every 350 ms, then
+  sends `{method:'view', cascadeId}` — the sidecar refreshes that conversation's tail on the spot and
+  answers with its real K number and cache warmth.
+- **Cache warmth is now first-class**: every conversation shows `热 · 3:42后过期` (last response +
+  model TTL) even when it is far below the warming threshold.
+
+### The UI is two screens, not a form
+
+- 主视图: the conversation in this window — title, model + budget, and three big numbers
+  (当前上下文 / 缓存状态 / 保活剩余), one or two contextual actions, then the background pool
+  (`正在保活的会话 (N/3)`) with a per-row stop button. Zero inputs on the first screen.
+- ⚙ 设置: every input (保活时长 + presets, 自动起跳门槛, 同时保活上限, 到期趁热压缩, 最低额度底线,
+  advanced thresholds, the capsule switch) and the last five *spending* events.
+- The audit feed drops `settle` / `user_return` / `attach` noise and keeps only 续命 / 压缩 / 冬眠 / 熔断.
+- The pill says one thing: `保温 38分 · 235K · 99%`, `27K · 余温 3:40`, `27K · 免保`,
+  `27K · 🔥后台1`, `已暂停 · 额度 11%` or `保活已关`, with a `+N` badge when other conversations are
+  being kept warm behind it.
+
+### Fixed
+
+- Ping polling used the frozen tick clock, so a ping that never settled could never time out.
+- `selectPool` never lets a tripped conversation take a slot from a healthy one.
+
+### Tests
+
+- **248 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
+  the URL-routing contract.
+
 ## [1.1.2] — 2026-12-08
 
 Four fixes, all of them observable in `audit.jsonl` + `state.json` after an account switch.

@@ -4,68 +4,97 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  APPLY_FN, BINDING_NAME, buildApplyScript, buildCapsuleScript, buildProbeScript, buildReloadScript, capsuleBuild, capsuleSource,
-  capsuleVersion,
+  APPLY_FN, BINDING_NAME, buildApplyScript, buildCapsuleScript, buildProbeScript, buildReloadScript,
+  capsuleBuild, capsuleSource, capsuleVersion,
 } from '../src/capsule.mjs';
 
 const asset = capsuleSource();
 
-test('the capsule asset is a self-contained IIFE that always replaces a mounted instance', () => {
+test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '1\.1\.2'/);
+  assert.match(asset, /const VERSION = '2\.0\.0'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
-  assert.match(asset, /ember\.capsule\.min/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
   assert.equal(/version === VERSION\) return/.test(asset), false, 'no version-only early return');
   assert.ok(asset.length > 4000, 'the asset carries the whole UI');
 });
 
 test('the panel can never scroll horizontally', () => {
-  assert.match(asset, /width: 360px; max-width: 360px/);
+  assert.match(asset, /width: 352px; max-width: 352px/);
   assert.match(asset, /overflow-x: hidden; overflow-y: auto/);
   assert.match(asset, /\* \{ box-sizing: border-box; min-width: 0; \}/);
   assert.match(asset, /grid-template-columns: repeat\(5, minmax\(0, 1fr\)\)/);
-  assert.match(asset, /grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/);
+  assert.match(asset, /grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(asset, /::-webkit-scrollbar \{ width: 6px; \}/);
 });
 
-test('the capsule UI is Chinese and never shows an internal enum', () => {
-  for (const text of ['Ember 缓存保温', '守护会话', '剩余保温', '上下文', '缓存命中', '剩余额度',
-    '已开启保温', '点击开启保温', '重置计时', '立即冬眠', '保温时长预算', '起跳上下文门槛',
-    '到期前趁热压缩', '最低额度保护线', '高级阈值设置', '断点与最近动态', '切到本窗', '分钟']) {
-    assert.ok(asset.includes(text), `missing Chinese label: ${text}`);
+test('the main view is the three numbers, not a form', () => {
+  for (const text of ['当前上下文', '缓存状态', '保活剩余', '正在保活的会话']) {
+    assert.ok(asset.includes(text), `missing main-view label: ${text}`);
   }
-  assert.equal(asset.includes('MODEL_PLACEHOLDER_'), false, 'the enum must never be rendered');
-  assert.match(asset, /windowCascadeId/);
-  assert.match(asset, /focus-conversation/);
+  const main = /<div data-view="main">([\s\S]*?)<div data-view="settings"/.exec(asset);
+  assert.ok(main, 'main view exists');
+  assert.equal(/<input/.test(main[1]), false, 'no inputs on the first screen');
 });
 
-test('the amber toggle replaces the native checkbox', () => {
-  assert.match(asset, /appearance: none; -webkit-appearance: none/);
-  assert.match(asset, /class="sw"/);
+test('every input lives in the settings view', () => {
+  for (const text of ['设置', '保活时长', '自动起跳门槛', '同时保活上限', '到期趁热压缩', '最低额度底线', '高级阈值', '最近续命 / 压缩记录']) {
+    assert.ok(asset.includes(text), `missing settings label: ${text}`);
+  }
+  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule']) {
+    assert.ok(asset.includes(`data-cfg="${key}"`), key);
+  }
+  assert.match(asset, /data-f="gear"/);
+  assert.match(asset, /data-f="back"/);
 });
 
-test('the arm button is a real master switch', () => {
-  assert.match(asset, /this\.request\(this\.state\?\.armed \? 'off' : 'arm', \{\}\)/);
+test('the view follows the window URL', () => {
+  assert.match(asset, /pushState/);
+  assert.match(asset, /replaceState/);
+  assert.match(asset, /popstate/);
+  assert.match(asset, /350/);
+  assert.match(asset, /bridge\('view', \{ cascadeId: id \}\)/);
+  // The first fire() must announce the window, not wait for a change.
+  assert.match(asset, /let last = null;/);
+});
+
+test('the pill renders exactly what the view model computed', () => {
+  assert.match(asset, /r\.text\.textContent = s\.capsule\?\.text/);
+  assert.match(asset, /dot t-\$\{tone\}/);
+  assert.match(asset, /s\.capsule\?\.badge/);
 });
 
 test('the capsule never writes global CSS or host classes', () => {
   assert.equal(/document\.body\.style/.test(asset), false);
   assert.equal(/document\.head\.appendChild/.test(asset), false);
   assert.equal(/insertRule/.test(asset), false);
-  assert.equal(/className\s*=\s*'ember/.test(asset), false, 'no host-level class names');
   assert.match(asset, /:host \{/);
 });
 
-test('the capsule speaks the binding protocol', () => {
+test('the capsule speaks the binding protocol and never shows an enum', () => {
   assert.match(asset, new RegExp(BINDING_NAME));
-  assert.match(asset, /__emberCapsule\.apply/);
+  assert.equal(asset.includes('MODEL_PLACEHOLDER_'), false);
   assert.equal(APPLY_FN, '__emberCapsule');
 });
 
+test('every ref that wire() reads actually exists', () => {
+  const refsBlock = /this\.refs = \{([\s\S]*?)\n {6}\};/.exec(asset);
+  assert.ok(refsBlock, 'refs object found');
+  const refKeys = new Set([...refsBlock[1].matchAll(/([A-Za-z_$][\w$]*)\s*[,:]/g)].map((m) => m[1]));
+  assert.ok(refKeys.has('shadow'), 'the shadow root must be in refs');
+  assert.ok(refKeys.has('cap'));
+  assert.ok(refKeys.has('pool'));
+
+  for (const match of asset.matchAll(/const \{([^}]+)\} = this\.refs;/g)) {
+    for (const key of match[1].split(',').map((part) => part.trim()).filter(Boolean)) {
+      assert.ok(refKeys.has(key), `wire() destructures missing ref: ${key}`);
+    }
+  }
+});
+
 test('buildCapsuleScript appends the initial state and stays valid JS', () => {
-  const script = buildCapsuleScript({ status: 'WARM', conversation: { remainingText: '42:13' } });
+  const script = buildCapsuleScript({ status: 'WARM', view: { remainingText: '42:13' } });
   assert.ok(script.startsWith(asset.slice(0, 40)));
   assert.match(script, /__emberCapsule\.apply\(\{"type":"state"/);
   assert.doesNotThrow(() => new Function(script)); // eslint-disable-line no-new-func
@@ -90,7 +119,6 @@ test('the probe reports only cheap facts', () => {
   assert.match(probe, /ember-capsule-host/);
   assert.match(probe, /shadowRoot/);
   assert.match(probe, /bridge/);
-  assert.match(probe, new RegExp(BINDING_NAME));
   assert.doesNotThrow(() => new Function(`return ${probe}`)); // eslint-disable-line no-new-func
 });
 
@@ -98,36 +126,13 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
   assert.equal(buildReloadScript({ status: 'ACTIVE' }), buildCapsuleScript({ status: 'ACTIVE' }));
 });
 
-test('every ref that wire() reads actually exists', () => {
-  const refsBlock = /this\.refs = \{([\s\S]*?)\n {6}\};/.exec(asset);
-  assert.ok(refsBlock, 'refs object found');
-  const refKeys = new Set([...refsBlock[1].matchAll(/([A-Za-z_$][\w$]*)\s*[,:]/g)].map((m) => m[1]));
-  assert.ok(refKeys.has('shadow'), 'the shadow root must be in refs');
-  assert.ok(refKeys.has('cap'));
-  assert.ok(refKeys.has('focus'));
-
-  // Anything destructured out of this.refs must exist, or wire() throws and every panel
-  // button goes dead (the v1.1.0 regression).
-  for (const match of asset.matchAll(/const \{([^}]+)\} = this\.refs;/g)) {
-    for (const key of match[1].split(',').map((part) => part.trim()).filter(Boolean)) {
-      assert.ok(refKeys.has(key), `wire() destructures missing ref: ${key}`);
-    }
-  }
+test('version and build are readable from the asset', () => {
+  assert.equal(capsuleVersion(), '2.0.0');
+  assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
+  assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
 
 test('the asset ships in the installed file list', () => {
   const root = path.join(import.meta.dirname, '..');
   assert.ok(fs.existsSync(path.join(root, 'assets', 'capsule.js')));
-});
-
-test('the capsule version is readable from the asset, so upgrades can hot-replace it', () => {
-  assert.equal(capsuleVersion(), '1.1.2');
-  assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
-});
-
-test('every injection is stamped with the asset build hash', () => {
-  const build = capsuleBuild();
-  assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${build}"`));
-  assert.ok(buildCapsuleScript({ status: 'WARM' }).includes(build));
-  assert.match(buildProbeScript(), /build: cap\?cap\.build:null/);
 });

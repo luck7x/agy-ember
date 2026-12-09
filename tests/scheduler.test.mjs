@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
 import { budgetPercent, parseUserStatus } from '../src/quota.mjs';
-import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, startWindow, tick } from '../src/scheduler.mjs';
+import { SCHEDULER_STATE, applyUserReturn, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, selectPool, startWindow, tick } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
 import { cascadeConfigFor, listSummaries } from '../src/trajectory.mjs';
 
@@ -369,7 +369,8 @@ test('a settled agent starts the idle clock from now and re-reads context, model
   const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
 
   assert.equal(result.reason, 'settled');
-  assert.equal(record.contextTokens, 191234, 'the grown context is measured again');
+  assert.equal(record.contextTokens, 1000, 'the real request size (in + cached) replaces the estimate');
+  assert.equal(record.contextSource, 'usage');
   assert.equal(record.model, 'MODEL_PLACEHOLDER_M535', 'a mid-conversation model switch is picked up');
   assert.deepEqual(record.cascadeConfig, { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } });
   assert.equal(record.stepCount, 13);
@@ -840,4 +841,156 @@ test('a cold user turn above the server cache limit is flagged instead of pinged
   const decision = decide({ record, config, nowMs: NOW + 60000, quotaPercent: 90 });
   assert.equal(decision.action, 'idle');
   assert.equal(decision.reason, 'context_over_cache_limit', 'no blind ping above the cache limit');
+});
+
+// ---------------------------------------------------------------------------------------------
+// v2.0.0 — multi-session pool
+// ---------------------------------------------------------------------------------------------
+
+function poolRecord(state, cascadeId, overrides = {}) {
+  const record = getConversation(state, cascadeId, NOW);
+  Object.assign(record, {
+    stepCount: 100,
+    lastUserInputStepIndex: 90,
+    generatorCount: 10,
+    contextTokens: 250000,
+    model: 'MODEL_PLACEHOLDER_M427',
+    modelLabel: 'Gemini 4 Carbon (High)',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M427' } },
+    state: SCHEDULER_STATE.WARM,
+    activityPending: false,
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+    expiringAt: new Date(NOW + 19 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    lastPingAt: new Date(NOW - 120000).toISOString(),
+    lastResponseAt: new Date(NOW - 120000).toISOString(),
+    ...overrides,
+  });
+  return record;
+}
+
+function poolSummary(cascadeId, at, overrides = {}) {
+  return { cascadeId, title: cascadeId, stepCount: 100, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 90, lastUserInputTime: new Date(at).toISOString(), ...overrides };
+}
+
+test('selectPool keeps up to maxConcurrentSessions, newest first, tripped last', () => {
+  const state = defaultState(NOW);
+  poolRecord(state, 'cid-old');
+  poolRecord(state, 'cid-new');
+  poolRecord(state, 'cid-mid');
+  poolRecord(state, 'cid-tripped', { state: SCHEDULER_STATE.TRIPPED, tripReason: 'marginal_cost' });
+  poolRecord(state, 'cid-paused', { paused: true });
+
+  const summaries = [
+    poolSummary('cid-old', NOW - 300000),
+    poolSummary('cid-new', NOW - 1000),
+    poolSummary('cid-mid', NOW - 60000),
+    poolSummary('cid-tripped', NOW - 500),
+    poolSummary('cid-paused', NOW - 200),
+  ];
+
+  const pool = selectPool(state, summaries, config, NOW);
+  assert.deepEqual(pool.map((s) => s.cascadeId), ['cid-new', 'cid-mid', 'cid-old'], 'paused excluded, tripped ranked last');
+
+  const wider = selectPool(state, summaries, normalizeConfig({ maxConcurrentSessions: 5 }), NOW);
+  assert.deepEqual(wider.map((s) => s.cascadeId), ['cid-new', 'cid-mid', 'cid-old', 'cid-tripped'], 'a tripped conversation only fills a free slot');
+});
+
+test('the view conversation is always refreshed, even outside the pool', () => {
+  const state = defaultState(NOW);
+  poolRecord(state, 'cid-a');
+  poolRecord(state, 'cid-b');
+  poolRecord(state, 'cid-c');
+  poolRecord(state, 'cid-view');
+  state.viewCascadeId = 'cid-view';
+  const summaries = [
+    poolSummary('cid-a', NOW - 1000), poolSummary('cid-b', NOW - 2000),
+    poolSummary('cid-c', NOW - 3000), poolSummary('cid-view', NOW - 999999),
+  ];
+  const pool = selectPool(state, summaries, config, NOW);
+  assert.equal(pool.length, 4);
+  assert.equal(pool.at(-1).cascadeId, 'cid-view');
+});
+
+test('one tick keeps several conversations warm at the same time', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  poolRecord(state, 'cid-a', { nextPingAt: new Date(NOW - 1000).toISOString() });
+  poolRecord(state, 'cid-b', { nextPingAt: new Date(NOW - 1000).toISOString() });
+  poolRecord(state, 'cid-c', { nextPingAt: new Date(NOW + 5 * 60000).toISOString(), windowEndsAt: new Date(NOW + 40 * 60000).toISOString() });
+
+  const sent = [];
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-a': poolSummary('cid-a', NOW - 1000),
+          'cid-b': poolSummary('cid-b', NOW - 2000),
+          'cid-c': poolSummary('cid-c', NOW - 3000),
+        },
+      };
+    },
+    async getTrajectorySteps(cid) {
+      return { steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { model: 'MODEL_PLACEHOLDER_M427', inputTokens: '200', cacheReadTokens: '250000' } } }] };
+    },
+    async sendUserCascadeMessage(body) { sent.push(body.cascadeId); },
+    async revertToCascadeStep() {},
+  };
+
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(result.pool, 3);
+  assert.deepEqual(sent.sort(), ['cid-a', 'cid-b'], 'both due conversations were pinged in the same tick');
+  assert.equal(state.conversations['cid-c'].pings ?? 0, 0, 'the one that is not due yet was left alone');
+  assert.equal(state.conversations['cid-a'].lastPingOk, true);
+  assert.equal(state.conversations['cid-b'].lastPingOk, true);
+});
+
+test('each conversation keeps its own window and its own learner bucket', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  poolRecord(state, 'cid-neon', { model: 'MODEL_PLACEHOLDER_M534', modelLabel: 'Gemini 4 Neon (Low)', lastPingAt: new Date(NOW - 200000).toISOString() });
+  poolRecord(state, 'cid-carbon', { model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Gemini 4 Carbon (High)', lastPingAt: new Date(NOW - 30000).toISOString() });
+
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-neon': poolSummary('cid-neon', NOW - 1000), 'cid-carbon': poolSummary('cid-carbon', NOW - 2000) } };
+    },
+    async getTrajectorySteps() { return { steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { inputTokens: '1' } } }] }; },
+    async sendUserCascadeMessage() {},
+    async revertToCascadeStep() {},
+  };
+
+  await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  const neon = state.conversations['cid-neon'];
+  const carbon = state.conversations['cid-carbon'];
+  assert.equal(neon.lastGapMs, 200000, 'each ping measures its own gap');
+  assert.equal(carbon.lastGapMs, 30000);
+  assert.equal(state.learners['MODEL_PLACEHOLDER_M534'].coldGapMs, 200000);
+  assert.equal(state.learners['MODEL_PLACEHOLDER_M427'].coldGapMs, 30000);
+  assert.notEqual(neon.nextPingAt, carbon.nextPingAt, 'each conversation schedules its own next ping');
+});
+
+test('pause and force-warm are honoured by the scheduler', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  poolRecord(state, 'cid-paused', { paused: true });
+  poolRecord(state, 'cid-small', { contextTokens: 27000, manualWarm: true });
+
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-paused': poolSummary('cid-paused', NOW - 1000), 'cid-small': poolSummary('cid-small', NOW - 2000) } };
+    },
+    async getTrajectorySteps() { return { steps: [] }; },
+  };
+
+  const pool = selectPool(state, (await ls.getAllCascadeTrajectories()).trajectorySummaries
+    ? Object.entries((await ls.getAllCascadeTrajectories()).trajectorySummaries).map(([id, s]) => ({ cascadeId: id, ...s }))
+    : [], config, NOW);
+  assert.equal(pool.some((s) => s.cascadeId === 'cid-paused'), false, 'a paused conversation is never scheduled');
+
+  const decision = decide({ record: state.conversations['cid-small'], config, nowMs: NOW, quotaPercent: 80 });
+  assert.notEqual(decision.reason, 'below_warm_min_tokens', 'manualWarm bypasses the 120K gate');
 });

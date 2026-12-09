@@ -58,7 +58,9 @@ test('GET /api/state returns the serialized view model', async () => {
   const body = JSON.parse(res.body);
   assert.equal(body.ok, true);
   assert.equal(body.state.status, 'WARM');
-  assert.equal(body.state.conversation.contextText, '234K');
+  assert.equal(body.state.view.contextText, '234K');
+  assert.equal(body.state.capsule.text.includes('234K'), true);
+  assert.equal(body.state.version, 2);
   box.cleanup();
 });
 
@@ -67,8 +69,8 @@ test('GET / serves the panel and it is self-contained', async () => {
   const res = await box.handler({ method: 'GET', path: '/' });
   assert.equal(res.status, 200);
   assert.match(res.contentType, /text\/html/);
-  assert.match(res.body, /Ember 缓存保温/);
-  assert.match(res.body, /data-act="hibernate"/);
+  assert.match(res.body, /<title>Ember<\/title>/);
+  assert.match(res.body, /data-view="settings"/);
   assert.equal(/https?:\/\//.test(res.body.replace(/http:\/\/www\.w3\.org/g, '')), false, 'no external resources');
   box.cleanup();
 });
@@ -77,7 +79,7 @@ test('GET /api/health and /api/conversations', async () => {
   const box = sandbox();
   const health = JSON.parse((await box.handler({ method: 'GET', path: '/api/health' })).body);
   assert.equal(health.ok, true);
-  assert.match(health.version, /^1\.1\./);
+  assert.match(health.version, /^2\.0\./);
 
   const list = JSON.parse((await box.handler({ method: 'GET', path: '/api/conversations' })).body);
   assert.equal(list.conversations.length, 1);
@@ -116,6 +118,7 @@ test('config writes are clamped by the config module, not trusted raw', async ()
 });
 
 test('every advertised action is reachable and safe', async () => {
+  const needsId = new Set(['focus-conversation', 'view', 'pause-conversation', 'resume-conversation', 'warm-conversation']);
   for (const action of ACTIONS) {
     const box = sandbox();
     const handler = createApi({
@@ -132,7 +135,8 @@ test('every advertised action is reachable and safe', async () => {
       panelHtml: renderPanelHtml,
       now: () => NOW,
     });
-    const payload = action === 'focus-conversation' ? { action, cascadeId: 'cid-1' } : { action };
+    const payload = { action };
+    if (needsId.has(action)) payload.cascadeId = 'cid-1';
     const res = await handler({ method: 'POST', path: '/api/action', body: payload });
     assert.equal(res.status, 200, `action ${action} should succeed`);
     assert.equal(JSON.parse(res.body).ok, true, `action ${action}`);
@@ -140,23 +144,35 @@ test('every advertised action is reachable and safe', async () => {
   }
 });
 
-test('focus-conversation switches and pins, and can unpin', async () => {
+test('view and focus-conversation move the window view without pinning', async () => {
   const box = sandbox();
-  const focus = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-other' } })).body);
-  assert.equal(focus.ok, true);
-  assert.equal(focus.result.pinned, true);
+  const view = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body: { action: 'view', cascadeId: 'cid-other' } })).body);
+  assert.equal(view.ok, true);
+  assert.equal(loadState(box.file).viewCascadeId, 'cid-other');
 
-  let state = loadState(box.file);
-  assert.equal(state.activeCascadeId, 'cid-other');
-  assert.equal(state.pinnedCascadeId, 'cid-other');
+  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-1' } });
+  const state = loadState(box.file);
+  assert.equal(state.viewCascadeId, 'cid-1');
+  assert.equal(state.activeCascadeId, 'cid-1');
+  assert.equal('pinnedCascadeId' in state, false, 'v2 has no pin at all');
 
-  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-other', pin: false } });
-  state = loadState(box.file);
-  assert.equal(state.pinnedCascadeId, null, 'pin:false clears the lock but keeps the focus');
-  assert.equal(state.activeCascadeId, 'cid-other');
-
-  const missing = await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation' } });
+  const missing = await box.handler({ method: 'POST', path: '/api/action', body: { action: 'view' } });
   assert.equal(missing.status, 400);
+  box.cleanup();
+});
+
+test('pause / resume / force-warm are per conversation', async () => {
+  const box = sandbox();
+  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'pause-conversation', cascadeId: 'cid-1' } });
+  assert.equal(loadState(box.file).conversations['cid-1'].paused, true);
+
+  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'resume-conversation', cascadeId: 'cid-1' } });
+  assert.equal(loadState(box.file).conversations['cid-1'].paused, false);
+
+  await box.handler({ method: 'POST', path: '/api/action', body: { action: 'warm-conversation', cascadeId: 'cid-1' } });
+  const record = loadState(box.file).conversations['cid-1'];
+  assert.equal(record.manualWarm, true);
+  assert.ok(record.windowEndsAt, 'a forced warm starts a window');
   box.cleanup();
 });
 

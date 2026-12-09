@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               228 offline tests
+tests/*.test.mjs               250 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -124,6 +124,31 @@ Rules the UI layer follows:
 - passive: only when `DevToolsActivePort` exists and a chat page is present
 - survives reloads through `Page.addScriptToEvaluateOnNewDocument`
 - writes are token-gated on the HTTP side and whitelisted by key on both sides
+
+## The warming pool
+
+`selectPool()` picks up to `maxConcurrentSessions` (default 3, range 1–5) conversations by newest real
+user message, with two rules: a paused conversation is never scheduled, and a tripped one always
+ranks behind a healthy one (it is cheap to tick — `decide()` returns idle — but it must never take a
+slot from something that is actually warm). The conversation the window is looking at is always
+included so its numbers stay fresh.
+
+Each pool member gets its own `tickConversation()`: its own settle/refresh, its own model TTL, its own
+window, its own hot compaction. That is what lets a 27K chat sit in front while a 235K conversation
+keeps warming behind it.
+
+## Context is measured, not guessed
+
+```
+steps: [ … dead … ][ CHECKPOINT ][ USER_INPUT ][ PLANNER_RESPONSE in=23,490 ]
+                    ↑ everything before this is invisible to the model
+context = inputTokens + cacheReadTokens of the newest step AFTER the checkpoint
+```
+
+`measureContext()` returns `usage` when a post-checkpoint request exists, `checkpoint` (summary +
+12K prompt base) when the conversation was just compacted, and only falls back to generator metadata
+when there is no checkpoint at all. A stale `estimatedTokensUsed` (measured: 458K for a conversation
+that had just been compacted to ~18K) can no longer pin the context.
 
 ## Module map
 

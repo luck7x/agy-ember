@@ -16,7 +16,7 @@ export const DEFAULTS = {
   warmMinTokens: 120000,
   hotCompactEnabled: true,
   hotCompactMinTokens: 180000,
-  maxConcurrentSessions: 1,
+  maxConcurrentSessions: 3,
   minQuotaPercent: 25,
   showCapsule: true,
 
@@ -46,7 +46,7 @@ const NUMBER_BOUNDS = {
   targetWarmMinutes: [1, 1440],
   warmMinTokens: [0, 5000000],
   hotCompactMinTokens: [0, 5000000],
-  maxConcurrentSessions: [1, 8],
+  maxConcurrentSessions: [1, 5],
   minQuotaPercent: [0, 100],
   pingIntervalRatio: [0.1, 1],
   ttlFallbackMs: [30000, 3600000],
@@ -125,6 +125,7 @@ export function configFromEnv(env = process.env) {
   if (env.EMBER_TARGET_WARM_MINUTES) patch.targetWarmMinutes = env.EMBER_TARGET_WARM_MINUTES;
   if (env.EMBER_WARM_MIN_TOKENS) patch.warmMinTokens = env.EMBER_WARM_MIN_TOKENS;
   if (env.EMBER_MIN_QUOTA_PERCENT) patch.minQuotaPercent = env.EMBER_MIN_QUOTA_PERCENT;
+  if (env.EMBER_MAX_SESSIONS) patch.maxConcurrentSessions = env.EMBER_MAX_SESSIONS;
   if (env.EMBER_HOT_COMPACT === '0' || env.EMBER_HOT_COMPACT === 'false') patch.hotCompactEnabled = false;
   if (env.EMBER_HOT_COMPACT === '1' || env.EMBER_HOT_COMPACT === 'true') patch.hotCompactEnabled = true;
 

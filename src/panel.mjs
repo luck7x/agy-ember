@@ -1,15 +1,12 @@
 /**
- * The native Aux Pane panel: one self-contained HTML document, no external requests, no build
- * step, no framework. It is served by the sidecar SDK at `/` and talks to the same `createApi`
- * routes the capsule uses (through the SDK's token check).
+ * The native Aux Pane panel (v2): same view model as the capsule, same two views, 352 px wide,
+ * `overflow-x: hidden`, `min-width: 0` everywhere. Served by the sidecar SDK at `/`.
  *
- * This is the no-CDP fallback: when the renderer cannot be attached (remote session, hardened
- * build, DevTools disabled), the panel still shows live telemetry and still edits the config.
- * Layout rules match the capsule: 360 px wide, `overflow-x: hidden`, and every flex/grid child
- * gets `min-width: 0` so nothing can ever push a horizontal scrollbar.
+ * This is the no-CDP fallback: when the renderer cannot be attached, the panel still shows the
+ * current conversation, the pool and every setting.
  */
 
-export const PANEL_TITLE = 'Ember 缓存保温';
+export const PANEL_TITLE = 'Ember';
 
 const STYLE = `
   :root {
@@ -26,95 +23,77 @@ const STYLE = `
   html, body { margin: 0; padding: 0; }
   body {
     font: 12.5px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-    color: var(--fg);
-    background: radial-gradient(120% 90% at 100% 0%, var(--bg2), var(--bg) 60%);
-    padding: 12px;
-    width: 360px; max-width: 100%;
-    margin: 0 auto;
-    overflow-x: hidden; overflow-y: auto;
-    scrollbar-width: thin; scrollbar-color: rgba(255,193,94,.4) transparent;
+    color: var(--fg); background: radial-gradient(120% 90% at 100% 0%, var(--bg2), var(--bg) 60%);
+    padding: 12px; width: 352px; max-width: 100%; margin: 0 auto;
+    overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(255,193,94,.4) transparent;
   }
   body::-webkit-scrollbar { width: 6px; }
-  body::-webkit-scrollbar-track { background: transparent; }
   body::-webkit-scrollbar-thumb { background: rgba(255,193,94,.4); border-radius: 999px; }
 
-  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .head { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
   .brand { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
-  .brand-badge {
-    width: 20px; height: 20px; flex: none; display: inline-flex; align-items: center; justify-content: center;
-    border-radius: 7px; font-size: 12px;
-    background: radial-gradient(circle at 35% 30%, rgba(255,193,94,.35), rgba(255,122,41,.12));
-    border: 1px solid rgba(255,193,94,.35);
-  }
-  .brand-text { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .chip { flex: none; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
-  .chip[data-s="WARM"] { color: var(--accent); }
-  .chip[data-s="ACTIVE"] { color: var(--ok); }
-  .chip[data-s="PREHEAT_COMPACT"] { color: var(--warn); }
-  .chip[data-s="HIBERNATING"] { color: var(--cold); }
-  .chip[data-s="TRIPPED"] { color: var(--bad); }
-  .chip[data-s="OFF"], .chip[data-s="IDLE"] { color: var(--off); }
+  .brand-badge { width: 20px; height: 20px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 7px; font-size: 12px; background: radial-gradient(circle at 35% 30%, rgba(255,193,94,.35), rgba(255,122,41,.12));
+    border: 1px solid rgba(255,193,94,.35); }
+  .brand-text { font-size: 13px; font-weight: 600; }
+  .pillbtn { flex: none; font: inherit; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; cursor: pointer;
+    color: var(--accent); background: rgba(255,193,94,.14); border: 1px solid rgba(255,193,94,.4); white-space: nowrap; }
+  .pillbtn.on { color: var(--ok); background: rgba(74,222,128,.18); border-color: rgba(74,222,128,.5); }
+  .icon { flex: none; border: 0; background: transparent; color: inherit; opacity: .6; cursor: pointer; font-size: 14px; padding: 2px 4px; }
+  .icon:hover { opacity: 1; }
 
-  .guard { border: 1px solid var(--line); border-radius: 11px; padding: 8px 10px; margin-bottom: 10px; background: rgba(255,255,255,.035); }
-  .guard-top { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
-  .guard-k { font-size: 9.5px; letter-spacing: .08em; color: var(--muted); flex: 1 1 auto; }
-  .focus-btn {
-    flex: none; font: inherit; font-size: 10px; padding: 2px 7px; border-radius: 999px; cursor: pointer;
-    color: var(--accent); background: rgba(255,193,94,.14); border: 1px solid rgba(255,193,94,.45);
-  }
-  .focus-btn:hover { background: rgba(255,193,94,.28); }
-  .focus-btn[hidden] { display: none; }
-  .guard-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .guard-model { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .guard-hint { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
-  .notice { color: var(--accent); }
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 9px 10px; margin-bottom: 10px; background: rgba(255,255,255,.035); }
+  .card-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .notice { font-size: 10.5px; color: var(--accent); margin-top: 3px; }
   .notice[hidden] { display: none; }
 
-  .trip {
-    display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10.5px;
-    padding: 6px 9px; margin-bottom: 10px; border-radius: 9px;
-    color: #ffd7d7; background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.45);
-  }
-  .trip:hover { background: rgba(239,68,68,.24); }
-  .trip[hidden] { display: none; }
-
-  .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-  .tile { border: 1px solid var(--line); border-radius: 10px; padding: 6px 7px; background: rgba(255,255,255,.035); overflow: hidden; }
-  .tile .k { font-size: 9.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tile .v { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .bar { height: 4px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin: 8px 0 10px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 9px 0 8px; }
+  .metric { border: 1px solid var(--line); border-radius: 10px; padding: 7px 8px; background: rgba(255,255,255,.035); overflow: hidden; }
+  .metric .k { font-size: 9.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .metric .v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .metric .v.hot { color: var(--accent); }
+  .metric .v.cold { color: var(--off); }
+  .metric .s { font-size: 9.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin-bottom: 9px; }
   .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .4s ease; }
 
-  .row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 12px; }
+  .row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; margin-bottom: 10px; }
   button { font: inherit; font-size: 11px; color: inherit; cursor: pointer; border-radius: 9px; padding: 7px 6px;
     background: rgba(255,255,255,.05); border: 1px solid var(--line); width: 100%;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   button:hover { background: rgba(255,193,94,.16); border-color: rgba(255,193,94,.45); }
-  button.on { background: rgba(74,222,128,.18); border-color: rgba(74,222,128,.5); }
+  button.danger { color: #ffb4b4; border-color: rgba(239,68,68,.4); }
+  button.danger:hover { background: rgba(239,68,68,.2); }
 
-  section { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 2px; }
+  section { border-top: 1px solid var(--line); padding-top: 9px; margin-top: 2px; }
+  h5 { margin: 0 0 7px; font-size: 9.5px; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+  .pool { display: flex; flex-direction: column; gap: 5px; }
+  .pool .row-item { display: flex; align-items: center; gap: 6px; font-size: 10.5px; }
+  .pool .t { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pool .n { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .pool .stop { flex: none; width: auto; font-size: 9.5px; padding: 1px 6px; border-radius: 999px; }
+  .pool .stop:hover { background: rgba(239,68,68,.22); border-color: rgba(239,68,68,.5); }
+  .pool .here { color: var(--accent); }
+  .empty { font-size: 10.5px; color: var(--muted); }
+
   .line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
   .line > .lbl { flex: 1 1 auto; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .line > .ctl { flex: none; display: flex; align-items: center; gap: 4px; }
   .unit { font-size: 10.5px; color: var(--muted); }
-  input[type="number"] { width: 62px; padding: 4px 6px; border-radius: 7px; font: inherit; font-size: 11.5px;
+  input[type="number"] { width: 60px; padding: 4px 6px; border-radius: 7px; font: inherit; font-size: 11.5px;
     text-align: right; color: inherit; background: rgba(255,255,255,.06); border: 1px solid var(--line); }
   input[type="number"]:focus { outline: none; border-color: rgba(255,193,94,.6); }
   input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
-
-  .presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 10px; }
+  .presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 9px; }
   .presets button { padding: 5px 2px; font-size: 10.5px; }
   .presets button.on { background: rgba(255,193,94,.24); border-color: rgba(255,193,94,.55); }
 
-  .sw {
-    appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 18px; border-radius: 999px;
+  .sw { appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 18px; border-radius: 999px;
     position: relative; cursor: pointer; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.16);
-    transition: background .18s ease, border-color .18s ease; padding: 0;
-  }
-  .sw::after {
-    content: ""; position: absolute; top: 1px; left: 1px; width: 14px; height: 14px; border-radius: 50%;
-    background: #f4e3c4; transition: transform .18s ease, background .18s ease;
-  }
+    transition: background .18s ease, border-color .18s ease; padding: 0; }
+  .sw::after { content: ""; position: absolute; top: 1px; left: 1px; width: 14px; height: 14px; border-radius: 50%;
+    background: #f4e3c4; transition: transform .18s ease, background .18s ease; }
   .sw:checked { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: rgba(255,193,94,.7); }
   .sw:checked::after { transform: translateX(16px); background: #2a1c0c; }
 
@@ -123,65 +102,106 @@ const STYLE = `
   details > summary::before { content: "▸ "; }
   details[open] > summary::before { content: "▾ "; }
 
-  .foot { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
-  .foot h5 { margin: 0 0 6px; font-size: 9.5px; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
-  .handoff { font-size: 10.5px; color: var(--muted); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .audit { display: flex; flex-direction: column; gap: 3px; max-height: 110px; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
-  .audit::-webkit-scrollbar { width: 5px; }
-  .audit::-webkit-scrollbar-thumb { background: rgba(255,193,94,.3); border-radius: 999px; }
+  .audit { display: flex; flex-direction: column; gap: 3px; max-height: 100px; overflow-y: auto; overflow-x: hidden; }
   .audit .e { display: flex; gap: 6px; font-size: 10.5px; color: var(--muted); align-items: baseline; }
   .audit .e b { flex: none; color: var(--fg); font-weight: 600; }
   .audit .e span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .audit .e i { flex: none; opacity: .6; font-style: normal; }
   .note { font-size: 10px; color: var(--muted); min-height: 0; }
+  [hidden] { display: none !important; }
 `;
 
 const SCRIPT = `
   const token = new URLSearchParams(location.search).get('token') || '';
-  const windowCascadeId = new URLSearchParams(location.search).get('conversationId') || null;
+  const ownCascadeId = new URLSearchParams(location.search).get('conversationId') || null;
   const $ = (sel) => document.querySelector(sel);
   let state = null;
+  let view = 'main';
 
   async function call(path, body) {
     const init = { headers: {} };
     if (token) init.headers['x-sidecar-token'] = token;
-    if (body) {
-      init.method = 'POST';
-      init.headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
+    if (body) { init.method = 'POST'; init.headers['content-type'] = 'application/json'; init.body = JSON.stringify(body); }
     const res = await fetch(path, init);
     const json = await res.json().catch(() => ({}));
     if (!res.ok || json.ok === false) throw new Error(json.error || ('请求失败 ' + res.status));
     return json;
   }
 
+  function showView(next) {
+    view = next === 'settings' ? 'settings' : 'main';
+    $('[data-view="main"]').hidden = view !== 'main';
+    $('[data-view="settings"]').hidden = view !== 'settings';
+  }
+
   function paint(s) {
     state = s;
-    const c = s.conversation || {};
-    $('#chip').textContent = s.statusText || s.status;
-    $('#chip').dataset.s = s.status;
-    $('#title').textContent = c.title || s.headline || '暂无守护会话';
-    $('#model').textContent = c.modelText || '未接入任何对话';
-    $('#gate').textContent = c.gate ? c.gate.hint : '';
+    const v = s.view || {};
+    $('#arm').textContent = s.armed ? '保活开启' : '保活已关';
+    $('#arm').classList.toggle('on', Boolean(s.armed));
+
+    $('#title').textContent = v.title || '暂无会话';
+    $('#sub').textContent = v.modelText || '未接入任何对话';
     const notice = $('#notice');
-    notice.textContent = c.notice ? c.notice.text : '';
-    notice.hidden = !c.notice;
+    notice.textContent = v.notice ? v.notice.text : '';
+    notice.hidden = !v.notice;
 
-    const trip = $('#trip');
-    trip.hidden = s.status !== 'TRIPPED';
-    $('#tripReason').textContent = c.tripText || '已触发保护';
+    $('#m-context').textContent = v.contextText || '—';
+    $('#s-context').textContent = v.contextLabel || '';
+    $('#m-cache').textContent = v.cacheText || '—';
+    $('#m-cache').className = 'v ' + (v.cacheTone === 'hot' ? 'hot' : 'cold');
+    $('#s-cache').textContent = v.warming ? '缓存续命中' : '自然余温';
+    $('#m-remaining').textContent = v.warming ? (v.remainingText || '--:--') : '免保';
+    $('#s-remaining').textContent = v.warmText || '';
+    $('#bar').style.width = Math.round((v.progress || 0) * 100) + '%';
 
-    const focus = $('#focus');
-    focus.hidden = !(windowCascadeId && c.cascadeId && windowCascadeId !== c.cascadeId);
+    const actions = $('#actions');
+    const signature = JSON.stringify([v.cascadeId, v.warming, v.paused, s.status, v.contextTokens]);
+    if (actions.dataset.sig !== signature) {
+      actions.dataset.sig = signature;
+      actions.textContent = '';
+      const add = (label, act, cls) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.dataset.act = act;
+        if (cls) b.className = cls;
+        actions.append(b);
+      };
+      if (s.status === 'TRIPPED') add('⚡ 解除暂停恢复保活', 'clear-trip');
+      else if (v.paused) add('恢复此会话保活', 'resume-conversation');
+      else if (v.warming) { add('立即趁热压缩休眠', 'hibernate'); add('暂停此会话', 'pause-conversation', 'danger'); }
+      else if ((v.contextTokens || 0) > 20000) add('强制保活此会话', 'warm-conversation');
+    }
 
-    const tiles = [c.remainingText || '--:--', c.contextText || '—', c.hitText || '—', c.budgetText || '—'];
-    document.querySelectorAll('.tile .v').forEach((el, i) => { el.textContent = tiles[i] || '—'; });
-    $('#bar').style.width = Math.round((c.progress || 0) * 100) + '%';
-
-    const arm = $('#arm');
-    arm.textContent = s.armed ? '已开启保温' : '点击开启保温';
-    arm.classList.toggle('on', Boolean(s.armed));
+    $('#pool-title').textContent = '正在保活的会话 (' + (s.pool || []).length + '/' + (s.poolLimit || 3) + ')';
+    const pool = $('#pool');
+    const poolSig = JSON.stringify(s.pool || []);
+    if (pool.dataset.sig !== poolSig) {
+      pool.dataset.sig = poolSig;
+      pool.textContent = '';
+      if (!(s.pool || []).length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '暂无后台保活会话';
+        pool.append(empty);
+      }
+      for (const item of s.pool || []) {
+        const row = document.createElement('div');
+        row.className = 'row-item';
+        const t = document.createElement('span');
+        t.className = 't' + (item.isView ? ' here' : '');
+        t.textContent = (item.isView ? '本窗 · ' : '') + item.title;
+        const n = document.createElement('span');
+        n.className = 'n';
+        n.textContent = item.contextText + ' · ' + (item.hibernated ? '已冬眠' : item.remainingText) + ' · ' + item.hitText;
+        const stop = document.createElement('button');
+        stop.className = 'stop';
+        stop.textContent = item.hibernated ? '删除' : '停止';
+        stop.dataset.stop = item.cascadeId;
+        row.append(t, n, stop);
+        pool.append(row);
+      }
+    }
 
     for (const input of document.querySelectorAll('[data-cfg]')) {
       const key = input.dataset.cfg;
@@ -199,24 +219,37 @@ const SCRIPT = `
     document.querySelectorAll('[data-preset]').forEach((btn) => {
       btn.classList.toggle('on', Number(btn.dataset.preset) === Number(s.config && s.config.targetWarmMinutes));
     });
-    $('#handoff').textContent = s.handoff ? s.handoff.text : '暂无冬眠断点';
 
     const audit = $('#audit');
-    audit.textContent = '';
-    for (const event of (s.audit || []).slice().reverse()) {
-      const row = document.createElement('div');
-      row.className = 'e';
-      const b = document.createElement('b'); b.textContent = event.label || '';
-      const span = document.createElement('span'); span.textContent = event.summary || '';
-      const i = document.createElement('i'); i.textContent = event.clock || '';
-      row.append(b, span, i);
-      audit.append(row);
+    const auditSig = JSON.stringify(s.audit || []);
+    if (audit.dataset.sig !== auditSig) {
+      audit.dataset.sig = auditSig;
+      audit.textContent = '';
+      if (!(s.audit || []).length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '暂无续命或压缩记录';
+        audit.append(empty);
+      }
+      for (const event of (s.audit || []).slice().reverse()) {
+        const row = document.createElement('div');
+        row.className = 'e';
+        const b = document.createElement('b'); b.textContent = event.label || '';
+        const span = document.createElement('span'); span.textContent = event.summary || '';
+        const i = document.createElement('i'); i.textContent = event.clock || '';
+        row.append(b, span, i);
+        audit.append(row);
+      }
     }
   }
 
   async function refresh() {
-    try { paint((await call('/api/state')).state); $('#note').textContent = ''; }
-    catch (e) { $('#note').textContent = String(e.message || e); }
+    try {
+      const data = await call('/api/state');
+      if (ownCascadeId && !data.state.viewCascadeId) await call('/api/action', { action: 'view', cascadeId: ownCascadeId });
+      paint(data.state);
+      $('#note').textContent = '';
+    } catch (e) { $('#note').textContent = String(e.message || e); }
   }
 
   function coerce(key, input) {
@@ -229,24 +262,24 @@ const SCRIPT = `
   }
 
   document.addEventListener('click', async (event) => {
-    if (event.target.closest('#trip')) {
-      try { paint((await call('/api/action', { action: 'clear-trip' })).state); }
+    if (event.target.closest('#gear')) { showView('settings'); return; }
+    if (event.target.closest('#back')) { showView('main'); return; }
+    if (event.target.closest('#arm')) {
+      const next = state && state.armed ? 'off' : 'arm';
+      try { paint((await call('/api/action', { action: next })).state); }
       catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
-    if (event.target.closest('#focus')) {
-      if (windowCascadeId) {
-        try { paint((await call('/api/action', { action: 'focus-conversation', cascadeId: windowCascadeId, pin: true })).state); }
-        catch (e) { $('#note').textContent = String(e.message || e); }
-      }
+    const stop = event.target.closest('[data-stop]');
+    if (stop) {
+      try { paint((await call('/api/action', { action: 'pause-conversation', cascadeId: stop.dataset.stop })).state); }
+      catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
     const action = event.target.closest('[data-act]');
     if (action) {
-      const next = action.dataset.act === 'arm'
-        ? (state && state.armed ? 'off' : 'arm')
-        : action.dataset.act;
-      try { paint((await call('/api/action', { action: next })).state); }
+      const cascadeId = state && state.view ? state.view.cascadeId : null;
+      try { paint((await call('/api/action', { action: action.dataset.act, cascadeId })).state); }
       catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
@@ -291,45 +324,40 @@ export function renderPanelHtml() {
 </head>
 <body>
   <div class="head">
-    <div class="brand">
-      <span class="brand-badge">🔥</span>
-      <span class="brand-text">Ember 缓存保温</span>
+    <div class="brand"><span class="brand-badge">🔥</span><span class="brand-text">Ember</span></div>
+    <button class="pillbtn" id="arm">保活开启</button>
+    <button class="icon" id="gear" title="设置" aria-label="设置">⚙</button>
+  </div>
+
+  <div data-view="main">
+    <div class="card">
+      <div class="card-title" id="title">暂无会话</div>
+      <div class="card-sub" id="sub">未接入任何对话</div>
+      <div class="notice" id="notice" hidden></div>
+      <div class="metrics">
+        <div class="metric"><div class="k">当前上下文</div><div class="v" id="m-context">—</div><div class="s" id="s-context"></div></div>
+        <div class="metric"><div class="k">缓存状态</div><div class="v" id="m-cache">—</div><div class="s" id="s-cache"></div></div>
+        <div class="metric"><div class="k">保活剩余</div><div class="v" id="m-remaining">—</div><div class="s" id="s-remaining"></div></div>
+      </div>
+      <div class="bar"><i id="bar"></i></div>
     </div>
-    <span class="chip" id="chip" data-s="IDLE">待命中</span>
+
+    <div class="row" id="actions"></div>
+
+    <section>
+      <h5 id="pool-title">正在保活的会话 (0/3)</h5>
+      <div class="pool" id="pool"></div>
+    </section>
   </div>
 
-  <div class="guard">
-    <div class="guard-top">
-      <span class="guard-k">守护会话</span>
-      <button class="focus-btn" id="focus" hidden>切到本窗</button>
+  <div data-view="settings" hidden>
+    <div class="line" style="margin-bottom:10px">
+      <span class="lbl" style="font-weight:600">设置</span>
+      <button class="pillbtn" id="back">← 返回</button>
     </div>
-    <div class="guard-title" id="title">暂无守护会话</div>
-    <div class="guard-model" id="model">未接入任何对话</div>
-    <div class="guard-hint" id="gate"></div>
-    <div class="guard-hint notice" id="notice" hidden></div>
-  </div>
 
-  <div class="trip" id="trip" data-act="clear-trip" hidden>
-    <span>⚡ 已触发保护熔断（<b id="tripReason">已触发保护</b>）· 点击解除</span>
-  </div>
-
-  <div class="grid">
-    <div class="tile"><div class="k">剩余保温</div><div class="v">--:--</div></div>
-    <div class="tile"><div class="k">上下文</div><div class="v">—</div></div>
-    <div class="tile"><div class="k">缓存命中</div><div class="v">—</div></div>
-    <div class="tile"><div class="k">剩余额度</div><div class="v">—</div></div>
-  </div>
-  <div class="bar"><i id="bar"></i></div>
-
-  <div class="row">
-    <button id="arm" data-act="arm">点击开启保温</button>
-    <button data-act="reset-window">重置计时</button>
-    <button data-act="hibernate">立即冬眠</button>
-  </div>
-
-  <section>
     <div class="line">
-      <span class="lbl">保温时长预算</span>
+      <span class="lbl">保活时长</span>
       <span class="ctl"><input type="number" min="1" max="1440" step="1" data-cfg="targetWarmMinutes"><span class="unit">分钟</span></span>
     </div>
     <div class="presets">
@@ -339,54 +367,44 @@ export function renderPanelHtml() {
     </div>
 
     <div class="line">
-      <span class="lbl">起跳上下文门槛</span>
+      <span class="lbl">自动起跳门槛</span>
       <span class="ctl"><input type="number" min="0" step="10" data-cfg="warmMinTokens"><span class="unit">K</span></span>
     </div>
-
     <div class="line">
-      <span class="lbl">到期前趁热压缩</span>
+      <span class="lbl">同时保活上限</span>
+      <span class="ctl"><input type="number" min="1" max="5" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
+    </div>
+    <div class="line">
+      <span class="lbl">到期趁热压缩</span>
       <span class="ctl">
-        <input type="number" min="0" step="10" data-cfg="hotCompactMinTokens" title="压缩门槛（K）">
-        <span class="unit">K</span>
-        <input type="checkbox" class="sw" data-cfg="hotCompactEnabled" aria-label="到期前趁热压缩">
+        <input type="number" min="0" step="10" data-cfg="hotCompactMinTokens" title="压缩门槛（K）"><span class="unit">K</span>
+        <input type="checkbox" class="sw" data-cfg="hotCompactEnabled" aria-label="到期趁热压缩">
+      </span>
+    </div>
+    <div class="line">
+      <span class="lbl">最低额度底线</span>
+      <span class="ctl">
+        <input type="range" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度底线">
+        <input type="number" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度底线（百分比）"><span class="unit">%</span>
       </span>
     </div>
 
-    <div class="line">
-      <span class="lbl">最低额度保护线</span>
-      <span class="ctl">
-        <input type="range" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度保护线">
-        <input type="number" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度保护线（百分比）">
-        <span class="unit">%</span>
-      </span>
-    </div>
-  </section>
+    <section>
+      <details>
+        <summary>高级阈值</summary>
+        <div class="line"><span class="lbl">单次最大扣费比</span><span class="ctl"><input type="number" min="0" max="100" step="0.1" data-cfg="costPerPingThreshold"><span class="unit">%</span></span></div>
+        <div class="line"><span class="lbl">最低缓存命中率</span><span class="ctl"><input type="number" min="0" max="100" step="1" data-cfg="hitRateThreshold"><span class="unit">%</span></span></div>
+        <div class="line"><span class="lbl">显示窗口悬浮胶囊</span><span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span></div>
+      </details>
+    </section>
 
-  <section>
-    <details>
-      <summary>高级阈值设置</summary>
-      <div class="line">
-        <span class="lbl">单次最大扣费比</span>
-        <span class="ctl"><input type="number" min="0" max="100" step="0.1" data-cfg="costPerPingThreshold"><span class="unit">%</span></span>
-      </div>
-      <div class="line">
-        <span class="lbl">最低缓存命中率</span>
-        <span class="ctl"><input type="number" min="0" max="100" step="1" data-cfg="hitRateThreshold"><span class="unit">%</span></span>
-      </div>
-      <div class="line">
-        <span class="lbl">显示窗口悬浮胶囊</span>
-        <span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span>
-      </div>
-    </details>
-  </section>
-
-  <div class="foot">
-    <h5>断点与最近动态</h5>
-    <div class="handoff" id="handoff">暂无冬眠断点</div>
-    <div class="audit" id="audit"></div>
+    <section>
+      <h5>最近续命 / 压缩记录</h5>
+      <div class="audit" id="audit"></div>
+    </section>
+    <div class="note" id="note"></div>
   </div>
 
-  <div class="note" id="note"></div>
   <script>${SCRIPT}</script>
 </body>
 </html>`;

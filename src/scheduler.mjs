@@ -27,7 +27,10 @@ import { pingConversation } from './ping.mjs';
 import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
 import { evaluateGuard } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
-import { cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastUsage, listSummaries, modelOf, numSteps } from './trajectory.mjs';
+import {
+  cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastUsage, listSummaries,
+  measureContext, modelOf, numSteps,
+} from './trajectory.mjs';
 import { defaultTtlForModel, learnerTtlMs, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
@@ -63,7 +66,8 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   }
 
   const contextSize = record.contextTokens ?? 0;
-  if (contextSize < config.warmMinTokens) return { action: 'idle', reason: 'below_warm_min_tokens' };
+  // A conversation the user explicitly asked to keep warm bypasses the automatic gate.
+  if (contextSize < config.warmMinTokens && record.manualWarm !== true) return { action: 'idle', reason: 'below_warm_min_tokens' };
   if (record.state === SCHEDULER_STATE.HIBERNATING) return { action: 'idle', reason: 'hibernating' };
 
   const windowEndsAt = parseTime(record.windowEndsAt);
@@ -115,9 +119,12 @@ export function pickActive(state, summaries) {
 export async function attachConversation({ ls, state, cascadeId, config, quota = null, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
+  const steps = trajectory.steps ?? [];
   const model = modelOf(trajectory);
   const modelLabel = modelQuota(quota, model)?.label ?? null;
   const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs, modelLabel);
+  const checkpointIdx = lastCheckpointIndex(steps, 0);
+  const measured = measureContext({ steps, fromIndex: 0, checkpointIdx });
   const plan = planWarm({
     targetWarmMinutes: config.targetWarmMinutes,
     ttlMs,
@@ -129,8 +136,11 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     model,
     modelLabel,
     cascadeConfig: cascadeConfigFor(trajectory),
-    contextTokens: contextTokens(trajectory),
-    stepCount: numSteps(json) || (trajectory.steps?.length ?? 0),
+    contextTokens: measured.tokens ?? contextTokens(trajectory),
+    contextSource: measured.source ?? 'generator',
+    compactedRecently: measured.compactedRecently === true,
+    lastCheckpointIdx: checkpointIdx,
+    stepCount: numSteps(json) || steps.length,
     generatorCount: trajectory.generatorMetadata?.length ?? 0,
     ttlMs,
     pingIntervalMs: plan.pingIntervalMs,
@@ -217,18 +227,25 @@ export function annotateQuota(record, quota) {
 }
 
 /**
- * Cheap refresh after the conversation moved on by itself: tail steps for the model, the user's
- * config and the context size.
+ * Cheap refresh after the conversation moved on: tail steps for the model, the user's config and the
+ * real context size.
  *
- * The tail must include the newest USER_INPUT — reading only `stepCount - 1` returns the last
- * PLANNER_RESPONSE, whose `userInput` does not exist, and `cascadeConfigFor` would then degrade to
- * a bare `{plannerConfig:{planModel}}` and drop the thinking tier. So we look back far enough to
- * cover `lastUserInputStepIndex` (and at least a handful of steps).
+ * The tail is chosen to cover the newest USER_INPUT **and** the newest CHECKPOINT, because a manual
+ * `/compact` invalidates every older measurement. The context then comes from the newest request
+ * after the checkpoint (`inputTokens + cacheReadTokens`), or — right after a compaction — from the
+ * checkpoint's own summary size. Generator metadata is only a last resort: after a compaction it
+ * still reports the pre-compaction size (measured: 458K for a conversation that was just squashed to
+ * ~27K).
  */
 export async function refreshConversation({ ls, record, now = Date.now() }) {
   const stepCount = record.stepCount ?? 0;
   const base = Math.max(0, stepCount - 1);
-  const wanted = Math.min(record.lastUserInputStepIndex ?? base, Math.max(0, stepCount - 8));
+  const checkpointIdx = record.lastCheckpointIdx ?? null;
+  const wanted = Math.min(
+    record.lastUserInputStepIndex ?? base,
+    checkpointIdx ?? base,
+    Math.max(0, stepCount - 8),
+  );
   const offset = Math.max(0, Math.min(base, wanted));
 
   const tail = await ls.getTrajectorySteps(record.cascadeId, offset);
@@ -240,39 +257,48 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
 
   let cascadeConfig;
   if (hasUserConfig(steps)) {
-    // A real userConfig is present: deep-copy it verbatim (thinking tier and friends included).
     cascadeConfig = cascadeConfigFor({ steps });
   } else if (!modelChanged && record.cascadeConfig) {
-    // No userConfig in this build's USER_INPUT steps — keep the full config we already had rather
-    // than downgrading to a bare planModel.
     cascadeConfig = record.cascadeConfig;
   } else {
     cascadeConfig = model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null;
   }
 
-  let context = record.contextTokens ?? null;
+  const foundCheckpoint = lastCheckpointIndex(steps, offset);
+  const effectiveCheckpoint = foundCheckpoint ?? checkpointIdx;
+  const measured = measureContext({ steps, fromIndex: offset, checkpointIdx: effectiveCheckpoint });
+
+  let context = measured.tokens;
+  let source = measured.source;
   let generatorCount = record.generatorCount ?? 0;
-  try {
-    const from = Math.max(0, generatorCount - 1);
-    const generator = await ls.getGeneratorMetadata(record.cascadeId, from);
-    const entries = generator?.generatorMetadata ?? [];
-    if (entries.length) {
-      generatorCount = from + entries.length;
-      context = contextTokens({ generatorMetadata: entries }) ?? context;
+  // Only when the steps tell us nothing at all do we trust the (possibly stale) generator metadata.
+  if (context === null && effectiveCheckpoint === null) {
+    try {
+      const from = Math.max(0, generatorCount - 1);
+      const generator = await ls.getGeneratorMetadata(record.cascadeId, from);
+      const entries = generator?.generatorMetadata ?? [];
+      if (entries.length) {
+        generatorCount = from + entries.length;
+        context = contextTokens({ generatorMetadata: entries }) ?? null;
+        if (context !== null) source = 'generator';
+      }
+    } catch {
+      // keep whatever we had
     }
-  } catch {
-    // A tail-only refresh still beats keeping numbers we know are stale.
   }
 
   Object.assign(record, {
     model,
     cascadeConfig,
-    contextTokens: context,
+    contextTokens: context ?? record.contextTokens ?? null,
+    contextSource: source ?? record.contextSource ?? null,
+    compactedRecently: measured.compactedRecently === true,
+    lastCheckpointIdx: effectiveCheckpoint,
     generatorCount,
     stepCount: offset + steps.length,
     lastSeenAt: iso(now),
   });
-  return { record, steps, usage: lastUsage(steps) };
+  return { record, steps, usage: lastUsage(steps), measured };
 }
 
 /** Fold one ping observation into the right per-model bucket. */
@@ -375,6 +401,29 @@ export async function readQuota(ls) {
 }
 
 /** One scheduling pass. Returns the decision plus a suggested wait. */
+/**
+ * The warming pool: up to `maxConcurrentSessions` conversations kept warm at the same time, each on
+ * its own model TTL and its own window. Sorted by real user activity so the newest chat always wins
+ * a slot; hibernating ones are only revisited when the user comes back to them.
+ */
+export function selectPool(state, summaries, config, now = Date.now()) {
+  const limit = Math.max(1, Math.min(5, config.maxConcurrentSessions ?? 3));
+  const rows = [];
+  for (const summary of summaries ?? []) {
+    const record = state.conversations?.[summary.cascadeId] ?? null;
+    if (record?.paused === true) continue;
+    rows.push({ summary, record, tripped: record?.state === SCHEDULER_STATE.TRIPPED, at: parseTime(summary.lastUserInputTime) ?? 0 });
+  }
+  // Newest first, but a tripped conversation always ranks behind a healthy one: it is cheap to tick
+  // (decide() returns idle) yet it must never take a slot from a conversation that is actually warm.
+  rows.sort((a, b) => (a.tripped === b.tripped ? b.at - a.at : a.tripped ? 1 : -1));
+  const pool = rows.slice(0, limit).map((row) => row.summary);
+  const viewed = state.viewCascadeId ? (summaries ?? []).find((s) => s.cascadeId === state.viewCascadeId) : null;
+  if (viewed && !pool.some((s) => s.cascadeId === viewed.cascadeId)) pool.push(viewed);
+  void now;
+  return pool;
+}
+
 export async function tick({
   ls,
   state,
@@ -427,14 +476,31 @@ export async function tick({
 
   const all = await ls.getAllCascadeTrajectories();
   const summaries = listSummaries(all);
-  const active = pickActive(state, summaries);
-
-  if (!active) {
+  if (!summaries.length) {
     if (save) saveState(state);
     return { action: 'idle', reason: 'no_conversations', waitMs: config.pollIntervalMs };
   }
 
-  state.activeCascadeId = active.cascadeId;
+  const pool = selectPool(state, summaries, config, now);
+  const results = [];
+  for (const summary of pool) {
+    try {
+      results.push(await tickConversation({ ls, state, config, quota, summary, now, log, audit }));
+    } catch (error) {
+      log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
+      results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
+    }
+  }
+
+  if (save) saveState(state);
+  const busy = results.find((result) => result.action !== 'idle');
+  const wait = busy?.waitMs ?? results[0]?.waitMs ?? config.pollIntervalMs;
+  return { ...(busy ?? results[0] ?? { action: 'idle', reason: 'no_conversations' }), pool: results.length, results, waitMs: wait };
+}
+
+/** One conversation's slice of a tick. Pure enough to test with a fake client. */
+export async function tickConversation({ ls, state, config, quota, summary, now = Date.now(), log = () => {}, audit = true } = {}) {
+  const active = summary;
   let record = getConversation(state, active.cascadeId, now);
   record.status = active.status;
   record.title = active.title || record.title;
@@ -447,8 +513,7 @@ export async function tick({
   if (userReturned) {
     applyUserReturn({ state, record, summary: active, config, now });
     if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now }));
-    if (save) saveState(state);
-    return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs };
+    return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
   }
 
   // While the agent runs, it keeps refreshing the cache itself, so the idle window must not
@@ -456,8 +521,7 @@ export async function tick({
   // never idle.
   if (isRunning(active.status)) {
     record.activityPending = true;
-    if (save) saveState(state);
-    return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs };
+    return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
   }
 
   const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
@@ -478,10 +542,11 @@ export async function tick({
       const cached = Number(usage?.cacheReadTokens ?? 0);
       const continued = Number.isFinite(record.turnGapMs) && record.turnGapMs < 120000;
       const huge = (record.contextTokens ?? 0) > SERVER_CACHE_LIMIT_TOKENS;
-      if (!cached && continued && huge && record.settledAfterAccountSwitch !== true) {
+      if (!cached && continued && huge && record.settledAfterAccountSwitch !== true && record.compactedRecently !== true) {
         record.contextOverCacheLimit = true;
       }
       record.settledAt = iso(now);
+      record.lastResponseAt = iso(now);
       record.settledAfterAccountSwitch = false;
 
       // The user's own turn just finished, so the cache question is settled: a cache_miss trip from
@@ -503,11 +568,11 @@ export async function tick({
           stepCount: record.stepCount,
           model: record.model,
           contextTokens: record.contextTokens,
+          contextSource: record.contextSource ?? null,
           userTurnCached: Boolean(cached),
         }, { now }));
       }
-      if (save) saveState(state);
-      return { action: 'idle', reason: 'settled', waitMs: config.pollIntervalMs };
+      return { action: 'idle', reason: 'settled', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
   }
 
@@ -519,13 +584,13 @@ export async function tick({
           cascadeId: active.cascadeId,
           model: record.model,
           contextTokens: record.contextTokens,
+          contextSource: record.contextSource ?? null,
           stepCount: record.stepCount,
         }, { now }));
       }
     } catch (error) {
       log('warn', 'attach failed', { cascadeId: active.cascadeId, message: error?.message });
-      if (save) saveState(state);
-      return { action: 'idle', reason: 'attach_failed', waitMs: config.pollIntervalMs };
+      return { action: 'idle', reason: 'attach_failed', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
   }
 
@@ -547,32 +612,24 @@ export async function tick({
   const decision = decide({ record, config, nowMs: now, quotaPercent });
   log('debug', 'decision', { cascadeId: active.cascadeId, ...decision });
 
-  let result = decision;
   switch (decision.action) {
     case 'trip': {
       Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: decision.reason });
       if (audit) appendAudit(auditEvent('trip', { cascadeId: active.cascadeId, reason: decision.reason, quotaPercent }, { now }));
-      result = { ...decision, waitMs: config.pollIntervalMs };
-      break;
+      return { ...decision, waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
     case 'ping': {
-      result = await runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit });
-      break;
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit })), cascadeId: active.cascadeId };
     }
     case 'compact': {
-      result = await runCompact({ ls, state, record, config, now, log, audit });
-      break;
+      return { ...(await runCompact({ ls, state, record, config, now, log, audit })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
-      result = await runHibernate({ ls, state, record, config, now, log, audit, reason: decision.reason });
-      break;
+      return { ...(await runHibernate({ ls, state, record, config, now, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
     }
     default:
-      result = { ...decision, waitMs: decision.waitMs ?? config.pollIntervalMs };
+      return { ...decision, waitMs: decision.waitMs ?? config.pollIntervalMs, cascadeId: active.cascadeId };
   }
-
-  if (save) saveState(state);
-  return result;
 }
 
 /**
@@ -600,7 +657,8 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
     cascadeConfig: record.cascadeConfig,
     stepCountBefore: record.stepCount,
     gapMs,
-    now: () => now,
+    // Polling must use the real clock: a frozen `now` would make the settle timeout unreachable.
+    now: Date.now,
     log: (level, message, extra) => log(level, message, extra),
   });
 
@@ -708,7 +766,7 @@ async function runCompact({ ls, state, record, config, now, log, audit }) {
     config,
     cascadeConfig: record.cascadeConfig,
     stepCountBefore: record.stepCount,
-    now: () => now,
+    now: Date.now,
     log: (level, message, extra) => log(level, message, extra),
   });
 

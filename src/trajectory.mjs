@@ -24,6 +24,9 @@ export const STEP = {
   CHECKPOINT: 'CORTEX_STEP_TYPE_CHECKPOINT',
 };
 
+/** Base prompt + tools, which the usage numbers never include. */
+export const PROMPT_BASE_TOKENS = 12000;
+
 export const RUN_STATUS = {
   IDLE: 'CASCADE_RUN_STATUS_IDLE',
   RUNNING: 'CASCADE_RUN_STATUS_RUNNING',
@@ -148,6 +151,82 @@ export function maxContextTokens(trajectory) {
 /** `metadata.modelUsage` is present on PLANNER_RESPONSE steps — cheaper than generator metadata. */
 export function usageOfStep(step) {
   return step?.metadata?.modelUsage ?? null;
+}
+
+/**
+ * The true size of the request the model just answered: new tokens plus the cached prefix.
+ * This is the most authoritative context measurement the protocol offers.
+ */
+export function usageTokens(usage) {
+  if (!usage) return null;
+  const input = numeric(usage.inputTokens);
+  const cached = numeric(usage.cacheReadTokens) ?? 0;
+  if (input === null && cached === 0) return null;
+  return (input ?? 0) + cached;
+}
+
+/** Index (absolute) of the newest CHECKPOINT in a page of steps, or null. */
+export function lastCheckpointIndex(steps, fromIndex = 0) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i]?.type === STEP.CHECKPOINT) return fromIndex + i;
+  }
+  return null;
+}
+
+/** Newest step with modelUsage whose absolute index is greater than `afterIndex`. */
+export function usageAfter(steps, afterIndex, fromIndex = 0) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const index = fromIndex + i;
+    if (index <= afterIndex) break;
+    const usage = usageOfStep(steps[i]);
+    if (usage) return { usage, index, tokens: usageTokens(usage) };
+  }
+  return null;
+}
+
+/**
+ * What a just-compacted conversation is worth before it says anything else.
+ *
+ * A CHECKPOINT carries the compaction call's own usage: `inputTokens` is the *old* size (472K) and
+ * `outputTokens` is the summary that replaced it. The next request is roughly that summary plus the
+ * fixed prompt base, which is why the first turn after a compaction measures ~23K.
+ */
+export function estimateFromCheckpoint(step) {
+  const usage = usageOfStep(step);
+  const summaryTokens = numeric(usage?.outputTokens) ?? numeric(usage?.responseOutputTokens);
+  const payload = step?.checkpoint;
+  const text = typeof payload === 'string' ? payload : JSON.stringify(payload ?? {});
+  const textTokens = text && text.length > 2 ? Math.round(text.length / 3.5) : 0;
+  const estimate = Math.max(summaryTokens ?? 0, textTokens) + PROMPT_BASE_TOKENS;
+  return estimate > PROMPT_BASE_TOKENS ? estimate : null;
+}
+
+/**
+ * Measure a conversation's real context from a page of steps.
+ *
+ * Everything before the newest CHECKPOINT is dead: the model can no longer see it. So the context
+ * is either the newest post-checkpoint request (in + cached), or — right after a compaction — an
+ * estimate derived from the checkpoint itself.
+ */
+export function measureContext({ steps, fromIndex = 0, checkpointIdx = null } = {}) {
+  const absoluteCheckpoint = checkpointIdx ?? lastCheckpointIndex(steps, fromIndex);
+  const after = absoluteCheckpoint === null ? null : usageAfter(steps, absoluteCheckpoint, fromIndex);
+  if (after) return { tokens: after.tokens, source: 'usage', checkpointIdx: absoluteCheckpoint, compactedRecently: false };
+
+  if (absoluteCheckpoint !== null) {
+    const local = absoluteCheckpoint - fromIndex;
+    const step = steps?.[local];
+    const estimate = estimateFromCheckpoint(step);
+    if (estimate) return { tokens: estimate, source: 'checkpoint', checkpointIdx: absoluteCheckpoint, compactedRecently: true };
+  }
+
+  // No checkpoint at all: the newest request in the page is the context.
+  const newest = usageAfter(steps, -1, fromIndex);
+  if (newest) return { tokens: newest.tokens, source: 'usage', checkpointIdx: null, compactedRecently: false };
+
+  return { tokens: null, source: null, checkpointIdx: absoluteCheckpoint, compactedRecently: false };
 }
 
 export function lastUsage(steps) {

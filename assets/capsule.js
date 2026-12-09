@@ -1,55 +1,41 @@
 /**
- * agy-ember capsule — the in-page surface (Chinese UI).
+ * agy-ember capsule — the in-page surface (v2).
  *
- * Everything lives inside one `attachShadow({mode:'open'})` root: no global stylesheet, no host
- * class names, no React tree mutation. The only host nodes are one `<div id="ember-capsule-host">`
- * appended to `<html>` and the shadow root inside it.
+ * One `attachShadow({mode:'open'})` root. No global CSS, no host class names, no React mutation.
+ * Two views inside it:
+ *   - 主视图: what the conversation in *this* window is doing (three big numbers, one or two actions,
+ *     the background pool);
+ *   - ⚙ 设置: every input lives here, never on the first screen.
  *
- * Data path: `globalThis.__emberHost(json)` (a CDP `Runtime.addBinding`) carries requests to the
- * sidecar; the sidecar pushes state back with `__emberCapsule.apply({type:'state', state})`.
- * No HTTP, no polling from the page, no CSP surface.
+ * The view follows the window: `history.pushState/replaceState` are hooked, `popstate` is listened
+ * to, and a 350 ms pathname poll catches everything else, so switching conversations in the sidebar
+ * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '1.1.2';
+  const VERSION = '2.0.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
-  const LS = {
-    pos: 'ember.capsule.pos',
-    min: 'ember.capsule.min',
-    open: 'ember.capsule.open',
-  };
+  const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
 
-  // Always replace whatever is already mounted. The injector only re-injects when the asset's
-  // build hash changed, so this is exactly the upgrade path — a version-only guard here would
-  // keep a stale build alive inside a live page (learned the hard way in v1.1.0).
   try { globalThis.__emberCapsule?.dispose?.(); } catch { /* previous instance is gone */ }
 
   const CSS = `
     :host {
-      all: initial;
-      position: fixed;
-      z-index: 999999;
-      right: 16px;
-      bottom: 104px;
+      all: initial; position: fixed; z-index: 999999; right: 16px; bottom: 104px;
       font: 12px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-      color: #f6e7c8;
-      -webkit-font-smoothing: antialiased;
-      contain: layout style;
+      color: #f6e7c8; -webkit-font-smoothing: antialiased; contain: layout style;
     }
     :host([hidden]) { display: none; }
     * { box-sizing: border-box; min-width: 0; }
-
     .wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: 100%; }
 
     /* ---------- pill ---------- */
     .cap {
-      display: inline-flex; align-items: center; gap: 7px;
-      padding: 7px 12px 7px 10px; border-radius: 999px;
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px 7px 10px; border-radius: 999px;
       background: linear-gradient(150deg, rgba(46,36,22,.94), rgba(20,17,13,.95));
       border: 1px solid rgba(255,193,94,.28);
       box-shadow: 0 10px 30px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,224,168,.16);
-      backdrop-filter: blur(14px) saturate(140%);
-      -webkit-backdrop-filter: blur(14px) saturate(140%);
+      backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
       cursor: grab; user-select: none; touch-action: none; white-space: nowrap;
       transition: transform .16s ease, border-color .16s ease;
     }
@@ -61,55 +47,47 @@
       color: #3a2c18; border-color: rgba(160,110,30,.28);
       box-shadow: 0 10px 26px rgba(90,60,10,.18), inset 0 1px 0 rgba(255,255,255,.8);
     }
-
     .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #7d7d7d; }
-    .dot.s-WARM { background: #ffb454; animation: breathe 2.4s ease-in-out infinite; }
-    .dot.s-ACTIVE { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,.55); }
-    .dot.s-PREHEAT_COMPACT { background: #ff7a29; box-shadow: 0 0 10px rgba(255,122,41,.65); animation: breathe 1.1s ease-in-out infinite; }
-    .dot.s-HIBERNATING { background: #7dd3fc; box-shadow: 0 0 8px rgba(125,211,252,.5); }
-    .dot.s-TRIPPED { background: #ef4444; box-shadow: 0 0 10px rgba(239,68,68,.6); }
-    .dot.s-OFF, .dot.s-IDLE { background: #6b7280; }
+    .dot.t-warm { background: #ffb454; animation: breathe 2.4s ease-in-out infinite; }
+    .dot.t-hot { background: #4ade80; box-shadow: 0 0 8px rgba(74,222,128,.55); }
+    .dot.t-cold { background: #7dd3fc; }
+    .dot.t-tripped { background: #ef4444; box-shadow: 0 0 10px rgba(239,68,68,.6); }
+    .dot.t-off, .dot.t-idle { background: #6b7280; }
     @keyframes breathe { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
 
-    .m { font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .m.strong { color: #ffd79a; font-weight: 600; }
-    :host([data-theme="light"]) .m.strong { color: #a4641a; }
-    .sep { width: 1px; height: 12px; background: currentColor; opacity: .18; flex: none; }
-
-    .wrap.min .cap { padding: 7px; gap: 0; }
-    .wrap.min .m, .wrap.min .sep { display: none; }
+    .text { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .badge {
+      flex: none; font-size: 9.5px; padding: 1px 5px; border-radius: 999px;
+      background: rgba(255,193,94,.2); border: 1px solid rgba(255,193,94,.45); color: #ffd79a;
+    }
+    :host([data-theme="light"]) .badge { color: #7a4409; background: rgba(160,110,30,.12); }
+    .badge[hidden] { display: none; }
     .flame { width: 12px; height: 14px; display: none; }
+    .wrap.min .cap { padding: 7px; gap: 0; }
+    .wrap.min .text, .wrap.min .badge { display: none; }
     .wrap.min .flame { display: block; }
 
     /* ---------- panel ---------- */
     .panel {
-      width: 360px; max-width: 360px;
-      max-height: min(72vh, 640px);
-      overflow-x: hidden; overflow-y: auto;
-      border-radius: 16px; padding: 14px;
+      width: 352px; max-width: 352px; max-height: min(72vh, 620px);
+      overflow-x: hidden; overflow-y: auto; border-radius: 16px; padding: 13px;
       background: linear-gradient(160deg, rgba(38,30,20,.97), rgba(16,14,11,.98));
       border: 1px solid rgba(255,193,94,.24);
       box-shadow: 0 24px 60px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,224,168,.12);
-      backdrop-filter: blur(18px) saturate(150%);
-      -webkit-backdrop-filter: blur(18px) saturate(150%);
-      scrollbar-width: thin;
-      scrollbar-color: rgba(255,193,94,.45) transparent;
+      backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%);
+      scrollbar-width: thin; scrollbar-color: rgba(255,193,94,.45) transparent;
     }
     .panel::-webkit-scrollbar { width: 6px; }
-    .panel::-webkit-scrollbar-track { background: transparent; }
     .panel::-webkit-scrollbar-thumb { background: rgba(255,193,94,.4); border-radius: 999px; }
-    .panel::-webkit-scrollbar-thumb:hover { background: rgba(255,193,94,.6); }
     :host([data-theme="light"]) .panel {
       background: linear-gradient(160deg, rgba(255,253,248,.99), rgba(246,238,225,.99));
       color: #3a2c18; border-color: rgba(160,110,30,.22);
       box-shadow: 0 24px 50px rgba(90,60,10,.22), inset 0 1px 0 #fff;
       scrollbar-color: rgba(160,110,30,.4) transparent;
     }
-    :host([data-theme="light"]) .panel::-webkit-scrollbar-thumb { background: rgba(160,110,30,.35); }
     .panel[hidden] { display: none; }
 
-    /* ---------- header ---------- */
-    .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .head { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
     .brand { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
     .brand-badge {
       width: 20px; height: 20px; flex: none; display: inline-flex; align-items: center; justify-content: center;
@@ -117,133 +95,105 @@
       background: radial-gradient(circle at 35% 30%, rgba(255,193,94,.35), rgba(255,122,41,.12));
       border: 1px solid rgba(255,193,94,.35);
     }
-    .brand-text { font-size: 13px; font-weight: 600; letter-spacing: .01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .chip {
-      flex: none; font-size: 10.5px; padding: 3px 8px; border-radius: 999px;
-      border: 1px solid currentColor; white-space: nowrap;
+    .brand-text { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pillbtn {
+      flex: none; font: inherit; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; cursor: pointer;
+      color: #ffd79a; background: rgba(255,193,94,.14); border: 1px solid rgba(255,193,94,.4); white-space: nowrap;
     }
-    .chip[data-s="WARM"] { color: #ffb454; }
-    .chip[data-s="ACTIVE"] { color: #4ade80; }
-    .chip[data-s="PREHEAT_COMPACT"] { color: #ff7a29; }
-    .chip[data-s="HIBERNATING"] { color: #7dd3fc; }
-    .chip[data-s="TRIPPED"] { color: #ef4444; }
-    .chip[data-s="OFF"], .chip[data-s="IDLE"] { color: #9ca3af; }
-    .x { flex: none; border: 0; background: transparent; color: inherit; opacity: .55; cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; }
-    .x:hover { opacity: 1; }
+    .pillbtn.on { color: #b8f5cd; background: rgba(74,222,128,.18); border-color: rgba(74,222,128,.5); }
+    :host([data-theme="light"]) .pillbtn { color: #8a5312; }
+    :host([data-theme="light"]) .pillbtn.on { color: #1c6b3a; }
+    .icon { flex: none; border: 0; background: transparent; color: inherit; opacity: .6; cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 4px; }
+    .icon:hover { opacity: 1; }
 
-    /* ---------- guarded conversation ---------- */
-    .guard {
-      border: 1px solid rgba(255,255,255,.08); border-radius: 11px; padding: 8px 10px; margin-bottom: 10px;
-      background: rgba(255,255,255,.035);
-    }
-    :host([data-theme="light"]) .guard { border-color: rgba(160,110,30,.14); background: rgba(160,110,30,.05); }
-    .guard-top { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
-    .guard-k { font-size: 9.5px; letter-spacing: .08em; opacity: .55; flex: 1 1 auto; }
-    .focus-btn {
-      flex: none; font: inherit; font-size: 10px; padding: 2px 7px; border-radius: 999px; cursor: pointer;
-      color: #ffd79a; background: rgba(255,193,94,.14); border: 1px solid rgba(255,193,94,.45);
-    }
-    :host([data-theme="light"]) .focus-btn { color: #8a5312; }
-    .focus-btn:hover { background: rgba(255,193,94,.28); }
-    .guard-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .guard-model { font-size: 10.5px; opacity: .7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .guard-hint { font-size: 10.5px; opacity: .62; margin-top: 2px; }
-    .notice { color: #ffd79a; opacity: .95; }
+    .card { border: 1px solid rgba(255,255,255,.08); border-radius: 12px; padding: 9px 10px; margin-bottom: 10px; background: rgba(255,255,255,.035); }
+    :host([data-theme="light"]) .card { border-color: rgba(160,110,30,.14); background: rgba(160,110,30,.05); }
+    .card-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-sub { font-size: 10.5px; opacity: .68; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .notice { font-size: 10.5px; color: #ffd79a; margin-top: 3px; }
     :host([data-theme="light"]) .notice { color: #8a5312; }
     .notice[hidden] { display: none; }
 
-    /* ---------- trip bar ---------- */
-    .trip {
-      display: flex; align-items: center; gap: 6px; cursor: pointer;
-      font-size: 10.5px; padding: 6px 9px; margin-bottom: 10px; border-radius: 9px;
-      color: #ffd7d7; background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.45);
-    }
-    .trip:hover { background: rgba(239,68,68,.24); }
-    .trip[hidden] { display: none; }
+    .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 9px 0 8px; }
+    .metric { border: 1px solid rgba(255,255,255,.07); border-radius: 10px; padding: 7px 8px; background: rgba(255,255,255,.04); overflow: hidden; }
+    :host([data-theme="light"]) .metric { border-color: rgba(160,110,30,.12); background: rgba(160,110,30,.05); }
+    .metric .k { font-size: 9.5px; opacity: .55; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .metric .v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .metric .s { font-size: 9.5px; opacity: .62; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .metric .v.hot { color: #ffd79a; }
+    :host([data-theme="light"]) .metric .v.hot { color: #a4641a; }
+    .metric .v.cold { color: #9ca3af; }
 
-    /* ---------- tiles ---------- */
-    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
-    .tile { border: 1px solid rgba(255,255,255,.07); border-radius: 10px; padding: 6px 7px; background: rgba(255,255,255,.04); overflow: hidden; }
-    :host([data-theme="light"]) .tile { border-color: rgba(160,110,30,.12); background: rgba(160,110,30,.05); }
-    .tile .k { font-size: 9.5px; opacity: .55; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .tile .v { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .bar { height: 4px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin: 8px 0 10px; }
+    .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin-bottom: 9px; }
     .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #ffb454, #ff7a29); transition: width .4s ease; }
 
-    /* ---------- actions ---------- */
-    .row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 12px; }
+    .row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; margin-bottom: 10px; }
     button.act {
-      width: 100%; padding: 7px 6px; border-radius: 9px; cursor: pointer; font: inherit; font-size: 11px;
-      color: inherit; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
+      width: 100%; padding: 7px 6px; border-radius: 9px; cursor: pointer; font: inherit; font-size: 11px; color: inherit;
+      background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     :host([data-theme="light"]) button.act { background: rgba(160,110,30,.07); border-color: rgba(160,110,30,.16); }
     button.act:hover { background: rgba(255,193,94,.18); border-color: rgba(255,193,94,.42); }
-    button.act.on { background: rgba(74,222,128,.18); border-color: rgba(74,222,128,.5); color: #b8f5cd; }
-    :host([data-theme="light"]) button.act.on { color: #1c6b3a; }
+    button.act.danger { color: #ffb4b4; border-color: rgba(239,68,68,.4); }
+    button.act.danger:hover { background: rgba(239,68,68,.2); }
 
-    /* ---------- sections ---------- */
-    .sec { border-top: 1px solid rgba(255,255,255,.08); padding-top: 10px; margin-top: 2px; }
+    .sec { border-top: 1px solid rgba(255,255,255,.08); padding-top: 9px; margin-top: 2px; }
     :host([data-theme="light"]) .sec { border-top-color: rgba(160,110,30,.14); }
+    .sec h5 { margin: 0 0 7px; font-size: 9.5px; letter-spacing: .08em; opacity: .55; font-weight: 600; }
+    .pool { display: flex; flex-direction: column; gap: 5px; }
+    .pool .row-item { display: flex; align-items: center; gap: 6px; font-size: 10.5px; }
+    .pool .t { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pool .n { flex: none; font-variant-numeric: tabular-nums; opacity: .8; }
+    .pool .stop { flex: none; font: inherit; font-size: 9.5px; padding: 1px 6px; border-radius: 999px; cursor: pointer;
+      color: inherit; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.14); }
+    .pool .stop:hover { background: rgba(239,68,68,.22); border-color: rgba(239,68,68,.5); }
+    .pool .here { color: #ffd79a; }
+    :host([data-theme="light"]) .pool .here { color: #8a5312; }
+
     .line { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-    .line > .lbl { flex: 1 1 auto; font-size: 11.5px; opacity: .88; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .line > .lbl { flex: 1 1 auto; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .line > .ctl { flex: none; display: flex; align-items: center; gap: 4px; }
     .unit { font-size: 10.5px; opacity: .6; }
     input[type="number"] {
-      width: 62px; padding: 4px 6px; border-radius: 7px; font: inherit; font-size: 11.5px; text-align: right;
+      width: 60px; padding: 4px 6px; border-radius: 7px; font: inherit; font-size: 11.5px; text-align: right;
       color: inherit; background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.12);
     }
     :host([data-theme="light"]) input[type="number"] { background: #fff; border-color: rgba(160,110,30,.22); }
     input[type="number"]:focus { outline: none; border-color: rgba(255,193,94,.6); }
-
-    .presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 10px; }
-    .presets button {
-      width: 100%; padding: 5px 2px; border-radius: 7px; cursor: pointer; font: inherit; font-size: 10.5px;
-      color: inherit; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1);
-      white-space: nowrap;
-    }
+    input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: #ffb454; }
+    .presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 9px; }
+    .presets button { width: 100%; padding: 5px 2px; border-radius: 7px; cursor: pointer; font: inherit; font-size: 10.5px;
+      color: inherit; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1); }
     :host([data-theme="light"]) .presets button { background: rgba(160,110,30,.06); border-color: rgba(160,110,30,.16); }
     .presets button.on { background: rgba(255,193,94,.26); border-color: rgba(255,193,94,.55); color: #ffe4b5; }
     :host([data-theme="light"]) .presets button.on { color: #7a4409; }
 
-    input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: #ffb454; }
-
-    /* amber toggle switch */
     .sw {
-      appearance: none; -webkit-appearance: none; flex: none;
-      width: 34px; height: 18px; border-radius: 999px; position: relative; cursor: pointer;
-      background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.16); transition: background .18s ease, border-color .18s ease;
+      appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 18px; border-radius: 999px;
+      position: relative; cursor: pointer; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.16);
+      transition: background .18s ease, border-color .18s ease;
     }
-    .sw::after {
-      content: ""; position: absolute; top: 1px; left: 1px; width: 14px; height: 14px; border-radius: 50%;
-      background: #f4e3c4; transition: transform .18s ease, background .18s ease;
-    }
+    .sw::after { content: ""; position: absolute; top: 1px; left: 1px; width: 14px; height: 14px; border-radius: 50%;
+      background: #f4e3c4; transition: transform .18s ease, background .18s ease; }
     .sw:checked { background: linear-gradient(135deg, #ffb454, #ff8a3d); border-color: rgba(255,193,94,.7); }
     .sw:checked::after { transform: translateX(16px); background: #2a1c0c; }
-    .sw:focus-visible { outline: 2px solid rgba(255,193,94,.6); outline-offset: 2px; }
     :host([data-theme="light"]) .sw { background: rgba(160,110,30,.18); border-color: rgba(160,110,30,.25); }
 
-    details > summary {
-      cursor: pointer; list-style: none; font-size: 10.5px; opacity: .62; margin-bottom: 8px;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
+    details > summary { cursor: pointer; list-style: none; font-size: 10.5px; opacity: .62; margin-bottom: 8px; }
     details > summary::-webkit-details-marker { display: none; }
     details > summary::before { content: "▸ "; }
     details[open] > summary::before { content: "▾ "; }
 
-    /* ---------- footer ---------- */
-    .foot { border-top: 1px solid rgba(255,255,255,.08); margin-top: 10px; padding-top: 8px; }
-    :host([data-theme="light"]) .foot { border-top-color: rgba(160,110,30,.14); }
-    .foot h5 { margin: 0 0 6px; font-size: 9.5px; letter-spacing: .08em; opacity: .55; font-weight: 600; }
-    .handoff { font-size: 10.5px; opacity: .75; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .audit { display: flex; flex-direction: column; gap: 3px; max-height: 96px; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
+    .audit { display: flex; flex-direction: column; gap: 3px; max-height: 92px; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
     .audit::-webkit-scrollbar { width: 5px; }
     .audit::-webkit-scrollbar-thumb { background: rgba(255,193,94,.3); border-radius: 999px; }
     .audit .e { display: flex; gap: 6px; font-size: 10.5px; opacity: .78; align-items: baseline; }
     .audit .e b { flex: none; font-weight: 600; opacity: .95; }
     .audit .e span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .audit .e i { flex: none; opacity: .5; font-style: normal; }
-    .note { font-size: 10px; opacity: .55; margin-top: 6px; min-height: 0; }
+    .empty { font-size: 10.5px; opacity: .5; }
+    .note { font-size: 10px; opacity: .55; margin-top: 6px; }
   `;
 
   const FLAME_SVG = '<svg class="flame" viewBox="0 0 12 14" fill="none" aria-hidden="true"><path d="M6 1c1.6 2.4 3.4 3.6 3.4 6.4A3.4 3.4 0 0 1 6 11a3.4 3.4 0 0 1-3.4-3.6C2.6 5.6 3.6 4.4 4.4 3.4c.3 1.1.8 1.6 1.3 1.9C5.4 3.9 5.6 2.5 6 1Z" fill="currentColor" opacity=".92"/></svg>';
@@ -252,9 +202,7 @@
     try {
       const raw = globalThis.localStorage?.getItem(key);
       return raw === null || raw === undefined ? fallback : JSON.parse(raw);
-    } catch {
-      return fallback;
-    }
+    } catch { return fallback; }
   }
 
   function write(key, value) {
@@ -268,9 +216,7 @@
       if (!match) return 'dark';
       const [r, g, b] = [Number(match[1]), Number(match[2]), Number(match[3])];
       return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6 ? 'light' : 'dark';
-    } catch {
-      return 'dark';
-    }
+    } catch { return 'dark'; }
   }
 
   /** The conversation this browser window is showing, from `/c/<uuid>`. */
@@ -278,21 +224,7 @@
     try {
       const match = /\/c\/([0-9a-fA-F-]{8,})/.exec(globalThis.location?.pathname ?? '');
       return match ? match[1] : null;
-    } catch {
-      return null;
-    }
-  }
-
-  let seq = 0;
-  function bridge(method, payload) {
-    const fn = globalThis[BINDING];
-    if (typeof fn !== 'function') return false;
-    try {
-      fn(JSON.stringify({ id: `c${++seq}`, method, payload: payload ?? {} }));
-      return true;
-    } catch {
-      return false;
-    }
+    } catch { return null; }
   }
 
   function countdown(ms) {
@@ -321,6 +253,13 @@
     return node;
   };
 
+  let seq = 0;
+  function bridge(method, payload) {
+    const fn = globalThis[BINDING];
+    if (typeof fn !== 'function') return false;
+    try { fn(JSON.stringify({ id: `c${++seq}`, method, payload: payload ?? {} })); return true; } catch { return false; }
+  }
+
   const capsule = {
     version: VERSION,
     host: null,
@@ -328,6 +267,7 @@
     state: null,
     open: false,
     min: false,
+    view: 'main',
 
     boot(initial) {
       try {
@@ -335,31 +275,63 @@
         if (initial) this.apply({ type: 'state', state: initial });
         this.requestState();
         this.startTicker();
+        this.watchLocation();
       } catch { /* never break the host page */ }
     },
 
-    /** The sidecar pushes every ~3 s; the countdown ticks locally in between so it never stutters. */
+    /** The sidecar pushes every ~3 s; the countdown ticks locally in between. */
     startTicker() {
       if (this.ticker) return;
-      this.ticker = setInterval(() => {
-        try { this.tickLocal(); } catch { /* ignore */ }
-      }, 1000);
+      this.ticker = setInterval(() => { try { this.tickLocal(); } catch { /* ignore */ } }, 1000);
     },
 
     tickLocal() {
-      const c = this.state && this.state.conversation;
-      if (!c || !this.refs) return;
-      if (Number.isFinite(c.remainingMs)) {
-        c.remainingMs = Math.max(0, c.remainingMs - 1000);
-        c.remainingText = countdown(c.remainingMs);
-        this.refs.mLeft.textContent = c.remainingText;
-        const tile = this.refs.tiles?.[0]?.querySelector('[data-v]');
-        if (tile) tile.textContent = c.remainingText;
+      const v = this.state && this.state.view;
+      if (!v || !this.refs) return;
+      if (Number.isFinite(v.remainingMs) && v.warming) {
+        v.remainingMs = Math.max(0, v.remainingMs - 1000);
+        v.remainingText = countdown(v.remainingMs);
+        v.warmText = `${v.remainingText} / ${this.state.config.targetWarmMinutes}分`;
+        if (this.refs.mRemaining) this.refs.mRemaining.textContent = v.remainingText;
       }
-      if (Number.isFinite(c.nextPingMs)) {
-        c.nextPingMs = Math.max(0, c.nextPingMs - 1000);
-        c.nextPingText = countdown(c.nextPingMs);
+      if (Number.isFinite(v.warmthMs)) {
+        v.warmthMs = Math.max(0, v.warmthMs - 1000);
+        v.warmthWarm = v.warmthMs > 0;
+        v.warmthText = countdown(v.warmthMs);
+        v.cacheText = v.warming && Number.isFinite(v.hitRate)
+          ? `${v.hitText}命中 · ${countdown(Math.max(0, (Date.parse(this.state.view.nextPingAt ?? '') || 0) - Date.now()))}后续命`
+          : v.warmthWarm ? `热 · ${v.warmthText}后过期` : '已冷却';
+        if (this.refs.mCache) this.refs.mCache.textContent = v.cacheText;
       }
+    },
+
+    /** Follow the window: hook the history API, listen to popstate, and poll as a safety net. */
+    watchLocation() {
+      if (this.locWatch) return;
+      // Start from `null`, not from the current id: the first fire() must tell the sidecar which
+      // conversation this window is showing, otherwise a restart can leave the capsule describing
+      // whatever it looked at last.
+      let last = null;
+      const fire = () => {
+        const id = windowCascadeId();
+        if (!id || id === last) return;
+        last = id;
+        bridge('view', { cascadeId: id });
+      };
+      try {
+        for (const name of ['pushState', 'replaceState']) {
+          const original = globalThis.history?.[name];
+          if (typeof original !== 'function') continue;
+          globalThis.history[name] = function patched(...args) {
+            const result = original.apply(this, args);
+            try { setTimeout(fire, 0); } catch { /* ignore */ }
+            return result;
+          };
+        }
+      } catch { /* ignore */ }
+      try { globalThis.addEventListener('popstate', fire); } catch { /* ignore */ }
+      this.locWatch = setInterval(fire, 350);
+      fire();
     },
 
     mount() {
@@ -380,13 +352,12 @@
       const cap = el('div', 'cap');
       cap.setAttribute('role', 'button');
       cap.setAttribute('tabindex', '0');
-      cap.setAttribute('aria-label', 'Ember 缓存保温');
-      const dot = el('span', 'dot s-OFF');
-      const mLeft = el('span', 'm strong', '--:--');
-      const mCtx = el('span', 'm', '—');
-      const mHit = el('span', 'm', '—');
-      const mBudget = el('span', 'm', '—');
-      cap.append(dot, mLeft, el('span', 'sep'), mCtx, el('span', 'sep'), mHit, el('span', 'sep'), mBudget);
+      cap.setAttribute('aria-label', 'Ember');
+      const dot = el('span', 'dot t-off');
+      const text = el('span', 'text', '—');
+      const badge = el('span', 'badge', '');
+      badge.hidden = true;
+      cap.append(dot, text, badge);
       cap.insertAdjacentHTML('beforeend', FLAME_SVG);
 
       const panel = el('div', 'panel');
@@ -400,36 +371,32 @@
       this.host = host;
       this.shadow = shadow;
       this.refs = {
-        wrap,
-        cap,
-        shadow,
-        dot,
-        mLeft,
-        mCtx,
-        mHit,
-        mBudget,
-        panel,
+        wrap, cap, shadow, dot, text, badge, panel,
         title: shadow.querySelector('[data-f="title"]'),
-        model: shadow.querySelector('[data-f="model"]'),
-        gate: shadow.querySelector('[data-f="gate"]'),
+        sub: shadow.querySelector('[data-f="sub"]'),
         notice: shadow.querySelector('[data-f="notice"]'),
-        chip: shadow.querySelector('[data-f="chip"]'),
-        trip: shadow.querySelector('[data-f="trip"]'),
-        tripReason: shadow.querySelector('[data-f="tripReason"]'),
-        focus: shadow.querySelector('[data-f="focus"]'),
-        tiles: shadow.querySelectorAll('[data-f="tile"]'),
+        mContext: shadow.querySelector('[data-f="m-context"]'),
+        sContext: shadow.querySelector('[data-f="s-context"]'),
+        mCache: shadow.querySelector('[data-f="m-cache"]'),
+        sCache: shadow.querySelector('[data-f="s-cache"]'),
+        mRemaining: shadow.querySelector('[data-f="m-remaining"]'),
+        sRemaining: shadow.querySelector('[data-f="s-remaining"]'),
         bar: shadow.querySelector('[data-f="bar"]'),
+        actions: shadow.querySelector('[data-f="actions"]'),
+        pool: shadow.querySelector('[data-f="pool"]'),
+        poolTitle: shadow.querySelector('[data-f="pool-title"]'),
+        arm: shadow.querySelector('[data-f="arm"]'),
         audit: shadow.querySelector('[data-f="audit"]'),
-        handoff: shadow.querySelector('[data-f="handoff"]'),
-        arm: shadow.querySelector('[data-act="arm"]'),
         inputs: shadow.querySelectorAll('[data-cfg]'),
         presets: shadow.querySelectorAll('[data-preset]'),
       };
 
       this.min = read(LS.min, false) === true;
       this.open = read(LS.open, false) === true;
+      this.view = read(LS.view, 'main') === 'settings' ? 'settings' : 'main';
       wrap.classList.toggle('min', this.min);
       panel.hidden = !this.open;
+      this.renderView();
 
       this.restorePosition();
       this.wire();
@@ -446,8 +413,7 @@
     },
 
     wire() {
-      const { cap } = this.refs;
-      const shadow = this.shadow;
+      const { cap, shadow } = this.refs;
       let drag = null;
 
       const onDown = (event) => {
@@ -475,10 +441,7 @@
         const rect = this.host.getBoundingClientRect();
         drag = null;
         cap.releasePointerCapture?.(event.pointerId);
-        if (moved) {
-          write(LS.pos, { left: Math.round(rect.left), top: Math.round(rect.top) });
-          return;
-        }
+        if (moved) { write(LS.pos, { left: Math.round(rect.left), top: Math.round(rect.top) }); return; }
         this.toggle();
       };
 
@@ -490,29 +453,33 @@
         if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.toggle(); }
       });
 
-      shadow.querySelector('[data-f="close"]')?.addEventListener('click', () => this.setOpen(false));
       shadow.addEventListener('keydown', (event) => { if (event.key === 'Escape') this.setOpen(false); });
 
       shadow.addEventListener('click', (event) => {
-        const trip = event.target?.closest?.('[data-act="clear-trip"]');
-        if (trip) { this.request('clear-trip', {}); return; }
+        const target = event.target;
 
-        const focus = event.target?.closest?.('[data-f="focus"]');
-        if (focus) {
-          const windowId = windowCascadeId();
-          if (windowId) this.request('focus-conversation', { cascadeId: windowId, pin: true });
-          return;
-        }
-
-        const action = event.target?.closest?.('[data-act]')?.getAttribute('data-act');
-        if (action === 'arm') {
-          // The master switch: armed → off, off → armed.
+        if (target?.closest?.('[data-f="close"]')) { this.setOpen(false); return; }
+        if (target?.closest?.('[data-f="gear"]')) { this.setView('settings'); return; }
+        if (target?.closest?.('[data-f="back"]')) { this.setView('main'); return; }
+        if (target?.closest?.('[data-f="arm"]')) {
           this.request(this.state?.armed ? 'off' : 'arm', {});
           return;
         }
-        if (action) { this.request(action, {}); return; }
 
-        const preset = event.target?.closest?.('[data-preset]')?.getAttribute('data-preset');
+        const stop = target?.closest?.('[data-stop]');
+        if (stop) {
+          this.request('pause-conversation', { cascadeId: stop.getAttribute('data-stop') });
+          return;
+        }
+
+        const action = target?.closest?.('[data-act]')?.getAttribute('data-act');
+        if (action) {
+          const cascadeId = this.state?.view?.cascadeId ?? null;
+          this.request(action, cascadeId ? { cascadeId } : {});
+          return;
+        }
+
+        const preset = target?.closest?.('[data-preset]')?.getAttribute('data-preset');
         if (preset) this.patch({ targetWarmMinutes: Number(preset) });
       });
 
@@ -542,16 +509,22 @@
       if (this.refs?.panel) this.refs.panel.hidden = !this.open;
     },
 
-    setMin(min) {
-      this.min = Boolean(min);
-      write(LS.min, this.min);
-      this.refs?.wrap?.classList.toggle('min', this.min);
+    setView(view) {
+      this.view = view === 'settings' ? 'settings' : 'main';
+      write(LS.view, this.view);
+      this.renderView();
+      this.paint();
+    },
+
+    renderView() {
+      const main = this.shadow?.querySelector('[data-view="main"]');
+      const settings = this.shadow?.querySelector('[data-view="settings"]');
+      if (main) main.hidden = this.view !== 'main';
+      if (settings) settings.hidden = this.view !== 'settings';
     },
 
     requestState() { bridge('state', {}); },
-
     request(action, payload) { bridge('action', { action, ...payload }); },
-
     patch(patch) { bridge('config', { patch }); },
 
     apply(message) {
@@ -578,60 +551,90 @@
     paint() {
       if (!this.host || !this.state) return;
       const s = this.state;
-      const c = s.conversation;
       const r = this.refs;
-
       const show = s.config?.showCapsule !== false;
       this.host.hidden = !show;
       if (!show) return;
 
-      this.host.setAttribute('data-status', s.status);
-      r.dot.className = `dot s-${s.status}`;
-      r.mLeft.textContent = c ? c.remainingText : '--:--';
-      r.mCtx.textContent = c ? c.contextText : '—';
-      r.mHit.textContent = c ? c.hitText : '—';
-      r.mBudget.textContent = c ? c.budgetText : '—';
-
-      if (r.chip) {
-        r.chip.textContent = s.statusText ?? s.status;
-        r.chip.setAttribute('data-s', s.status);
-      }
-
-      if (r.title) r.title.textContent = c?.title || s.headline || '暂无守护会话';
-      if (r.model) r.model.textContent = c ? c.modelText : '未接入任何对话';
-      if (r.gate) r.gate.textContent = c?.gate?.hint ?? '';
-      if (r.notice) {
-        r.notice.textContent = c?.notice?.text ?? '';
-        r.notice.hidden = !c?.notice;
-      }
-
-      if (r.trip) {
-        const tripped = s.status === 'TRIPPED';
-        r.trip.hidden = !tripped;
-        if (tripped && r.tripReason) r.tripReason.textContent = c?.tripText ?? '已触发保护';
-      }
-
-      if (r.focus) {
-        const windowId = windowCascadeId();
-        const guarded = c?.cascadeId ?? null;
-        r.focus.hidden = !(windowId && guarded && windowId !== guarded);
-      }
-
-      const tiles = [
-        c ? c.remainingText : '--:--',
-        c ? c.contextText : '—',
-        c ? c.hitText : '—',
-        c ? c.budgetText : '—',
-      ];
-      r.tiles?.forEach((tile, index) => {
-        const target = tile.querySelector('[data-v]');
-        if (target) target.textContent = tiles[index] ?? '—';
-      });
-      if (r.bar) r.bar.style.width = `${Math.round((c?.progress ?? 0) * 100)}%`;
+      const tone = s.capsule?.tone ?? 'off';
+      this.host.setAttribute('data-status', s.status ?? '');
+      this.host.setAttribute('data-tone', tone);
+      r.dot.className = `dot t-${tone}`;
+      r.text.textContent = s.capsule?.text ?? '—';
+      const badge = s.capsule?.badge ?? null;
+      r.badge.textContent = badge ?? '';
+      r.badge.hidden = !badge;
 
       if (r.arm) {
-        r.arm.textContent = s.armed ? '已开启保温' : '点击开启保温';
+        r.arm.textContent = s.armed ? '保活开启' : '保活已关';
         r.arm.classList.toggle('on', Boolean(s.armed));
+      }
+
+      const v = s.view;
+      if (r.title) r.title.textContent = v?.title ?? '暂无会话';
+      if (r.sub) r.sub.textContent = v ? v.modelText : '未接入任何对话';
+      if (r.notice) {
+        r.notice.textContent = v?.notice?.text ?? '';
+        r.notice.hidden = !v?.notice;
+      }
+      if (r.mContext) r.mContext.textContent = v?.contextText ?? '—';
+      if (r.sContext) r.sContext.textContent = v?.contextLabel ?? '';
+      if (r.mCache) {
+        r.mCache.textContent = v?.cacheText ?? '—';
+        r.mCache.className = `v ${v?.cacheTone === 'hot' ? 'hot' : 'cold'}`;
+      }
+      if (r.sCache) r.sCache.textContent = v ? (v.warming ? '缓存续命中' : '自然余温') : '';
+      if (r.mRemaining) r.mRemaining.textContent = v ? (v.warming ? v.remainingText : '免保') : '—';
+      if (r.sRemaining) r.sRemaining.textContent = v?.warmText ?? '';
+      if (r.bar) r.bar.style.width = `${Math.round((v?.progress ?? 0) * 100)}%`;
+
+      // Contextual actions: at most two, only what is useful right now.
+      if (r.actions) {
+        const signature = JSON.stringify([v?.cascadeId, v?.warming, v?.paused, s.status, v?.contextTokens]);
+        if (signature !== this.actionsSignature) {
+          this.actionsSignature = signature;
+          r.actions.replaceChildren();
+          const add = (label, act, cls) => {
+            const button = el('button', `act${cls ? ` ${cls}` : ''}`, label);
+            button.setAttribute('data-act', act);
+            r.actions.append(button);
+          };
+          if (!v) {
+            // nothing to act on
+          } else if (s.status === 'TRIPPED') {
+            add('⚡ 解除暂停恢复保活', 'clear-trip');
+          } else if (v.paused) {
+            add('恢复此会话保活', 'resume-conversation');
+          } else if (v.warming) {
+            add('立即趁热压缩休眠', 'hibernate');
+            add('暂停此会话', 'pause-conversation', 'danger');
+          } else if ((v.contextTokens ?? 0) > 20000) {
+            add('强制保活此会话', 'warm-conversation');
+          }
+        }
+      }
+
+      if (r.poolTitle) r.poolTitle.textContent = `正在保活的会话 (${s.pool?.length ?? 0}/${s.poolLimit ?? 3})`;
+      if (r.pool) {
+        const signature = JSON.stringify(s.pool ?? []);
+        if (signature !== this.poolSignature) {
+          this.poolSignature = signature;
+          r.pool.replaceChildren();
+          if (!(s.pool ?? []).length) {
+            r.pool.append(el('div', 'empty', '暂无后台保活会话'));
+          } else {
+            for (const item of s.pool) {
+              const row = el('div', 'row-item');
+              const title = el('span', `t${item.isView ? ' here' : ''}`, `${item.isView ? '本窗 · ' : ''}${item.title}`);
+              title.title = item.title;
+              const number = el('span', 'n', `${item.contextText} · ${item.hibernated ? '已冬眠' : item.remainingText} · ${item.hitText}`);
+              const stop = el('button', 'stop', item.hibernated ? '删除' : '停止');
+              stop.setAttribute('data-stop', item.cascadeId);
+              row.append(title, number, stop);
+              r.pool.append(row);
+            }
+          }
+        }
       }
 
       r.inputs?.forEach((input) => {
@@ -639,26 +642,23 @@
         const value = s.config?.[key];
         if (value === undefined || value === null) return;
         const focused = this.shadow?.activeElement === input;
-        if (input.type === 'checkbox') {
-          input.checked = Boolean(value);
-        } else if (!focused) {
+        if (input.type === 'checkbox') input.checked = Boolean(value);
+        else if (!focused) {
           if (key === 'warmMinTokens' || key === 'hotCompactMinTokens') input.value = String(Math.round(Number(value) / 1000));
           else if (key === 'costPerPingThreshold' || key === 'hitRateThreshold') input.value = String(Number((Number(value) * 100).toFixed(2)));
           else input.value = String(value);
         }
       });
-
       r.presets?.forEach((button) => {
         button.classList.toggle('on', Number(button.getAttribute('data-preset')) === Number(s.config?.targetWarmMinutes));
       });
-
-      if (r.handoff) r.handoff.textContent = s.handoff?.text ?? '暂无冬眠断点';
 
       if (r.audit) {
         const signature = JSON.stringify(s.audit ?? []);
         if (signature !== this.auditSignature) {
           this.auditSignature = signature;
           r.audit.replaceChildren();
+          if (!(s.audit ?? []).length) r.audit.append(el('div', 'empty', '暂无续命或压缩记录'));
           for (const event of (s.audit ?? []).slice().reverse()) {
             const row = el('div', 'e');
             row.append(el('b', '', event.label ?? ''), el('span', '', event.summary ?? ''), el('i', '', event.clock ?? ''));
@@ -670,7 +670,9 @@
 
     dispose() {
       try { clearInterval(this.ticker); } catch { /* ignore */ }
+      try { clearInterval(this.locWatch); } catch { /* ignore */ }
       this.ticker = null;
+      this.locWatch = null;
       try { this.host?.remove(); } catch { /* ignore */ }
       this.host = null;
       this.shadow = null;
@@ -681,102 +683,112 @@
   function panelMarkup() {
     return `
       <div class="head">
-        <div class="brand">
-          <span class="brand-badge">🔥</span>
-          <span class="brand-text">Ember 缓存保温</span>
+        <div class="brand"><span class="brand-badge">🔥</span><span class="brand-text">Ember</span></div>
+        <button class="pillbtn" data-f="arm">保活开启</button>
+        <button class="icon" data-f="gear" title="设置" aria-label="设置">⚙</button>
+        <button class="icon" data-f="close" title="关闭" aria-label="关闭">×</button>
+      </div>
+
+      <div data-view="main">
+        <div class="card">
+          <div class="card-title" data-f="title">暂无会话</div>
+          <div class="card-sub" data-f="sub">未接入任何对话</div>
+          <div class="notice" data-f="notice" hidden></div>
+
+          <div class="metrics">
+            <div class="metric">
+              <div class="k">当前上下文</div>
+              <div class="v" data-f="m-context">—</div>
+              <div class="s" data-f="s-context"></div>
+            </div>
+            <div class="metric">
+              <div class="k">缓存状态</div>
+              <div class="v" data-f="m-cache">—</div>
+              <div class="s" data-f="s-cache"></div>
+            </div>
+            <div class="metric">
+              <div class="k">保活剩余</div>
+              <div class="v" data-f="m-remaining">—</div>
+              <div class="s" data-f="s-remaining"></div>
+            </div>
+          </div>
+          <div class="bar"><i data-f="bar"></i></div>
         </div>
-        <span class="chip" data-f="chip" data-s="IDLE">待命中</span>
-        <button class="x" data-f="close" title="关闭" aria-label="关闭">×</button>
-      </div>
 
-      <div class="guard">
-        <div class="guard-top">
-          <span class="guard-k">守护会话</span>
-          <button class="focus-btn" data-f="focus" hidden>切到本窗</button>
+        <div class="row" data-f="actions"></div>
+
+        <div class="sec">
+          <h5 data-f="pool-title">正在保活的会话 (0/3)</h5>
+          <div class="pool" data-f="pool"></div>
         </div>
-        <div class="guard-title" data-f="title">暂无守护会话</div>
-        <div class="guard-model" data-f="model">未接入任何对话</div>
-        <div class="guard-hint" data-f="gate"></div>
-        <div class="guard-hint notice" data-f="notice" hidden></div>
       </div>
 
-      <div class="trip" data-f="trip" data-act="clear-trip" hidden>
-        <span>⚡ 已触发保护熔断（<b data-f="tripReason">已触发保护</b>）· 点击解除</span>
-      </div>
+      <div data-view="settings" hidden>
+        <div class="line" style="margin-bottom:10px">
+          <span class="lbl" style="font-weight:600">设置</span>
+          <button class="pillbtn" data-f="back">← 返回</button>
+        </div>
 
-      <div class="grid">
-        <div class="tile" data-f="tile"><div class="k">剩余保温</div><div class="v" data-v>--:--</div></div>
-        <div class="tile" data-f="tile"><div class="k">上下文</div><div class="v" data-v>—</div></div>
-        <div class="tile" data-f="tile"><div class="k">缓存命中</div><div class="v" data-v>—</div></div>
-        <div class="tile" data-f="tile"><div class="k">剩余额度</div><div class="v" data-v>—</div></div>
-      </div>
-      <div class="bar"><i data-f="bar"></i></div>
-
-      <div class="row">
-        <button class="act" data-act="arm" data-f="arm">点击开启保温</button>
-        <button class="act" data-act="reset-window">重置计时</button>
-        <button class="act" data-act="hibernate">立即冬眠</button>
-      </div>
-
-      <div class="sec">
         <div class="line">
-          <span class="lbl">保温时长预算</span>
+          <span class="lbl">保活时长</span>
           <span class="ctl"><input type="number" min="1" max="1440" step="1" data-cfg="targetWarmMinutes"><span class="unit">分钟</span></span>
         </div>
         <div class="presets">
-          <button data-preset="15">15分</button>
-          <button data-preset="30">30分</button>
-          <button data-preset="45">45分</button>
-          <button data-preset="60">60分</button>
+          <button data-preset="15">15分</button><button data-preset="30">30分</button>
+          <button data-preset="45">45分</button><button data-preset="60">60分</button>
           <button data-preset="90">90分</button>
         </div>
 
         <div class="line">
-          <span class="lbl">起跳上下文门槛</span>
+          <span class="lbl">自动起跳门槛</span>
           <span class="ctl"><input type="number" min="0" step="10" data-cfg="warmMinTokens"><span class="unit">K</span></span>
         </div>
 
         <div class="line">
-          <span class="lbl">到期前趁热压缩</span>
+          <span class="lbl">同时保活上限</span>
+          <span class="ctl"><input type="number" min="1" max="5" step="1" data-cfg="maxConcurrentSessions"><span class="unit">个</span></span>
+        </div>
+
+        <div class="line">
+          <span class="lbl">到期趁热压缩</span>
           <span class="ctl">
             <input type="number" min="0" step="10" data-cfg="hotCompactMinTokens" title="压缩门槛（K）">
             <span class="unit">K</span>
-            <input type="checkbox" class="sw" data-cfg="hotCompactEnabled" aria-label="到期前趁热压缩">
+            <input type="checkbox" class="sw" data-cfg="hotCompactEnabled" aria-label="到期趁热压缩">
           </span>
         </div>
 
         <div class="line">
-          <span class="lbl">最低额度保护线</span>
+          <span class="lbl">最低额度底线</span>
           <span class="ctl">
-            <input type="range" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度保护线">
-            <input type="number" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度保护线（百分比）">
+            <input type="range" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度底线">
+            <input type="number" min="0" max="100" step="1" data-cfg="minQuotaPercent" aria-label="最低额度底线（百分比）">
             <span class="unit">%</span>
           </span>
         </div>
-      </div>
 
-      <div class="sec">
-        <details>
-          <summary>高级阈值设置</summary>
-          <div class="line">
-            <span class="lbl">单次最大扣费比</span>
-            <span class="ctl"><input type="number" min="0" max="100" step="0.1" data-cfg="costPerPingThreshold"><span class="unit">%</span></span>
-          </div>
-          <div class="line">
-            <span class="lbl">最低缓存命中率</span>
-            <span class="ctl"><input type="number" min="0" max="100" step="1" data-cfg="hitRateThreshold"><span class="unit">%</span></span>
-          </div>
-          <div class="line">
-            <span class="lbl">显示窗口悬浮胶囊</span>
-            <span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span>
-          </div>
-        </details>
-      </div>
+        <div class="sec">
+          <details>
+            <summary>高级阈值</summary>
+            <div class="line">
+              <span class="lbl">单次最大扣费比</span>
+              <span class="ctl"><input type="number" min="0" max="100" step="0.1" data-cfg="costPerPingThreshold"><span class="unit">%</span></span>
+            </div>
+            <div class="line">
+              <span class="lbl">最低缓存命中率</span>
+              <span class="ctl"><input type="number" min="0" max="100" step="1" data-cfg="hitRateThreshold"><span class="unit">%</span></span>
+            </div>
+            <div class="line">
+              <span class="lbl">显示窗口悬浮胶囊</span>
+              <span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span>
+            </div>
+          </details>
+        </div>
 
-      <div class="foot">
-        <h5>断点与最近动态</h5>
-        <div class="handoff" data-f="handoff">暂无冬眠断点</div>
-        <div class="audit" data-f="audit"></div>
+        <div class="sec">
+          <h5>最近续命 / 压缩记录</h5>
+          <div class="audit" data-f="audit"></div>
+        </div>
         <div class="note" data-f="note"></div>
       </div>
     `;

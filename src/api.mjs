@@ -16,7 +16,7 @@ import { arm, disarm, getConversation, listConversations, saveState, setConfig }
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '1.1.2';
+export const VERSION = '2.0.0';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -31,7 +31,10 @@ export const WRITABLE_CONFIG = new Set([
   'enabled',
 ]);
 
-export const ACTIONS = new Set(['arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation']);
+export const ACTIONS = new Set([
+  'arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation',
+  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation',
+]);
 
 /** path → the method it answers, so a wrong method is a 405 rather than a 404. */
 export const KNOWN_ROUTES = {
@@ -228,12 +231,44 @@ export function createActions({ readState, readConfig, persist, now = () => Date
       case 'focus-conversation': {
         const target = typeof payload.cascadeId === 'string' ? payload.cascadeId.trim() : '';
         if (!target) return { ok: false, error: '需要 cascadeId' };
-        // `pin: false` switches to that conversation but keeps following the newest message.
-        const pin = payload.pin !== false;
         state.activeCascadeId = target;
-        state.pinnedCascadeId = pin ? target : null;
+        state.viewCascadeId = target;
         persist(state);
-        return { ok: true, cascadeId: target, pinned: pin };
+        return { ok: true, cascadeId: target };
+      }
+
+      case 'view': {
+        const target = typeof payload.cascadeId === 'string' ? payload.cascadeId.trim() : '';
+        if (!target) return { ok: false, error: '需要 cascadeId' };
+        state.viewCascadeId = target;
+        persist(state);
+        return { ok: true, cascadeId: target };
+      }
+
+      case 'pause-conversation': {
+        if (!record) return { ok: false, error: '没有可操作的会话' };
+        record.paused = true;
+        persist(state);
+        return { ok: true, cascadeId, paused: true };
+      }
+
+      case 'resume-conversation': {
+        if (!record) return { ok: false, error: '没有可操作的会话' };
+        record.paused = false;
+        record.state = 'WARM';
+        persist(state);
+        return { ok: true, cascadeId, paused: false };
+      }
+
+      case 'warm-conversation': {
+        // Force-warm a conversation below the automatic threshold (the user asked for it).
+        if (!record) return { ok: false, error: '没有可操作的会话' };
+        record.manualWarm = true;
+        record.paused = false;
+        if (record.state === 'HIBERNATING') record.state = 'ACTIVE';
+        startWindow({ record, config: config(), learner: null, now: now() });
+        persist(state);
+        return { ok: true, cascadeId, manualWarm: true };
       }
 
       default:

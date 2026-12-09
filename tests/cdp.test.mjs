@@ -4,9 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import {
-  CdpClient, CdpError, describeTargets, isChatPage, parseActivePort, pickChatTargets, readActivePort,
-} from '../src/cdp.mjs';
+import { CdpClient, CdpError, cascadeIdFromPath, describeTargets, isChatPage, parseActivePort, pickChatTargets, readActivePort } from '../src/cdp.mjs';
 
 class FakeSocket {
   constructor(url) {
@@ -72,6 +70,14 @@ test('readActivePort returns null instead of throwing when the file is missing',
   assert.equal(parsed.browserPath, '/devtools/browser/abc');
   assert.ok(parsed.mtimeMs > 0);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('the window path yields the conversation id the capsule follows', () => {
+  assert.equal(cascadeIdFromPath('/c/11111111-2222-3333-4444-555555555555'), '11111111-2222-3333-4444-555555555555');
+  assert.equal(cascadeIdFromPath('/c/11111111-2222-3333-4444-555555555555/'), '11111111-2222-3333-4444-555555555555');
+  assert.equal(cascadeIdFromPath('/'), null);
+  assert.equal(cascadeIdFromPath('/c/short'), null);
+  assert.equal(cascadeIdFromPath(null), null);
 });
 
 test('only loopback https chat pages are injected into', () => {

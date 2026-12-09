@@ -201,6 +201,28 @@ Two consequences that matter:
 
 Every step also carries `metadata.{createdAt, source, sourceTrajectoryStepInfo, internalMetadata}`.
 
+## 4b. Compaction: what a `/compact` actually does
+
+Measured on 2026-12-09 on two real conversations, because this is the number the whole warming
+decision hangs on.
+
+| Conversation | Checkpoint step | Compaction request | First turn after | Generator metadata |
+| :-- | :-- | :-- | :-- | :-- |
+| `f57b9bb1…` | 291 | `in 433,763 / out 4,906` | `in 23,490` | correct (~237K later) |
+| `8e49b9d5…` | 356 (last step) | `in 451,302 / out 6,073` | — (no turn yet) | **stale: 458,184** |
+
+The `CHECKPOINT` step is `{type, status, metadata, checkpoint:{}}` — an empty payload, no summary
+text. Its `metadata.modelUsage.inputTokens` is the size *before* compaction and `outputTokens` is the
+summary that replaced it. So:
+
+- **the true context is `inputTokens + cacheReadTokens` of the newest step after the checkpoint**
+  (23,490 right after, 49,864 two turns later);
+- **`generatorMetadata[].chatStartMetadata.contextWindowMetadata.estimatedTokensUsed` is stale right
+  after a compaction** — it kept reporting 458,184 for a conversation that had just been squashed.
+  Never use it as the authority when a checkpoint exists;
+- right after a compaction, with no turn yet, the size can only be estimated: `outputTokens + 12,000`
+  (the fixed prompt base), which lands at ~18K — inside the observed 15–30K band.
+
 ## 5. Lifecycle hooks (`hooks.json`)
 
 From `builtin/skills/agy-customizations/docs/hooks.md`, §4:

@@ -8,7 +8,7 @@ test('defaults match the agreed policy', () => {
   assert.equal(DEFAULTS.warmMinTokens, 120000);
   assert.equal(DEFAULTS.hotCompactEnabled, true);
   assert.equal(DEFAULTS.hotCompactMinTokens, 180000);
-  assert.equal(DEFAULTS.maxConcurrentSessions, 1);
+  assert.equal(DEFAULTS.maxConcurrentSessions, 3);
   assert.equal(DEFAULTS.minQuotaPercent, 25);
   assert.equal(DEFAULTS.quotaSettleMs, 25000);
 });

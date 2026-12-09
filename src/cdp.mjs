@@ -20,6 +20,16 @@ export function defaultActivePortFile(env = process.env) {
   return path.join(base, 'Antigravity', 'DevToolsActivePort');
 }
 
+/**
+ * `/c/<uuid>?project=…` → `<uuid>`.
+ * The capsule uses the same expression so the UI and the injector always agree about "which
+ * conversation is this window showing".
+ */
+export function cascadeIdFromPath(pathname) {
+  const match = /\/c\/([0-9a-fA-F-]{8,})/.exec(String(pathname ?? ''));
+  return match ? match[1] : null;
+}
+
 /** `"50709\n/devtools/browser/<uuid>"` → `{port, browserPath}`. */
 export function parseActivePort(text) {
   if (typeof text !== 'string') return null;

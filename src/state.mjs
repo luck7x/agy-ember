@@ -13,7 +13,7 @@ import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { modelKey } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 1;
+export const STATE_VERSION = 2;
 
 export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null };
 
@@ -27,8 +27,8 @@ export function defaultState(now = Date.now()) {
     // exists, and an unarmed ember does no LS work at all.
     armed: false,
     armedAt: null,
-    pinnedCascadeId: null,
     accountHash: null,
+    viewCascadeId: null,
     config: normalizeConfig(DEFAULTS),
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
     learners: {},
@@ -48,8 +48,16 @@ export function normalizeState(raw, now = Date.now()) {
     learners: { ...(raw.learners ?? {}) },
     conversations: { ...(raw.conversations ?? {}) },
   };
-  // Pre-v1.1 state had a single global learner. Keep reading it as a fallback bucket
-  // instead of throwing the observations away.
+  // v2.0.0 dropped the pin: it froze the guarded conversation on the first one ever seen.
+  delete state.pinnedCascadeId;
+  for (const record of Object.values(state.conversations)) {
+    if (record && typeof record === 'object') delete record.pinnedCascadeId;
+  }
+  // v1 stored `maxConcurrentSessions: 1` as its default; v2 raises the default to 3, so a stored 1
+  // from a pre-v2 file means "never chosen" rather than a decision.
+  if ((raw.version ?? 1) < 2 && state.config.maxConcurrentSessions === 1) {
+    state.config.maxConcurrentSessions = base.config.maxConcurrentSessions;
+  }
   if (raw.learner && typeof raw.learner === 'object') {
     state.learner = { ...EMPTY_LEARNER, ...raw.learner };
   }
@@ -118,7 +126,13 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     awaitingAccountWarm: false,
     contextOverCacheLimit: false,
     settledAt: null,
+    lastResponseAt: null,
     turnGapMs: null,
+    lastCheckpointIdx: null,
+    contextSource: null,
+    compactedRecently: false,
+    paused: false,
+    manualWarm: false,
     handoffAt: null,
     handoffFiles: 0,
     compactAt: null,

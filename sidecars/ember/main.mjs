@@ -117,6 +117,23 @@ async function runOnce() {
       now: Date.now(),
     }),
     onRequest: async (method, payload = {}) => {
+      if (method === 'view') {
+        // The window switched conversations: show *that* one, and measure it right away so the
+        // capsule's K number is never stale.
+        const cascadeId = typeof payload.cascadeId === 'string' ? payload.cascadeId : null;
+        if (!cascadeId) return { ok: false, error: '需要 cascadeId' };
+        const state = readState();
+        state.viewCascadeId = cascadeId;
+        const record = stateModule.getConversation(state, cascadeId, Date.now());
+        try {
+          const { refreshConversation } = await src('scheduler.mjs');
+          await refreshConversation({ ls, record, now: Date.now() });
+        } catch (error) {
+          write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);
+        }
+        stateModule.saveState(state);
+        return { ok: true, cascadeId };
+      }
       if (method === 'config') {
         const checked = apiModule.validatePatch(payload.patch ?? {});
         if (!checked.ok) return checked;
