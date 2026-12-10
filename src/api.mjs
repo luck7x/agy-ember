@@ -16,7 +16,7 @@ import { arm, disarm, getConversation, listConversations, saveState, setConfig }
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '2.0.1';
+export const VERSION = '2.1.0';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -241,8 +241,19 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         const target = typeof payload.cascadeId === 'string' ? payload.cascadeId.trim() : '';
         if (!target) return { ok: false, error: '需要 cascadeId' };
         state.viewCascadeId = target;
+        // The window reports every visible pane on each switch, so the bar can show both sides.
+        if (Array.isArray(payload.panes)) {
+          state.viewPanes = payload.panes
+            .filter((pane) => pane && typeof pane.cascadeId === 'string' && pane.cascadeId)
+            .slice(0, 4)
+            .map((pane) => ({
+              cascadeId: pane.cascadeId,
+              title: typeof pane.title === 'string' ? pane.title.slice(0, 120) : '',
+              focused: pane.cascadeId === target,
+            }));
+        }
         persist(state);
-        return { ok: true, cascadeId: target };
+        return { ok: true, cascadeId: target, panes: state.viewPanes?.length ?? 0 };
       }
 
       case 'pause-conversation': {

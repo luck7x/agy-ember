@@ -562,9 +562,17 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
 
   // While the agent runs, it keeps refreshing the cache itself, so the idle window must not
   // start yet — a long tool chain would otherwise burn the budget on a conversation that was
-  // never idle.
+  // never idle. Its context is still worth measuring: a running conversation shows a live K.
   if (isRunning(active.status)) {
     record.activityPending = true;
+    const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
+    if (record.contextTokens === null || grew) {
+      try {
+        await refreshConversation({ ls, record, now });
+      } catch (error) {
+        log('debug', 'running tail refresh failed', { cascadeId: active.cascadeId, message: error?.message });
+      }
+    }
     return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
   }
 

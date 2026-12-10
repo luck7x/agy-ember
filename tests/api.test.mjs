@@ -79,7 +79,7 @@ test('GET /api/health and /api/conversations', async () => {
   const box = sandbox();
   const health = JSON.parse((await box.handler({ method: 'GET', path: '/api/health' })).body);
   assert.equal(health.ok, true);
-  assert.match(health.version, /^2\.0\./);
+  assert.match(health.version, /^2\.1\./);
 
   const list = JSON.parse((await box.handler({ method: 'GET', path: '/api/conversations' })).body);
   assert.equal(list.conversations.length, 1);
@@ -146,15 +146,29 @@ test('every advertised action is reachable and safe', async () => {
 
 test('view and focus-conversation move the window view without pinning', async () => {
   const box = sandbox();
-  const view = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body: { action: 'view', cascadeId: 'cid-other' } })).body);
+  const view = JSON.parse((await box.handler({
+    method: 'POST',
+    path: '/api/action',
+    body: {
+      action: 'view',
+      cascadeId: 'cid-other',
+      panes: [
+        { cascadeId: 'cid-1', title: 'left' },
+        { cascadeId: 'cid-other', title: 'right' },
+      ],
+    },
+  })).body);
   assert.equal(view.ok, true);
-  assert.equal(loadState(box.file).viewCascadeId, 'cid-other');
+  const state = loadState(box.file);
+  assert.equal(state.viewCascadeId, 'cid-other');
+  assert.equal(state.viewPanes.length, 2);
+  assert.deepEqual(state.viewPanes.map((pane) => pane.focused), [false, true]);
 
   await box.handler({ method: 'POST', path: '/api/action', body: { action: 'focus-conversation', cascadeId: 'cid-1' } });
-  const state = loadState(box.file);
-  assert.equal(state.viewCascadeId, 'cid-1');
-  assert.equal(state.activeCascadeId, 'cid-1');
-  assert.equal('pinnedCascadeId' in state, false, 'v2 has no pin at all');
+  const focused = loadState(box.file);
+  assert.equal(focused.viewCascadeId, 'cid-1');
+  assert.equal(focused.activeCascadeId, 'cid-1');
+  assert.equal('pinnedCascadeId' in focused, false, 'v2 has no pin at all');
 
   const missing = await box.handler({ method: 'POST', path: '/api/action', body: { action: 'view' } });
   assert.equal(missing.status, 400);

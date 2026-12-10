@@ -432,7 +432,8 @@ test('a running agent never starts the idle clock', async () => {
   assert.equal(result.reason, 'conversation_busy');
   assert.equal(record.activityPending, true, 'settle is still pending');
   assert.equal(record.windowEndsAt, windowEndsAt, 'the window is untouched while the agent works');
-  assert.deepEqual(ls.calls, [], 'no tail reads while running either');
+  assert.ok(ls.calls.some((call) => call.startsWith('steps:')), 'a running conversation still measures its live context');
+  assert.equal(record.contextTokens, 1000, 'the live K is read from the tail, not left blank');
 });
 
 test('the handoff is written before the compaction runs', async () => {

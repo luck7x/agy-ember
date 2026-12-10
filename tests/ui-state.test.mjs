@@ -4,7 +4,7 @@ import test from 'node:test';
 import { normalizeConfig } from '../src/config.mjs';
 import {
   UI_STATUS, buildUiState, capsuleOf, deriveStatus, formatCountdown, formatPercent, formatTokens,
-  formatTtl, modelShortOf, modelTextOf, pickAudit, summarizeAudit, warmthOf, windowProgress,
+  formatTtl, modelShortOf, modelTextOf, panesOf, pickAudit, sideOf, summarizeAudit, warmthOf, windowProgress,
 } from '../src/ui-state.mjs';
 
 const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
@@ -115,7 +115,7 @@ test('a cold small conversation says 免保, or points at the background pool', 
     config, audit: [], now: NOW,
   });
   assert.equal(withBackground.capsule.text, '27K · 🔥后台1');
-  assert.equal(withBackground.pool.length, 2);
+  assert.equal(withBackground.pool.length, 1, 'only the above-gate conversation is listed');
 });
 
 test('a tripped or disabled plugin says so in one glance', () => {
@@ -138,27 +138,69 @@ test('a just-compacted conversation is labelled and no longer warmed', () => {
   assert.equal(ui.view.warming, false);
 });
 
-test('the pool lists warming and hibernated conversations, view first', () => {
+test('the pool lists only conversations that are actually warm, view first', () => {
   const state = {
     armed: true,
     viewCascadeId: 'cid-2',
     learners: {},
     conversations: {
-      'cid-1': record({ cascadeId: 'cid-1', title: 'A', windowEndsAt: new Date(NOW + 10 * 60000).toISOString() }),
-      'cid-2': record({ cascadeId: 'cid-2', title: 'B', windowEndsAt: new Date(NOW + 40 * 60000).toISOString() }),
-      'cid-3': record({ cascadeId: 'cid-3', title: 'C', state: 'HIBERNATING', handoffAt: new Date(NOW - 3600000).toISOString(), handoffFiles: 6 }),
-      'cid-4': record({ cascadeId: 'cid-4', title: 'paused', paused: true }),
-      'cid-5': record({ cascadeId: 'cid-5', title: 'tripped', state: 'TRIPPED', tripReason: 'budget_floor' }),
+      'cid-1': record({ cascadeId: 'cid-1', title: 'A', contextTokens: 250000, windowEndsAt: new Date(NOW + 10 * 60000).toISOString() }),
+      'cid-2': record({ cascadeId: 'cid-2', title: 'B', contextTokens: 250000, windowEndsAt: new Date(NOW + 40 * 60000).toISOString() }),
+      'cid-3': record({ cascadeId: 'cid-3', title: 'C', contextTokens: 250000, state: 'HIBERNATING', handoffAt: new Date(NOW - 3600000).toISOString(), handoffFiles: 6 }),
+      'cid-4': record({ cascadeId: 'cid-4', title: 'paused', contextTokens: 250000, paused: true }),
+      'cid-5': record({ cascadeId: 'cid-5', title: 'tripped', contextTokens: 250000, state: 'TRIPPED', tripReason: 'budget_floor' }),
+      'cid-6': record({ cascadeId: 'cid-6', title: 'tiny', contextTokens: 17000, windowEndsAt: new Date(NOW + 10 * 60000).toISOString() }),
+      'cid-7': record({ cascadeId: 'cid-7', title: 'expired', contextTokens: 250000, windowEndsAt: new Date(NOW - 60000).toISOString() }),
     },
   };
   const ui = buildUiState({ state, config, audit: [], now: NOW });
-  assert.deepEqual(ui.pool.map((row) => row.cascadeId), ['cid-2', 'cid-1', 'cid-3']);
+  assert.deepEqual(ui.pool.map((row) => row.cascadeId), ['cid-2', 'cid-1'], '00:00, below-gate, paused, tripped and hibernated are all out');
   assert.equal(ui.pool[0].isView, true);
-  assert.equal(ui.pool[2].hibernated, true);
-  assert.equal(ui.pool[2].remainingText, '已冬眠');
   assert.equal(ui.poolLimit, 0, '0 means no limit');
 });
 
+test('a running conversation above the gate is in the pool with a live label', () => {
+  const state = {
+    armed: true,
+    viewCascadeId: 'cid-run',
+    learners: {},
+    conversations: {
+      'cid-run': record({ cascadeId: 'cid-run', contextTokens: 210000, state: 'ACTIVE', status: 'CASCADE_RUN_STATUS_RUNNING', windowEndsAt: new Date(NOW - 60000).toISOString() }),
+    },
+  };
+  const ui = buildUiState({ state, config, audit: [], now: NOW });
+  assert.equal(ui.pool.length, 1, 'running above the gate is listed even with an old window');
+  assert.equal(ui.pool[0].running, true);
+  assert.equal(ui.view.contextLabel, '对话运行中（缓存实时热）');
+});
+
+test('panes map into the split bar with sides and a focused marker', () => {
+  const state = {
+    armed: true,
+    viewCascadeId: 'cid-right',
+    learners: {},
+    viewPanes: [
+      { cascadeId: 'cid-left', title: 'Master Thesis', focused: false },
+      { cascadeId: 'cid-right', title: '论文润色', focused: true },
+    ],
+    conversations: {
+      'cid-left': record({ cascadeId: 'cid-left', title: 'Master Thesis', contextTokens: 210000 }),
+      'cid-right': record({ cascadeId: 'cid-right', title: '论文润色', contextTokens: 93000, status: 'CASCADE_RUN_STATUS_RUNNING' }),
+    },
+  };
+  const ui = buildUiState({ state, config, audit: [], now: NOW });
+  assert.equal(ui.panes.length, 2);
+  assert.equal(ui.panes[0].side, '左窗');
+  assert.equal(ui.panes[1].side, '右窗');
+  assert.equal(ui.panes[0].focused, false);
+  assert.equal(ui.panes[1].focused, true, 'the focused pane is the view');
+  assert.equal(ui.panes[1].contextText, '93K');
+  assert.equal(ui.panes[1].running, true);
+  assert.equal(sideOf(0, 2), '左窗');
+  assert.equal(sideOf(1, 2), '右窗');
+  assert.equal(sideOf(1, 3), '中窗');
+  assert.equal(sideOf(2, 4), '第 3 窗');
+});
 test('poolLimit reflects an explicit cap', () => {
   const ui = buildUiState({ state: stateWith(), config: normalizeConfig({ maxConcurrentSessions: 2 }), audit: [], now: NOW });
   assert.equal(ui.poolLimit, 2);
@@ -188,7 +230,8 @@ test('summarizeAudit only speaks for the visible types', () => {
 
 test('capsuleOf is a pure function of the view', () => {
   const view = { warming: true, remainingMs: 2280000, contextText: '235K', hitText: '99%', warmthWarm: true, warmthText: '02:00', budgetText: '61%' };
-  assert.equal(capsuleOf({ status: 'WARM', armed: true, enabled: true, view, pool: [1, 2], config }).badge, '+1');
+  const pool = [{ cascadeId: 'cid-1', isView: true }, { cascadeId: 'cid-2', isView: false }];
+  assert.equal(capsuleOf({ status: 'WARM', armed: true, enabled: true, view, pool, config }).badge, '+1');
   assert.equal(capsuleOf({ status: 'OFF', armed: false, enabled: true, view, pool: [], config }).text, '保活已关');
 });
 

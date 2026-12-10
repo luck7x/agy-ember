@@ -55,6 +55,15 @@ const STYLE = `
   .metric .v.hot { color: var(--accent); }
   .metric .v.cold { color: var(--off); }
   .metric .s { font-size: 9.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .panes { display: flex; gap: 4px; margin-bottom: 8px; overflow-x: auto; scrollbar-width: none; }
+  .panes::-webkit-scrollbar { display: none; }
+  .panes[hidden] { display: none; }
+  .pane { flex: 1 1 0; min-width: 0; font: inherit; font-size: 10px; padding: 3px 7px; border-radius: 999px;
+    cursor: pointer; color: inherit; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    background: rgba(255,255,255,.04); border: 1px solid var(--line); }
+  .pane.on { opacity: 1; color: var(--accent); background: rgba(255,193,94,.18); border-color: rgba(255,193,94,.5); }
+  .pane .dotmark { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--ok); margin-left: 4px; vertical-align: middle; }
   .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin-bottom: 9px; }
   .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .4s ease; }
 
@@ -147,6 +156,29 @@ const SCRIPT = `
     notice.textContent = v.notice ? v.notice.text : '';
     notice.hidden = !v.notice;
 
+    const paneList = s.panes || [];
+    const paneBar = $('#panes');
+    paneBar.hidden = paneList.length < 2;
+    if (paneBar.hidden) {
+      paneBar.textContent = '';
+      paneBar.dataset.sig = '';
+    } else {
+      const paneSig = JSON.stringify(paneList.map((p) => [p.cascadeId, p.focused, p.contextText, p.statusText]));
+      if (paneBar.dataset.sig !== paneSig) {
+        paneBar.dataset.sig = paneSig;
+        paneBar.textContent = '';
+        for (const pane of paneList) {
+          const tab = document.createElement('button');
+          tab.className = 'pane' + (pane.focused ? ' on' : '');
+          tab.dataset.pane = pane.cascadeId;
+          tab.title = pane.title + ' · ' + pane.statusText;
+          tab.textContent = pane.side + ' · ' + pane.contextText;
+          if (pane.focused) tab.insertAdjacentHTML('beforeend', '<span class="dotmark"></span>');
+          paneBar.append(tab);
+        }
+      }
+    }
+
     $('#m-context').textContent = v.contextText || '—';
     $('#s-context').textContent = v.contextLabel || '';
     $('#m-cache').textContent = v.cacheText || '—';
@@ -198,7 +230,7 @@ const SCRIPT = `
         t.textContent = (item.isView ? '本窗 · ' : '') + item.title;
         const n = document.createElement('span');
         n.className = 'n';
-        n.textContent = item.contextText + ' · ' + (item.hibernated ? '已冬眠' : item.remainingText) + ' · ' + item.hitText;
+        n.textContent = item.contextText + ' · ' + (item.running ? '运行中' : item.remainingText) + ' · ' + item.hitText;
         const stop = document.createElement('button');
         stop.className = 'stop';
         stop.textContent = item.hibernated ? '删除' : '停止';
@@ -281,6 +313,12 @@ const SCRIPT = `
       catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
+    const pane = event.target.closest('[data-pane]');
+    if (pane) {
+      try { paint((await call('/api/action', { action: 'view', cascadeId: pane.dataset.pane })).state); }
+      catch (e) { $('#note').textContent = String(e.message || e); }
+      return;
+    }
     const action = event.target.closest('[data-act]');
     if (action) {
       const cascadeId = state && state.view ? state.view.cascadeId : null;
@@ -335,6 +373,7 @@ export function renderPanelHtml() {
   </div>
 
   <div data-view="main">
+    <div class="panes" id="panes" hidden></div>
     <div class="card">
       <div class="card-title" id="title">暂无会话</div>
       <div class="card-sub" id="sub">未接入任何对话</div>

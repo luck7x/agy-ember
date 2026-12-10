@@ -252,6 +252,29 @@ stdout → { injectSteps: [ { systemMessage: { systemMessage, metadata } } ], te
 either way: under `restart_policy: always` a throwing entry point becomes a crash loop, so nothing
 in `sidecars/ember/main.mjs` is allowed to throw.
 
+## 5b. Split view: how a window shows two conversations at once
+
+Measured on 2026-12-09 with a live left/right split:
+
+```
+URL      https://127.0.0.1:<port>/c/<left-id>%2B<right-id>?project=…&focused=<id>&tab=…
+DOM      div[data-tiling-pane]            ×2   (data-pane-id="pane-2" left, "pane-1" right;
+                                                  data-edge-left / data-edge-right; absolute x/width)
+  └── div.group\/pane …                 the focused one has no attribute, the other one has
+                                        `data-pane-unfocused`
+      └── div[data-testid="conversation-view"][data-cascade-id="<uuid>"]
+```
+
+So the precise extraction is: for each `div[data-tiling-pane]`, read the single
+`[data-testid="conversation-view"][data-cascade-id]` inside it; order panes by
+`getBoundingClientRect().x`; decide focus by `data-pane-unfocused` (falling back to
+`pane.contains(document.activeElement)`).
+
+The pathname contains **both** ids and does not change when the user moves between panes — the
+`focused=` query is written by the app but lags, so `focusin`/`pointerdown` on the document is the
+only sub-50 ms signal. Three attributes carry the same id on that view node
+(`data-cascade-id`, `data-chat-drop-id`, `data-quotable-pane-cascade-id`); the first is the stable one.
+
 ## 6. Renderer CDP (used only by the capsule)
 
 Measured on this machine:

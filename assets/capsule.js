@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '2.0.1';
+  const VERSION = '2.1.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -124,6 +124,20 @@
     :host([data-theme="light"]) .metric .v.hot { color: #a4641a; }
     .metric .v.cold { color: #9ca3af; }
 
+    /* ---------- split-pane bar ---------- */
+    .panes { display: flex; gap: 4px; margin-bottom: 8px; overflow-x: auto; scrollbar-width: none; }
+    .panes::-webkit-scrollbar { display: none; }
+    .panes[hidden] { display: none; }
+    .pane {
+      flex: 1 1 0; min-width: 0; font: inherit; font-size: 10px; padding: 3px 7px; border-radius: 999px;
+      cursor: pointer; color: inherit; opacity: .6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.1);
+    }
+    :host([data-theme="light"]) .pane { background: rgba(160,110,30,.06); border-color: rgba(160,110,30,.16); }
+    .pane.on { opacity: 1; color: #ffd79a; background: rgba(255,193,94,.18); border-color: rgba(255,193,94,.5); }
+    :host([data-theme="light"]) .pane.on { color: #8a5312; }
+    .pane .dotmark { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #4ade80; margin-left: 4px; vertical-align: middle; }
+
     .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,.09); overflow: hidden; margin-bottom: 9px; }
     .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #ffb454, #ff7a29); transition: width .4s ease; }
 
@@ -228,6 +242,80 @@
     } catch { return null; }
   }
 
+  /**
+   * Every visible conversation pane (single view = 1, split view = 2+).
+   *
+   * Measured structure: `div[data-tiling-pane]` per pane, each containing exactly one
+   * `[data-testid="conversation-view"][data-cascade-id]`; the app marks the *un*focused pane with
+   * `data-pane-unfocused` on its inner `group/pane` div. Geometry gives the visual order.
+   */
+  function detectPanes() {
+    try {
+      const nodes = [...document.querySelectorAll('[data-tiling-pane]')];
+      if (!nodes.length) return [];
+      const rows = [];
+      for (const el of nodes) {
+        const view = el.querySelector('[data-testid="conversation-view"][data-cascade-id]')
+          ?? el.querySelector('[data-cascade-id]');
+        const cascadeId = view?.getAttribute?.('data-cascade-id') ?? null;
+        if (!cascadeId) continue;
+        if (rows.some((row) => row.cascadeId === cascadeId)) continue;
+        const rect = el.getBoundingClientRect();
+        const titleBar = el.querySelector('[data-testid="pane-title-bar"]');
+        rows.push({
+          el,
+          cascadeId,
+          title: String(titleBar?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
+          x: Math.round(rect.x),
+          unfocused: Boolean(el.querySelector('[data-pane-unfocused]')),
+        });
+      }
+      rows.sort((a, b) => a.x - b.x);
+      rows.forEach((row, index) => { row.index = index; });
+      return rows;
+    } catch { return []; }
+  }
+
+  /** Which pane has the caret — the app's own marker first, geometry/activeElement as fallback. */
+  function focusedPaneOf(panes) {
+    if (!panes.length) return null;
+    const unfocusedCount = panes.filter((pane) => pane.unfocused).length;
+    if (panes.length > 1 && unfocusedCount === panes.length - 1) return panes.find((pane) => !pane.unfocused) ?? null;
+    if (panes.length === 1) return panes[0];
+    const active = document.activeElement;
+    return panes.find((pane) => pane.el?.contains?.(active)) ?? panes[0];
+  }
+
+  /** The pane a DOM node belongs to, straight from the tree. */
+  function paneIdAt(node) {
+    try {
+      const scope = node?.closest?.('[data-tiling-pane]') ?? null;
+      if (!scope) return null;
+      const view = scope.querySelector('[data-testid="conversation-view"][data-cascade-id]')
+        ?? scope.querySelector('[data-cascade-id]');
+      return view?.getAttribute?.('data-cascade-id') ?? null;
+    } catch { return null; }
+  }
+
+  /** The pane an event happened in — instant, and independent of the app's focus marker. */
+  function paneIdFromEvent(event) {
+    try {
+      const path = typeof event?.composedPath === 'function' ? event.composedPath() : [];
+      for (const node of path) {
+        const id = paneIdAt(node);
+        if (id) return id;
+      }
+      return paneIdAt(event?.target);
+    } catch { return null; }
+  }
+
+  /** 左窗 / 中窗 / 右窗, or 第 N 窗 when there are more than three. */
+  function sideLabel(index, total) {
+    if (total === 2) return index === 0 ? '左窗' : '右窗';
+    if (total === 3) return ['左窗', '中窗', '右窗'][index] ?? `第 ${index + 1} 窗`;
+    return `第 ${index + 1} 窗`;
+  }
+
   function countdown(ms) {
     if (!Number.isFinite(ms)) return '--:--';
     const total = Math.max(0, Math.round(ms / 1000));
@@ -276,7 +364,7 @@
         if (initial) this.apply({ type: 'state', state: initial });
         this.requestState();
         this.startTicker();
-        this.watchLocation();
+        this.watchFocus();
       } catch { /* never break the host page */ }
     },
 
@@ -306,19 +394,72 @@
       }
     },
 
-    /** Follow the window: hook the history API, listen to popstate, and poll as a safety net. */
-    watchLocation() {
+    /**
+     * Follow the *focused pane*, not the URL.
+     *
+     * In a split view the pathname contains both conversation ids (`/c/<left>+<right>`) and never
+     * changes when the user moves between panes — reading it was the bug. Focus is tracked with
+     * `focusin` + `pointerdown` (capture, passive) for instant reaction, with the history API and a
+     * 350 ms poll as safety nets.
+     */
+    watchFocus() {
       if (this.locWatch) return;
-      // Start from `null`, not from the current id: the first fire() must tell the sidecar which
-      // conversation this window is showing, otherwise a restart can leave the capsule describing
-      // whatever it looked at last.
       let last = null;
-      const fire = () => {
-        const id = windowCascadeId();
-        if (!id || id === last) return;
-        last = id;
-        bridge('view', { cascadeId: id });
+
+      const announce = (id, { sticky = false } = {}) => {
+        const panes = detectPanes();
+        this.localPanes = panes;
+        if (sticky) {
+          // A deliberate click wins for a moment, so the 350 ms poll cannot undo it while the app is
+          // still updating its own focus marker.
+          this.paneStick = { id, at: Date.now() };
+          this.pendingView = id;
+        }
+        const signature = `${id}|${panes.map((pane) => pane.cascadeId).join(',')}`;
+        if (signature === last) return;
+        last = signature;
+        bridge('view', {
+          cascadeId: id,
+          panes: panes.map((pane) => ({ cascadeId: pane.cascadeId, title: pane.title })),
+        });
+        try { this.paint(); } catch { /* ignore */ }
       };
+
+      const fire = () => {
+        const panes = detectPanes();
+        this.localPanes = panes;
+        const stick = this.paneStick;
+        if (stick && panes.some((pane) => pane.cascadeId === stick.id)) {
+          // A deliberate click keeps the view until the app's own focus marker agrees (or 2.5 s pass).
+          const markerSays = focusedPaneOf(panes)?.cascadeId;
+          if (markerSays === stick.id || Date.now() - stick.at < 2500) {
+            announce(stick.id);
+            return;
+          }
+          this.paneStick = null;
+        }
+        const focused = focusedPaneOf(panes);
+        const id = focused?.cascadeId ?? windowCascadeId();
+        if (id) announce(id);
+      };
+
+      const fromHost = (event) => {
+        try {
+          const path = typeof event?.composedPath === 'function' ? event.composedPath() : [];
+          return Boolean(this.host) && (path.includes(this.host) || this.host.contains(event?.target));
+        } catch { return false; }
+      };
+      const onFocus = (event) => {
+        if (fromHost(event)) return;
+        // Fast path: the pane the event landed in, read from the tree. This is what makes a click in
+        // the right pane switch the view immediately, before the app even updates its focus marker.
+        const id = paneIdFromEvent(event);
+        if (id) { announce(id, { sticky: true }); return; }
+        fire();
+      };
+
+      try { document.addEventListener('focusin', onFocus, { capture: true, passive: true }); } catch { /* ignore */ }
+      try { document.addEventListener('pointerdown', onFocus, { capture: true, passive: true }); } catch { /* ignore */ }
       try {
         for (const name of ['pushState', 'replaceState']) {
           const original = globalThis.history?.[name];
@@ -387,6 +528,7 @@
         pool: shadow.querySelector('[data-f="pool"]'),
         poolTitle: shadow.querySelector('[data-f="pool-title"]'),
         poolHint: shadow.querySelector('[data-f="pool-hint"]'),
+        panes: shadow.querySelector('[data-f="panes"]'),
         arm: shadow.querySelector('[data-f="arm"]'),
         audit: shadow.querySelector('[data-f="audit"]'),
         inputs: shadow.querySelectorAll('[data-cfg]'),
@@ -471,6 +613,18 @@
         const stop = target?.closest?.('[data-stop]');
         if (stop) {
           this.request('pause-conversation', { cascadeId: stop.getAttribute('data-stop') });
+          return;
+        }
+
+        const pane = target?.closest?.('[data-pane]');
+        if (pane) {
+          const id = pane.getAttribute('data-pane');
+          if (!id) return;
+          const panes = detectPanes();
+          bridge('view', {
+            cascadeId: id,
+            panes: panes.map((row) => ({ cascadeId: row.cascadeId, title: row.title })),
+          });
           return;
         }
 
@@ -578,6 +732,42 @@
       if (r.notice) {
         r.notice.textContent = v?.notice?.text ?? '';
         r.notice.hidden = !v?.notice;
+      }
+
+      if (r.panes) {
+        // Prefer the sidecar's view model (it has each pane's K and status); fall back to what this
+        // page can see itself, so the bar appears even before the first round-trip.
+        const remote = Array.isArray(s.panes) ? s.panes : [];
+        const localPanes = this.localPanes ?? [];
+        const local = localPanes.map((pane, index) => remote.find((row) => row.cascadeId === pane.cascadeId) ?? {
+          cascadeId: pane.cascadeId,
+          title: pane.title,
+          side: sideLabel(index, localPanes.length),
+          contextText: '—',
+          focused: pane.cascadeId === s.viewCascadeId,
+          statusText: '',
+        });
+        const list = remote.length >= 2 ? remote : (local.length >= 2 ? local : []);
+        // Until the sidecar echoes the new view back, highlight the pane the user just clicked.
+        const activeId = this.pendingView ?? s.viewCascadeId;
+        if (this.pendingView && s.viewCascadeId === this.pendingView) this.pendingView = null;
+        const marked = list.map((pane) => ({ ...pane, focused: pane.cascadeId === activeId }));
+        r.panes.hidden = marked.length < 2;
+        const signature = JSON.stringify(marked.map((pane) => [pane.cascadeId, pane.focused, pane.contextText, pane.statusText]));
+        if (r.panes.hidden) {
+          r.panes.replaceChildren();
+          this.panesSignature = null;
+        } else if (signature !== this.panesSignature) {
+          this.panesSignature = signature;
+          r.panes.replaceChildren();
+          for (const pane of marked) {
+            const tab = el('button', `pane${pane.focused ? ' on' : ''}`, `${pane.side} · ${pane.contextText}`);
+            tab.setAttribute('data-pane', pane.cascadeId);
+            tab.title = `${pane.title} · ${pane.statusText}`;
+            if (pane.focused) tab.insertAdjacentHTML('beforeend', '<span class="dotmark"></span>');
+            r.panes.append(tab);
+          }
+        }
       }
       if (r.mContext) r.mContext.textContent = v?.contextText ?? '—';
       if (r.sContext) r.sContext.textContent = v?.contextLabel ?? '';
@@ -700,6 +890,7 @@
       </div>
 
       <div data-view="main">
+        <div class="panes" data-f="panes" hidden></div>
         <div class="card">
           <div class="card-title" data-f="title">暂无会话</div>
           <div class="card-sub" data-f="sub">未接入任何对话</div>

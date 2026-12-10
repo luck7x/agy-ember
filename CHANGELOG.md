@@ -3,6 +3,32 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [2.1.0] — 2026-12-09
+
+### Added
+
+- **Split-view awareness.** The capsule now follows the *focused pane*, not the pathname. Measured on
+  the live window: a split view is `div[data-tiling-pane]` per pane, each containing exactly one
+  `[data-testid="conversation-view"][data-cascade-id]`, the unfocused pane marked with
+  `data-pane-unfocused` on its inner `group/pane`, and the URL is `/c/<left>+<right>` with a
+  `focused=<id>` query that does *not* change when you move between panes — reading the pathname was
+  the bug.
+- Focus is tracked with `focusin` + `pointerdown` (capture, passive, host clicks ignored), history
+  hooks, `popstate` and a 350 ms poll, so switching panes updates the pill in well under 50 ms.
+- **Split bar** above the card: `[左窗 · 210K] [右窗 · 93K ●]`, the focused pane highlighted, and
+  clicking the other tab previews that pane's cache state.
+
+### Fixed
+
+- **The warming list is now strictly real.** It only shows conversations that are WARM /
+  PREHEAT_COMPACT with a window still open and above the gate (or force-warmed), or RUNNING above the
+  gate. The 17K / 18K / 67K rows and every `00:00` corpse are gone; `N` is honest again.
+- **A running conversation shows its live K.** While status is RUNNING the tail is re-read (cheaply,
+  and without touching the idle window) whenever the step count grows or the context is unknown, so
+  the card reads `210K · 对话运行中（缓存实时热）` instead of `—`.
+
+- **263 offline tests** (was 259).
+
 ## [2.0.1] — 2026-12-09
 
 ### Changed
@@ -27,7 +53,7 @@ Keep a Changelog; versions follow SemVer.
   `waitMs`; with several in the pool that could sleep past a ping that was due sooner. It now takes
   the minimum over every result (and the poll interval).
 
-- **259 offline tests** (was 250).
+- **263 offline tests** (was 250).
 
 ## [2.0.0] — 2026-12-09
 
@@ -79,7 +105,7 @@ A rewrite of the kernel and the UI, driven by a day of real use.
 
 ### Tests
 
-- **259 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
+- **263 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
   the URL-routing contract.
 
 ## [1.1.2] — 2026-12-08

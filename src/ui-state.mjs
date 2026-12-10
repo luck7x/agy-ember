@@ -219,32 +219,76 @@ export function pickAudit(events = []) {
 
 function poolOf(state, config, now, viewId) {
   const rows = [];
+  const gate = config?.warmMinTokens ?? 120000;
   for (const record of Object.values(state?.conversations ?? {})) {
     if (!record) continue;
-    const warming = record.state === 'WARM' || record.state === 'PREHEAT_COMPACT' || record.state === 'ACTIVE';
-    const hibernated = record.state === 'HIBERNATING' && record.handoffAt;
-    if (!warming && !hibernated) continue;
     if (record.paused === true) continue;
-    const remainingMs = hibernated ? 0 : Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now);
+
+    const remainingMs = Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now);
+    const aboveGate = Number.isFinite(record.contextTokens) ? record.contextTokens >= gate : false;
+    const running = record.status === 'CASCADE_RUN_STATUS_RUNNING';
+    const warmingState = record.state === 'WARM' || record.state === 'PREHEAT_COMPACT';
+
+    // Strict: only conversations that are actually being kept warm (window still open, above the
+    // gate or explicitly forced) or that are running above the gate. No 00:00 corpses, no 17K
+    // below-threshold noise.
+    const eligible = (warmingState && remainingMs > 0 && (aboveGate || record.manualWarm === true))
+      || (running && aboveGate);
+    if (!eligible) continue;
+
     rows.push({
       cascadeId: record.cascadeId,
       title: record.title || '未命名会话',
       state: record.state,
       contextText: formatTokens(record.contextTokens),
-      remainingText: hibernated ? '已冬眠' : formatCountdown(remainingMs),
+      remainingText: formatCountdown(remainingMs),
       remainingMs,
       hitText: Number.isFinite(record.lastHitRate) ? formatPercent(record.lastHitRate, { asFraction: true }) : '—',
       isView: record.cascadeId === viewId,
-      hibernated: Boolean(hibernated),
+      running,
     });
   }
   rows.sort((a, b) => (b.isView ? 1 : 0) - (a.isView ? 1 : 0) || b.remainingMs - a.remainingMs);
   return rows;
 }
 
+/** Side label for a split pane: 左窗 / 右窗 / 中窗 / 第 N 窗. */
+export function sideOf(index, total) {
+  if (total === 2) return index === 0 ? '左窗' : '右窗';
+  if (total === 3) return ['左窗', '中窗', '右窗'][index] ?? `第 ${index + 1} 窗`;
+  return `第 ${index + 1} 窗`;
+}
+
+/**
+ * The split panes this window is showing, with just enough per-pane data to render the bar.
+ * `state.viewPanes` is written by the sidecar when the capsule reports a `view`.
+ */
+export function panesOf(state, viewId, now = Date.now()) {
+  const raw = Array.isArray(state?.viewPanes) ? state.viewPanes : [];
+  return raw
+    .filter((pane) => pane && typeof pane.cascadeId === 'string')
+    .map((pane, index) => {
+      const record = state.conversations?.[pane.cascadeId] ?? null;
+      const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
+      return {
+        cascadeId: pane.cascadeId,
+        index,
+        side: sideOf(index, raw.length),
+        focused: pane.cascadeId === viewId || pane.focused === true,
+        title: record?.title || pane.title || '未命名会话',
+        modelShort: modelShortOf(record?.modelLabel ?? ''),
+        contextText: formatTokens(record?.contextTokens ?? null),
+        statusText: running ? '对话运行中' : (STATUS_TEXT[record?.state] ?? '待命中'),
+        running,
+        remainingMs: record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : 0,
+      };
+    });
+}
+
 /** The one line the pill shows, computed once so both surfaces agree. */
 export function capsuleOf({ status, armed, enabled, view, pool, config }) {
-  const others = Math.max(0, (pool?.length ?? 0) - (view ? 1 : 0));
+  const viewInPool = (pool ?? []).some((row) => row.isView);
+  const others = Math.max(0, (pool?.length ?? 0) - (viewInPool ? 1 : 0));
   if (enabled === false) return { text: '保活已关', tone: 'off', badge: null };
   if (armed === false) return { text: '保活已关', tone: 'off', badge: null };
   if (status === UI_STATUS.TRIPPED) {
@@ -306,11 +350,13 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       budgetText: Number.isFinite(budget) ? formatPercent(budget) : '—',
       contextTokens,
       contextText: formatTokens(contextTokens),
-      contextLabel: record.compactedRecently === true
-        ? '已压缩 · 免保活'
-        : warming
-          ? '已达标 · 保活中'
-          : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
+      contextLabel: record.status === 'CASCADE_RUN_STATUS_RUNNING' && aboveGate
+        ? '对话运行中（缓存实时热）'
+        : record.compactedRecently === true
+          ? '已压缩 · 免保活'
+          : warming
+            ? '已达标 · 保活中'
+            : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
       compactedRecently: record.compactedRecently === true,
       contextSource: record.contextSource ?? null,
       warming,
@@ -354,6 +400,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     statusText: STATUS_TEXT[status] ?? '待命中',
     viewCascadeId: viewId,
     view,
+    panes: panesOf(state, viewId, now),
     capsule,
     pool,
     poolLimit: config.maxConcurrentSessions ?? 3,

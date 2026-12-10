@@ -52,6 +52,14 @@ test('the panel drops the pool cap when the limit is 0', () => {
   assert.match(html, /\(s\.poolLimit \|\| 0\) > 0/);
 });
 
+test('the panel shows the split-pane bar and can switch panes', () => {
+  assert.match(html, /id="panes"/);
+  assert.match(html, /const paneList = s\.panes \|\| \[\]/);
+  assert.match(html, /paneBar\.hidden = paneList\.length < 2/);
+  assert.match(html, /tab\.dataset\.pane = pane\.cascadeId/);
+  assert.match(html, /closest\('\[data-pane\]'\)/);
+});
+
 test('the panel exposes every config field', () => {
   for (const key of [
     'targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens',

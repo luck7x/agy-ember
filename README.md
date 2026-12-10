@@ -104,10 +104,11 @@ page is present, and it re-mounts itself after a reload (`Page.addScriptToEvalua
 ● 保活已关                        ← disabled
 ```
 
-- the view **follows the window**: `history.pushState`/`replaceState` are hooked, `popstate` is
-  listened to, and the pathname is polled every 350 ms, so switching conversations in the sidebar
-  updates the capsule in well under a second — the sidecar re-measures that conversation's tail on
-  the spot
+- the view **follows the focused pane**: in a split view the URL contains both conversation ids and
+  never changes when you move between panes, so focus is tracked with `focusin` + `pointerdown`
+  (capture, passive, host clicks ignored) plus history hooks and a 350 ms poll. A click in the right
+  pane switches the pill in well under 50 ms, and a `[左窗 · 210K] [右窗 · 93K ●]` bar above the card
+  shows both panes (click the other tab to preview it)
 - drag it anywhere (position persisted in `localStorage`), click to open, collapse to a mini flame dot
 - the countdown ticks locally once a second; the sidecar pushes real state every ~3 s
 
@@ -118,10 +119,10 @@ over a remote session, or in a hardened build.
 Both surfaces expose:
 
 - **主视图**: the conversation in this window — title, `Neon High · 额度 59%`, and three numbers:
-  当前上下文 (with `已压缩 · 免保活` / `已达标 · 保活中`), 缓存状态 (`热 · 3:42后过期` /
-  `98%命中 · 2:10后续命` / `已冷却`), 保活剩余 (`38:15 / 45分` or `无需保活`); then one or two contextual
-  buttons (立即趁热压缩休眠 / 暂停此会话 / 强制保活此会话 / ⚡ 解除暂停恢复保活) and the background
-  pool `正在保活的会话 (N/3)` with a per-row stop button
+  当前上下文 (with `已压缩 · 免保活` / `已达标 · 保活中` / `对话运行中（缓存实时热）`), 缓存状态
+  (`热 · 3:42后过期` / `98%命中 · 2:10后续命` / `已冷却`), 保活剩余 (`38:15 / 45分` or `无需保活`);
+  then one or two contextual buttons, and the background pool `正在保活的会话 (N)` — strictly only
+  conversations that are warming with an open window above the gate, or running above the gate
 - **⚙ 设置**: 保活时长 (15/30/45/60/90分 + input), 自动起跳门槛 (K), 同时保活上限 (1–5), 到期趁热
   压缩 (amber toggle + K), 最低额度底线 (slider + synced number), 高级阈值, the capsule switch, and the
   last five *spending* events (续命 / 压缩 / 冬眠 / 熔断 only — no internal bookkeeping)
@@ -217,7 +218,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 259 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 263 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

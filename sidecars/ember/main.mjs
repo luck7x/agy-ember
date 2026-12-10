@@ -118,12 +118,22 @@ async function runOnce() {
     }),
     onRequest: async (method, payload = {}) => {
       if (method === 'view') {
-        // The window switched conversations: show *that* one, and measure it right away so the
-        // capsule's K number is never stale.
+        // The window switched conversations (or panes): show *that* one, remember every visible pane,
+        // and measure it right away so the capsule's K number is never stale.
         const cascadeId = typeof payload.cascadeId === 'string' ? payload.cascadeId : null;
         if (!cascadeId) return { ok: false, error: '需要 cascadeId' };
         const state = readState();
         state.viewCascadeId = cascadeId;
+        if (Array.isArray(payload.panes)) {
+          state.viewPanes = payload.panes
+            .filter((pane) => pane && typeof pane.cascadeId === 'string' && pane.cascadeId)
+            .slice(0, 4)
+            .map((pane) => ({
+              cascadeId: pane.cascadeId,
+              title: typeof pane.title === 'string' ? pane.title.slice(0, 120) : '',
+              focused: pane.cascadeId === cascadeId,
+            }));
+        }
         const record = stateModule.getConversation(state, cascadeId, Date.now());
         try {
           const { refreshConversation } = await src('scheduler.mjs');
@@ -132,7 +142,7 @@ async function runOnce() {
           write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);
         }
         stateModule.saveState(state);
-        return { ok: true, cascadeId };
+        return { ok: true, cascadeId, panes: state.viewPanes?.length ?? 0 };
       }
       if (method === 'config') {
         const checked = apiModule.validatePatch(payload.patch ?? {});
