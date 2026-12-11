@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '2.1.0';
+  const VERSION = '2.1.1';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -383,14 +383,26 @@
         v.warmText = `${v.remainingText} / ${this.state.config.targetWarmMinutes}分`;
         if (this.refs.mRemaining) this.refs.mRemaining.textContent = v.remainingText;
       }
-      if (Number.isFinite(v.warmthMs)) {
+      // Only the countdown ticks locally — the big number is owned by the view model and must stay
+      // short (`99% 命中`), never re-expanded into the old long sentence.
+      if (v.warming && Number.isFinite(v.nextPingMs)) {
+        v.nextPingMs = Math.max(0, v.nextPingMs - 1000);
+        v.nextPingText = countdown(v.nextPingMs);
+        v.cacheSub = `${v.nextPingText} 后续命`;
+        if (this.refs.sCache) this.refs.sCache.textContent = v.cacheSub;
+      }
+      if (!v.warming && Number.isFinite(v.warmthMs)) {
         v.warmthMs = Math.max(0, v.warmthMs - 1000);
         v.warmthWarm = v.warmthMs > 0;
         v.warmthText = countdown(v.warmthMs);
-        v.cacheText = v.warming && Number.isFinite(v.hitRate)
-          ? `${v.hitText}命中 · ${countdown(Math.max(0, (Date.parse(this.state.view.nextPingAt ?? '') || 0) - Date.now()))}后续命`
-          : v.warmthWarm ? `热 · ${v.warmthText}后过期` : '已冷却';
-        if (this.refs.mCache) this.refs.mCache.textContent = v.cacheText;
+        if (v.warmthWarm) {
+          v.cacheSub = `${v.warmthText} 后过期`;
+          if (this.refs.sCache) this.refs.sCache.textContent = v.cacheSub;
+        } else if (v.cacheText !== '已冷却') {
+          v.cacheText = '已冷却';
+          if (this.refs.mCache) this.refs.mCache.textContent = v.cacheText;
+          if (this.refs.sCache) this.refs.sCache.textContent = '';
+        }
       }
     },
 
@@ -775,7 +787,7 @@
         r.mCache.textContent = v?.cacheText ?? '—';
         r.mCache.className = `v ${v?.cacheTone === 'hot' ? 'hot' : 'cold'}`;
       }
-      if (r.sCache) r.sCache.textContent = v ? (v.warming ? '缓存续命中' : '自然余温') : '';
+      if (r.sCache) r.sCache.textContent = v?.cacheSub ?? '';
       if (r.mRemaining) r.mRemaining.textContent = v ? (v.warming ? v.remainingText : '免保') : '—';
       if (r.sRemaining) r.sRemaining.textContent = v?.warmText ?? '';
       if (r.bar) r.bar.style.width = `${Math.round((v?.progress ?? 0) * 100)}%`;

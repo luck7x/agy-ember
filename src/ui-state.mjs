@@ -326,7 +326,18 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   const modelBudget = quota ? budgetPercent(quota, record?.model) : null;
   const budget = Number.isFinite(record?.budgetPercent) ? record.budgetPercent : modelBudget;
   const label = record?.modelLabel ?? (quota ? modelQuota(quota, record?.model)?.label ?? null : null);
-  const hitRate = Number.isFinite(record?.lastHitRate) ? record.lastHitRate : null;
+  // Which hit rate is worth showing: the ping inside *this* window if there is one, otherwise the
+  // user's own latest turn. A 0% from yesterday's cold ping must never describe today's conversation.
+  const settledAt = Date.parse(record?.settledAt ?? '');
+  const lastPingAt = Date.parse(record?.lastPingAt ?? '');
+  const pingRate = Number.isFinite(record?.lastHitRate)
+    && (!Number.isFinite(settledAt) || (Number.isFinite(lastPingAt) && lastPingAt >= settledAt))
+    ? record.lastHitRate
+    : null;
+  const turnRate = Number.isFinite(record?.turnHitRate) ? record.turnHitRate : null;
+  const shownRate = Number.isFinite(pingRate) ? pingRate : turnRate;
+  const hitRate = shownRate;
+  const hitSource = Number.isFinite(pingRate) ? 'ping' : (Number.isFinite(turnRate) ? 'turn' : null);
 
   const contextTokens = record?.contextTokens ?? null;
   const aboveGate = Number.isFinite(contextTokens) ? contextTokens >= config.warmMinTokens : false;
@@ -364,16 +375,22 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       manualWarm: record.manualWarm === true,
       state: record.state ?? null,
       hitRate,
+      hitSource,
       hitText: hitRate === null ? '—' : formatPercent(hitRate, { asFraction: true }),
+      // The big number on the cache card: short, never truncated.
+      cacheText: hitSource
+        ? `${formatPercent(hitRate, { asFraction: true })} 命中`
+        : (record.status === 'CASCADE_RUN_STATUS_RUNNING'
+          ? '实时刷热'
+          : (warmth.warm ? `余温 ${warmth.text}` : '已冷却')),
+      // The countdown lives in the sub-line, where there is room for it.
+      cacheSub: warming
+        ? `${formatCountdown(nextPingMs)} 后续命`
+        : (warmth.warm ? `${warmth.text} 后过期` : ''),
       warmthMs: warmth.ms,
       warmthText: warmth.text,
       warmthWarm: warmth.warm,
-      cacheText: warming && hitRate !== null
-        ? `${formatPercent(hitRate, { asFraction: true })}命中 · ${formatCountdown(nextPingMs)}后续命`
-        : warmth.warm
-          ? `热 · ${warmth.text}后过期`
-          : '已冷却',
-      cacheTone: warmth.warm ? 'hot' : 'cold',
+      cacheTone: (hitSource && Number.isFinite(hitRate) ? hitRate >= 0.5 : warmth.warm) ? 'hot' : 'cold',
       remainingMs,
       remainingText: warming ? formatCountdown(remainingMs) : '无需保活',
       warmText: warming ? `${formatCountdown(remainingMs)} / ${config.targetWarmMinutes}分` : '无需保活',

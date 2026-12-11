@@ -30,6 +30,30 @@ export const MODEL_DEFAULT_TTL_MS = {
   neon: 204000,
 };
 
+/**
+ * Hard ceilings per provider. Google's implicit cache is short-lived; only an explicit-cache model
+ * (Claude) can legitimately hold a prefix for an hour.
+ *
+ * Measured 2026-12-10: a 4.7%-hit cold ping (15,322 of 307,596 tokens were a shared system-prompt
+ * prefix) was accepted as a "warm" sample and pushed Neon (High) to a 51-minute interval — longer
+ * than the 45-minute budget window, so the conversation was never pinged again.
+ */
+export const GEMINI_MAX_TTL_MS = 360000;
+export const EXPLICIT_CACHE_MAX_TTL_MS = 3600000;
+
+export function maxTtlForModel(model, modelLabel = '') {
+  const haystack = `${modelKey(model)} ${String(modelLabel ?? '')}`.toLowerCase();
+  if (/(claude|opus|sonnet|haiku|anthropic)/.test(haystack)) return EXPLICIT_CACHE_MAX_TTL_MS;
+  return GEMINI_MAX_TTL_MS;
+}
+
+/** Never let a TTL exceed what the provider can physically do. */
+export function clampTtlToModel(ttlMs, model, modelLabel = '', fallbackMs = GEMINI_MAX_TTL_MS) {
+  const max = maxTtlForModel(model, modelLabel);
+  const value = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : fallbackMs;
+  return Math.min(Math.max(value, 30000), max);
+}
+
 export function modelKey(model) {
   const text = String(model ?? '').trim();
   return text || 'unknown';
@@ -113,21 +137,41 @@ export function planWarm({
   };
 }
 
-/** Fold one ping observation into the learner's running bounds. */
-export function observePing(learner, { gapMs, usage } = {}) {
+/**
+ * Fold one ping observation into a learner.
+ *
+ * A sample only counts as *warm* when the ping really re-used the prefix: the cache share must be
+ * at least `hitRateThreshold` (50% by default) — `cached > 0` is not enough, because a 320K cold
+ * request can still show a few thousand tokens of shared system prompt (measured: 4.7%).
+ * Both bounds are clamped to what the model can physically do (`maxTtlForModel`).
+ */
+export function observePing(learner, {
+  gapMs,
+  usage,
+  hitRateThreshold = 0.5,
+  maxTtlMs = GEMINI_MAX_TTL_MS,
+} = {}) {
   const state = {
     warmGapMs: learner?.warmGapMs ?? null,
     coldGapMs: learner?.coldGapMs ?? null,
     samples: learner?.samples ?? 0,
   };
   if (!Number.isFinite(gapMs) || gapMs <= 0) return state;
+
+  const max = Number.isFinite(maxTtlMs) && maxTtlMs > 0 ? maxTtlMs : GEMINI_MAX_TTL_MS;
+  const sampleGap = Math.min(gapMs, max);
   const cached = numeric(usage?.cacheReadTokens) ?? 0;
+  const input = numeric(usage?.inputTokens) ?? 0;
+  const total = input + cached;
+  const hitRate = total > 0 ? cached / total : 0;
+  const warm = hitRate >= hitRateThreshold && cached > 0;
+
   state.samples += 1;
-  if (cached > 0) {
-    state.warmGapMs = state.warmGapMs === null ? gapMs : Math.max(state.warmGapMs, gapMs);
+  if (warm) {
+    state.warmGapMs = state.warmGapMs === null ? sampleGap : Math.max(state.warmGapMs, sampleGap);
     if (state.coldGapMs !== null && state.coldGapMs <= state.warmGapMs) state.coldGapMs = null;
   } else {
-    state.coldGapMs = state.coldGapMs === null ? gapMs : Math.min(state.coldGapMs, gapMs);
+    state.coldGapMs = state.coldGapMs === null ? sampleGap : Math.min(state.coldGapMs, sampleGap);
     if (state.warmGapMs !== null && state.warmGapMs >= state.coldGapMs) state.warmGapMs = null;
   }
   return state;
@@ -148,8 +192,9 @@ export function learnerTtlMs(learner, fallbackMs = 300000) {
  */
 export function resolveTtlMs(learner, model, fallbackMs = 300000, modelLabel = '') {
   const observed = Boolean(learner && (learner.warmGapMs || learner.coldGapMs));
-  if (!observed) return defaultTtlForModel(model, fallbackMs, modelLabel);
-  return learnerTtlMs(learner, defaultTtlForModel(model, fallbackMs, modelLabel));
+  const fallback = defaultTtlForModel(model, fallbackMs, modelLabel);
+  const ttl = observed ? learnerTtlMs(learner, fallback) : fallback;
+  return clampTtlToModel(ttl, model, modelLabel, fallback);
 }
 
 function numeric(value) {

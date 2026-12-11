@@ -3,6 +3,31 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [2.1.1] — 2026-12-10
+
+Four chained bugs behind a screenshot that said `0%命中...` or `—`.
+
+### Fixed
+
+- **A 13-hour "idle gap".** `lastPingAt` from yesterday was used even though the conversation had been
+  talking all morning, so the next ping measured 47,262,210 ms. The anchor is now the newest of
+  `lastPingAt`, `settledAt` and `lastResponseAt` — the last moment the server's cache was touched.
+- **A 4.7% hit was learned as a warm sample.** A 307,596-token cold request can still show 15,322 tokens
+  of shared system prompt; `observePing` only counts a warm gap when the cache share is at least
+  `hitRateThreshold` (50%), and both bounds are clamped to the model's real ceiling:
+  **Gemini 360 s (6 min)**, only explicit-cache Claude models may reach 3,600 s. Neon (High) can no
+  longer be given a 51-minute interval that never fires inside a 45-minute window.
+- **The stale learner is cleaned up on load.** `STATE_VERSION = 4` clamps every bucket to the model
+  ceiling and immediately recomputes `ttlMs` / `pingIntervalMs` / `nextPingAt` for every WARM
+  conversation, so a machine that already inherited the damage heals on the next start.
+- **The cache card tells the truth.** `turnHitRate` is measured from the newest turn's `modelUsage` on
+  attach/refresh/settle/running, a new window clears the previous window's `lastHitRate`, and the card
+  shows the *current window's ping* rate if there is one, otherwise the user's own latest turn.
+- **No more `0%命中...` truncation.** The big number is short (`99% 命中` / `余温 3:40` / `实时刷热` /
+  `已冷却`), and the countdown moved to the sub-line (`02:18 后续命`).
+
+- **270 offline tests** (was 263).
+
 ## [2.1.0] — 2026-12-09
 
 ### Added
@@ -27,7 +52,7 @@ Keep a Changelog; versions follow SemVer.
   and without touching the idle window) whenever the step count grows or the context is unknown, so
   the card reads `210K · 对话运行中（缓存实时热）` instead of `—`.
 
-- **263 offline tests** (was 259).
+- **270 offline tests** (was 259).
 
 ## [2.0.1] — 2026-12-09
 
@@ -53,7 +78,7 @@ Keep a Changelog; versions follow SemVer.
   `waitMs`; with several in the pool that could sleep past a ping that was due sooner. It now takes
   the minimum over every result (and the poll interval).
 
-- **263 offline tests** (was 250).
+- **270 offline tests** (was 250).
 
 ## [2.0.0] — 2026-12-09
 
@@ -105,7 +130,7 @@ A rewrite of the kernel and the UI, driven by a day of real use.
 
 ### Tests
 
-- **263 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
+- **270 offline tests** (was 229), including the 472K→27K checkpoint drop, the multi-session pool and
   the URL-routing contract.
 
 ## [1.1.2] — 2026-12-08

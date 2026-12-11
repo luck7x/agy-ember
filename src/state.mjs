@@ -10,10 +10,16 @@
  */
 
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
-import { modelKey } from './ttl.mjs';
+import { maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 3;
+export const STATE_VERSION = 4;
+
+function parseTime(value) {
+  if (value === null || value === undefined) return null;
+  const parsed = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null };
 
@@ -60,6 +66,30 @@ export function normalizeState(raw, now = Date.now()) {
   }
   if (raw.learner && typeof raw.learner === 'object') {
     state.learner = { ...EMPTY_LEARNER, ...raw.learner };
+  }
+
+  // v4: measured on 2026-12-10 — a 4.7%-hit cold ping (15,322 of 307,596 tokens were shared system
+  // prompt) was recorded as warm and pushed Neon (High) to a 51-minute interval, longer than the whole
+  // budget window, so it never pinged again. Clamp every bucket to what the model can physically do
+  // and recompute the windows that inherited the damage.
+  if ((raw.version ?? 1) < 4) {
+    for (const [key, bucket] of Object.entries(state.learners ?? {})) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      const max = maxTtlForModel(key, bucket.label ?? '');
+      if (Number.isFinite(bucket.warmGapMs)) bucket.warmGapMs = Math.min(bucket.warmGapMs, max);
+      if (Number.isFinite(bucket.coldGapMs)) bucket.coldGapMs = Math.min(bucket.coldGapMs, max);
+    }
+    const ratio = state.config?.pingIntervalRatio ?? 0.85;
+    const fallbackTtl = state.config?.ttlFallbackMs ?? 300000;
+    for (const record of Object.values(state.conversations ?? {})) {
+      if (!record || record.state !== 'WARM') continue;
+      const bucket = state.learners?.[modelKey(record.model)] ?? null;
+      const ttl = resolveTtlMs(bucket, record.model, fallbackTtl, record.modelLabel ?? '');
+      record.ttlMs = ttl;
+      record.pingIntervalMs = pingIntervalMs(ttl, ratio);
+      const anchor = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0) || now;
+      record.nextPingAt = new Date(anchor + record.pingIntervalMs).toISOString();
+    }
   }
   return state;
 }
@@ -118,6 +148,8 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     nextPingAt: null,
     pings: 0,
     lastPingAt: null,
+    lastHitRate: null,
+    turnHitRate: null,
     lastGapMs: null,
     state: 'ACTIVE',
     tripReason: null,

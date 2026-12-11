@@ -25,13 +25,13 @@ import { acquireLock } from './lock.mjs';
 import { ensureDir, handoffMarkdownPath, handoffPath, writeJsonAtomic } from './paths.mjs';
 import { pingConversation } from './ping.mjs';
 import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
-import { evaluateGuard } from './guard.mjs';
+import { evaluateGuard, cacheHitRate } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
 import {
   cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastUsage, listSummaries,
   measureContext, modelOf, numSteps,
 } from './trajectory.mjs';
-import { defaultTtlForModel, learnerTtlMs, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
+import { defaultTtlForModel, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
 /** Above this the server stops serving the prefix from cache, even for the user's own turns. */
@@ -153,6 +153,7 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     lastCheckpointIdx: checkpointIdx,
     stepCount: numSteps(json) || steps.length,
     generatorCount: trajectory.generatorMetadata?.length ?? 0,
+    turnHitRate: cacheHitRate(lastUsage(steps)) ?? null,
     ttlMs,
     pingIntervalMs: plan.pingIntervalMs,
     windowEndsAt: iso(plan.windowEndsAt),
@@ -308,6 +309,7 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
     generatorCount,
     stepCount: offset + steps.length,
     lastSeenAt: iso(now),
+    turnHitRate: cacheHitRate(lastUsage(steps)) ?? record.turnHitRate ?? null,
   });
   return { record, steps, usage: lastUsage(steps), measured };
 }
@@ -315,13 +317,21 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
 /** Fold one ping observation into the right per-model bucket. */
 export function recordPingObservation(state, model, { gapMs, usage, config, label = null }) {
   const current = learnerFor(state, model);
-  const learner = observePing(current, { gapMs, usage });
+  const maxTtl = maxTtlForModel(model, label ?? '');
+  const learner = observePing(current, {
+    gapMs,
+    usage,
+    hitRateThreshold: config.hitRateThreshold ?? 0.5,
+    maxTtlMs: maxTtl,
+  });
   const fallbackTtl = defaultTtlForModel(model, config.ttlFallbackMs, label ?? '');
   let ttlMs = learnerTtlMs(learner, fallbackTtl);
-  // A cold miss may only ever *lower* the estimate: a 300K cold read must not raise a 2-minute
-  // Carbon model to 4.3 minutes just because the gap happened to be large.
+  // A cold miss may only ever *lower* the estimate, and nothing may exceed the model's ceiling.
   const cached = Number(usage?.cacheReadTokens ?? 0);
-  if (!(cached > 0)) ttlMs = Math.min(ttlMs, fallbackTtl);
+  const hitRate = cacheHitRate(usage);
+  const warmEnough = Number.isFinite(hitRate) && hitRate >= (config.hitRateThreshold ?? 0.5);
+  if (!(cached > 0) || !warmEnough) ttlMs = Math.min(ttlMs, fallbackTtl);
+  ttlMs = Math.min(ttlMs, maxTtl);
   setLearner(state, model, { ...learner, label: label ?? current.label ?? null });
   return { learner, ttlMs, pingIntervalMs: pingIntervalMs(ttlMs, config.pingIntervalRatio) };
 }
@@ -599,6 +609,9 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
       }
       record.settledAt = iso(now);
       record.lastResponseAt = iso(now);
+      record.turnHitRate = cacheHitRate(usage) ?? record.turnHitRate ?? null;
+      // A new window means the previous window's ping no longer describes this conversation.
+      record.lastHitRate = null;
       record.settledAfterAccountSwitch = false;
 
       // The user's own turn just finished, so the cache question is settled: a cache_miss trip from
@@ -685,16 +698,20 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
 }
 
 /**
- * The real idle gap before a ping. On the very first ping `lastPingAt` is null, and falling back to
- * `ttlFallbackMs` would teach the learner a 300 s gap that never happened (that is how a 2-minute
- * Carbon model got inflated to 4.3 minutes).
+ * The real idle gap before a ping.
+ *
+ * Measured 2026-12-10: a conversation pinged yesterday, then talked through many turns today, was
+ * measured against the *old* `lastPingAt` and produced a 47,262,210 ms (13 h) "gap". The anchor must
+ * be the last moment the server's cache was touched — the newest of the ping, the settle and the last
+ * model response.
  */
 export function pingAnchorGapMs(record, now = Date.now()) {
-  const anchor = parseTime(record?.lastPingAt)
-    ?? parseTime(record?.settledAt)
-    ?? parseTime(record?.lastSeenAt)
-    ?? now;
-  return Math.max(0, now - anchor);
+  const anchor = Math.max(
+    parseTime(record?.lastPingAt) ?? 0,
+    parseTime(record?.settledAt) ?? 0,
+    parseTime(record?.lastResponseAt) ?? 0,
+  );
+  return anchor > 0 ? Math.max(0, now - anchor) : 0;
 }
 
 async function runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit }) {

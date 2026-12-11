@@ -194,7 +194,12 @@ test('startWindow starts the clock from now and uses the per-model TTL', () => {
 
   const learned = { cascadeId: 'd', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: learned, config, learner: { warmGapMs: 300000, coldGapMs: 600000, samples: 4 }, now: NOW });
-  assert.equal(learned.ttlMs, 420000, 'a measured bucket beats the model default');
+  assert.equal(learned.ttlMs, 360000, 'a measured bucket wins, but a Gemini model is capped at 6 minutes');
+
+  const polluted = { cascadeId: 'e', model: 'MODEL_PLACEHOLDER_M532 neon' };
+  startWindow({ record: polluted, config, learner: { warmGapMs: 47262210, coldGapMs: null, samples: 5 }, now: NOW });
+  assert.equal(polluted.ttlMs, 360000, 'the 13-hour polluted sample can never produce a 51-minute interval');
+  assert.equal(polluted.pingIntervalMs, Math.round(360000 * 0.85));
 });
 
 test('recordPingObservation keeps each model in its own bucket', () => {
@@ -668,10 +673,21 @@ test('refreshConversation rebuilds the config when the model actually changed', 
   assert.deepEqual(record.cascadeConfig, { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } });
 });
 
-test('the first ping measures against settledAt, not a fake 300 s gap', () => {
+test('the first ping measures against the newest cache touch, not a fake 300 s gap', () => {
   assert.equal(pingAnchorGapMs({ lastPingAt: null, settledAt: new Date(NOW - 45000).toISOString(), lastSeenAt: new Date(NOW - 900000).toISOString() }, NOW), 45000);
-  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 120000).toISOString(), settledAt: new Date(NOW - 45000).toISOString() }, NOW), 120000, 'a real ping gap wins');
+  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 120000).toISOString(), settledAt: new Date(NOW - 45000).toISOString() }, NOW), 45000, 'the newest touch wins over the older ping');
+  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 30000).toISOString(), settledAt: new Date(NOW - 120000).toISOString() }, NOW), 30000);
   assert.equal(pingAnchorGapMs({}, NOW), 0);
+});
+
+test('a ping after yesterday plus a busy morning measures minutes, not hours', () => {
+  // Measured bug: lastPingAt yesterday, settled 3 minutes ago → the old code produced 47,262,210 ms.
+  const gap = pingAnchorGapMs({
+    lastPingAt: new Date(NOW - 13 * 3600000).toISOString(),
+    settledAt: new Date(NOW - 3 * 60000).toISOString(),
+    lastResponseAt: new Date(NOW - 3 * 60000).toISOString(),
+  }, NOW);
+  assert.equal(gap, 180000);
 });
 
 test('a cold miss can never raise a model TTL above its default', () => {
@@ -954,8 +970,8 @@ test('one tick keeps several conversations warm at the same time', async () => {
 test('each conversation keeps its own window and its own learner bucket', async () => {
   const state = defaultState(NOW);
   arm(state, NOW);
-  poolRecord(state, 'cid-neon', { model: 'MODEL_PLACEHOLDER_M534', modelLabel: 'Gemini 4 Neon (Low)', lastPingAt: new Date(NOW - 200000).toISOString() });
-  poolRecord(state, 'cid-carbon', { model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Gemini 4 Carbon (High)', lastPingAt: new Date(NOW - 30000).toISOString() });
+  poolRecord(state, 'cid-neon', { model: 'MODEL_PLACEHOLDER_M534', modelLabel: 'Gemini 4 Neon (Low)', lastPingAt: new Date(NOW - 200000).toISOString(), settledAt: new Date(NOW - 200000).toISOString(), lastResponseAt: new Date(NOW - 200000).toISOString() });
+  poolRecord(state, 'cid-carbon', { model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Gemini 4 Carbon (High)', lastPingAt: new Date(NOW - 30000).toISOString(), settledAt: new Date(NOW - 30000).toISOString(), lastResponseAt: new Date(NOW - 30000).toISOString() });
 
   const ls = {
     async getUserStatus() { return { userStatus: {} }; },

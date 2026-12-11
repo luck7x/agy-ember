@@ -82,7 +82,60 @@ test('a warming conversation renders the full pill line', () => {
   assert.equal(ui.capsule.tone, 'warm');
   assert.equal(ui.view.contextLabel, '已达标 · 保活中');
   assert.equal(ui.view.warmText, '38:00 / 45分');
-  assert.match(ui.view.cacheText, /99%命中 · 02:00后续命/);
+  assert.equal(ui.view.cacheText, '99% 命中', 'the big number stays short');
+  assert.equal(ui.view.cacheSub, '02:00 后续命', 'the countdown lives in the sub-line');
+});
+
+test('the cache card never shows a stale 0% from an older window', () => {
+  // Yesterday's cold ping (0%) must not describe today's 99% conversation.
+  const stale = buildUiState({
+    state: stateWith({
+      lastHitRate: 0,
+      lastPingAt: new Date(NOW - 13 * 3600000).toISOString(),
+      settledAt: new Date(NOW - 60000).toISOString(),
+      turnHitRate: 0.99,
+    }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(stale.view.hitSource, 'turn');
+  assert.equal(stale.view.cacheText, '99% 命中');
+  assert.equal(stale.view.cacheSub, '02:00 后续命');
+
+  // A ping inside the current window is the better number.
+  const fresh = buildUiState({
+    state: stateWith({
+      lastHitRate: 0.98,
+      lastPingAt: new Date(NOW - 30000).toISOString(),
+      settledAt: new Date(NOW - 600000).toISOString(),
+      turnHitRate: 0.9,
+    }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(fresh.view.hitSource, 'ping');
+  assert.equal(fresh.view.cacheText, '98% 命中');
+});
+
+test('with no rate at all the card says something short and true', () => {
+  const running = buildUiState({
+    state: stateWith({ lastHitRate: null, turnHitRate: null, status: 'CASCADE_RUN_STATUS_RUNNING' }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(running.view.cacheText, '实时刷热');
+  assert.ok(running.view.cacheText.length <= 6);
+
+  const cold = buildUiState({
+    state: stateWith({
+      lastHitRate: null,
+      turnHitRate: null,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      state: 'HIBERNATING',
+      windowEndsAt: new Date(NOW - 60000).toISOString(),
+      lastResponseAt: new Date(NOW - 900000).toISOString(),
+    }),
+    config, audit: [], now: NOW,
+  });
+  assert.equal(cold.view.cacheText, '已冷却');
+  assert.equal(cold.view.cacheSub, '');
 });
 
 test('a small conversation shows its natural cache warmth instead of a window', () => {

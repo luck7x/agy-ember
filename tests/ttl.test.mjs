@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  TTL_TIERS_MS, defaultTtlForModel, estimateTtlMs, learnerTtlMs, modelKey, observePing, pingIntervalMs,
-  planWarm, resolveTtlMs, snapDownToSafeTier,
+  TTL_TIERS_MS, clampTtlToModel, defaultTtlForModel, estimateTtlMs, learnerTtlMs, maxTtlForModel, modelKey,
+  observePing, pingIntervalMs, planWarm, resolveTtlMs, snapDownToSafeTier,
 } from '../src/ttl.mjs';
 
 test('ping interval is 85% of the measured TTL', () => {
@@ -27,20 +27,41 @@ test('estimateTtlMs brackets between the warm and cold observations', () => {
   assert.equal(estimateTtlMs({}), 300000);
 });
 
-test('observePing only trusts the newest bounds', () => {
+test('observePing only trusts the newest bounds, clamped to the model ceiling', () => {
   let learner = { warmGapMs: null, coldGapMs: null, samples: 0 };
   learner = observePing(learner, { gapMs: 250000, usage: { inputTokens: '10', cacheReadTokens: '9999' } });
   assert.equal(learner.warmGapMs, 250000);
   assert.equal(learner.samples, 1);
 
   learner = observePing(learner, { gapMs: 400000, usage: { inputTokens: '9000' } });
-  assert.equal(learner.coldGapMs, 400000);
+  assert.equal(learner.coldGapMs, 360000, 'a Gemini sample can never exceed the 6-minute ceiling');
   assert.equal(learner.warmGapMs, 250000);
 
   learner = observePing(learner, { gapMs: 500000, usage: { inputTokens: '9000' } });
-  assert.equal(learner.coldGapMs, 400000, 'a colder sample never widens the warm bound');
+  assert.equal(learner.coldGapMs, 360000, 'a colder sample never widens the warm bound');
 
   assert.equal(learnerTtlMs(learner), 300000);
+});
+
+test('a partial system-prompt hit is not a warm sample', () => {
+  // Measured 2026-12-10: 15,322 of 307,596 tokens were a shared system prompt (4.7%).
+  const learner = observePing({ warmGapMs: null, coldGapMs: null, samples: 0 }, {
+    gapMs: 47262210,
+    usage: { inputTokens: '307596', cacheReadTokens: '15322' },
+    hitRateThreshold: 0.5,
+    maxTtlMs: 360000,
+  });
+  assert.equal(learner.warmGapMs, null, '4.7% must not become a warm bound');
+  assert.equal(learner.coldGapMs, 360000);
+});
+
+test('the model ceiling is 6 minutes for Gemini and 1 hour for explicit-cache models', () => {
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 360000);
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M427', 'Gemini 4 Carbon (High)'), 360000);
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M534', ''), 360000, 'unknown Gemini model is capped too');
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3600000);
+  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 360000);
+  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3060000, 'Claude keeps its long TTL');
 });
 
 test('planWarm turns a time budget into a cadence and an expiring point', () => {
