@@ -11,12 +11,12 @@
  */
 
 import { mergeConfig } from './config.mjs';
-import { formatQuota } from './quota.mjs';
+import { formatQuota, sanitizeQuotaGroups } from './quota.mjs';
 import { arm, disarm, getConversation, listConversations, saveState, setConfig } from './state.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '2.1.1';
+export const VERSION = '3.0.0';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -29,12 +29,47 @@ export const WRITABLE_CONFIG = new Set([
   'hitRateThreshold',
   'showCapsule',
   'enabled',
+  'heavyCompactMinTokens',
+  'heavyCompactIdleMinutes',
 ]);
 
 export const ACTIONS = new Set([
   'arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation',
-  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation',
+  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'template',
+  'compact-now', 'quota-groups',
 ]);
+
+/**
+ * The parts of the renderer's own SendUserCascadeMessage body that matter for cache identity.
+ * `items` is deliberately excluded — ember replaces it with its own tiny message.
+ * Metadata瞬态键: requestId, clientMessageId, invocationId, timestamp, createdAt
+ * 它们每次请求都不同，保留它们会导致模板不匹配缓存。
+ */
+export const TEMPLATE_KEYS = ['cascadeConfig', 'metadata', 'clientType'];
+export const METADATA_TRANSIENT_KEYS = ['requestId', 'clientMessageId', 'invocationId', 'timestamp', 'createdAt'];
+
+/** Keep only known keys and only when they are objects/strings. Never trust the page blindly. */
+export function sanitizeTemplate(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const clean = {};
+  for (const key of TEMPLATE_KEYS) {
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (key === 'clientType') {
+      if (typeof value === 'string' && value.length < 64) clean.clientType = value;
+      continue;
+    }
+    if (typeof value === 'object' && !Array.isArray(value)) {
+      if (key === 'metadata') {
+        clean[key] = Object.fromEntries(Object.entries(value).filter(([name]) => !METADATA_TRANSIENT_KEYS.includes(name)));
+      } else {
+        clean[key] = value;
+      }
+    }
+  }
+  if (!clean.cascadeConfig || typeof clean.cascadeConfig !== 'object') return null;
+  return clean;
+}
 
 /** path → the method it answers, so a wrong method is a 405 rather than a 404. */
 export const KNOWN_ROUTES = {
@@ -176,7 +211,7 @@ export function createApi(ctx = {}) {
  * Local implementations of the five UI actions. Kept here (not in the HTTP layer) so both the
  * panel and the capsule go through one code path, and so `ember hibernate` can reuse it.
  */
-export function createActions({ readState, readConfig, persist, now = () => Date.now(), log = () => {}, hibernate = null } = {}) {
+export function createActions({ readState, readConfig, persist, now = () => Date.now(), log = () => {}, hibernate = null, compact = null } = {}) {
   const config = () => (readConfig ? readConfig() : mergeConfig(readState().config, {}));
   return async function act(action, payload = {}) {
     const state = readState();
@@ -223,10 +258,30 @@ export function createActions({ readState, readConfig, persist, now = () => Date
       case 'hibernate':
         if (!record) return { ok: false, error: 'no active conversation' };
         if (!hibernate) return { ok: false, error: 'handoff writer not wired' };
-        await hibernate(cascadeId);
-        record.state = 'HIBERNATING';
+        await hibernate(cascadeId, state);
+        Object.assign(record, { state: 'HIBERNATING', nextPingAt: null, pendingQuotaCheck: null, manualWarm: false });
         persist(state);
         return { ok: true, hibernating: true };
+
+      case 'compact-now':
+        if (!state.conversations?.[cascadeId] || !compact) return { ok: false, error: '当前会话无法热压缩' };
+        return compact(cascadeId, state);
+
+      case 'quota-groups': {
+        const groups = sanitizeQuotaGroups(payload.groups);
+        if (!groups.length || !state.accountHash) return { ok: false, error: '额度数据不可用' };
+        const observedAt = payload.observedAt;
+        if (Number.isFinite(state.quotaAccountChangedAt)
+          && (!Number.isFinite(observedAt) || observedAt < state.quotaAccountChangedAt)) {
+          return { ok: false, error: '等待新账号额度' };
+        }
+        if (Number.isFinite(observedAt) && observedAt < (state.quotaGroups?.observedAt ?? 0)) {
+          return { ok: false, error: '额度样本已过期' };
+        }
+        state.quotaGroups = { accountHash: state.accountHash, updatedAt: now(), observedAt: observedAt ?? null, groups };
+        persist(state);
+        return { ok: true };
+      }
 
       case 'focus-conversation': {
         const target = typeof payload.cascadeId === 'string' ? payload.cascadeId.trim() : '';
@@ -280,6 +335,25 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         startWindow({ record, config: config(), learner: null, now: now() });
         persist(state);
         return { ok: true, cascadeId, manualWarm: true };
+      }
+
+      case 'template': {
+        // The page captured a real SendUserCascadeMessage body; replaying it keeps the prefix
+        // byte-identical (system prompt, tools, thinking tier).
+        const target = typeof payload.cascadeId === 'string' && payload.cascadeId ? payload.cascadeId : state.activeCascadeId;
+        if (!target) return { ok: false, error: '需要 cascadeId' };
+        if (payload.template === null) {
+          const record = state.conversations?.[target];
+          if (record) { record.requestTemplate = null; persist(state); }
+          return { ok: true, cascadeId: target, cleared: true };
+        }
+        const clean = sanitizeTemplate(payload.template ?? payload);
+        if (!clean) return { ok: false, error: '模板无效' };
+        const targetRecord = getConversation(state, target, now());
+        targetRecord.requestTemplate = clean;
+        if (clean.cascadeConfig) targetRecord.cascadeConfig = clean.cascadeConfig;
+        persist(state);
+        return { ok: true, cascadeId: target, keys: Object.keys(clean) };
       }
 
       default:

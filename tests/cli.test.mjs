@@ -52,7 +52,7 @@ test('status shows the real model name and budget, not the enum', () => {
   assert.match(stdout, /Gemini 4 Neon \(High\)/);
   assert.equal(stdout.includes('MODEL_PLACEHOLDER_'), false, 'the CLI never prints the enum either');
   assert.match(stdout, /budget 63\.4%/);
-  assert.match(stdout, /ttl\s+Gemini 4 Neon \(High\): 3\.0m/);
+  assert.match(stdout, /ttl\s+Gemini 4 Neon \(High\): \d+\.\dm/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

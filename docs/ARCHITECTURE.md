@@ -11,7 +11,7 @@ hooks/pre-invocation.mjs       ~100 lines: read state → inject once → print
 bin/ember.mjs                  CLI
 bin/probe-ls.mjs               live contract self-check
 src/*.mjs                      19 modules, pure logic separated from I/O
-tests/*.test.mjs               270 offline tests
+tests/*.test.mjs               301 offline tests
 ```
 
 Zero runtime dependencies. Every module is ESM and uses only `node:` builtins, so the plugin works
@@ -142,6 +142,35 @@ one — it is cheap to tick (`decide()` returns idle) but it must never take a s
 Each pool member gets its own `tickConversation()`: its own settle/refresh, its own model TTL, its own
 window, its own hot compaction. The tick then sleeps until the **soonest** conversation needs
 attention (`Math.min` over every result and the poll interval), never past it.
+
+## Cache identity: replay the renderer's own request
+
+A ping is only cheap when the request is *the same request* the renderer would have sent. The capsule
+wraps `window.fetch` (one URL, passive, 0 ms timer) and captures `{cascadeConfig, metadata,
+clientType}` from a real `SendUserCascadeMessage`; pings and compactions replay it and replace only
+`items`. `sanitizeTemplate()` keeps exactly those three keys, and `GetCascadeTrajectory(FULL)` is the
+secondary fallback for the planner config.
+
+## The implicit-cache cliff and the envelope learner
+
+Measured 2026-12-11: Neon High missed at gaps of 153 s and 216 s. Defaults are Carbon 110 s, Neon
+165 s, other Gemini 240 s; ceilings are 150 / 210 / 300 s and only explicit-cache Claude may reach
+1 h. `observePing` keeps an *effective* `ttlMs`: a miss pulls it to `gap × 0.78` (floor 60 s), a hit
+nudges it by at most 15 s.
+
+Before any ping, `sinceTouch = now − max(lastValidPingAt, settledAt, lastResponseAt)` is compared with
+`ttl × 1.1`. Physically dead cache → no ping, straight to `HIBERNATING` with `reason:
+cache_expired_idle`. Late cold pings are zero by construction.
+
+## Compaction timing
+
+```
+remaining ≤ pingInterval × 1.15  &&  sinceTouch < ttl × 0.95  →  compact (last_hot_slot)
+ctx ≥ heavyCompactMinTokens (320k) && user idle ≥ 6 min   &&  physically hot  →  compact (heavy_hot_compaction)
+```
+
+The old 60-second needle is gone, and a heavy 390K conversation no longer waits 45 minutes: it is
+squashed after six idle minutes while the cache is still warm, then hibernates with a breakpoint.
 
 ## Context is measured, not guessed
 

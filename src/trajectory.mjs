@@ -120,12 +120,40 @@ export function cascadeConfigFor(trajectory, { model = null } = {}) {
   return resolved ? { plannerConfig: { planModel: resolved } } : null;
 }
 
+/** The planner config that the renderer itself used, when a FULL trajectory exposes it. */
+export function plannerConfigFromTrajectory(trajectory) {
+  const generators = Array.isArray(trajectory?.generatorMetadata) ? trajectory.generatorMetadata : [];
+  for (let i = generators.length - 1; i >= 0; i -= 1) {
+    const chatModel = generators[i]?.chatModel ?? {};
+    const candidates = [chatModel.plannerConfig, chatModel.conversationConfig?.plannerConfig, generators[i]?.plannerConfig];
+    for (const candidate of candidates) {
+      if (candidate && typeof candidate === 'object' && candidate.planModel) return JSON.parse(JSON.stringify(candidate));
+    }
+  }
+  return null;
+}
+
 /** True when a step actually carries a user-supplied config (not our fallback shape). */
 export function hasUserConfig(steps) {
   return (steps ?? []).some((step) => {
     const config = step?.userInput?.userConfig;
     return Boolean(config && typeof config === 'object' && Object.keys(config).length);
   });
+}
+
+/**
+ * Is this the *real* planner config, or the 56-byte `{planModel}` stand-in?
+ *
+ * Measured 2026-12-11: our ping carried `{plannerConfig:{planModel}}` while the renderer's own turn
+ * carried a 5,147-character plannerConfig with `declarativeMixinConfig` (prompt sections) and
+ * `toolConfig`. The server keys its implicit cache on that prefix, so every ping was a different
+ * request: 155,224 input tokens, `cacheReadTokens: null`, 0% hit.
+ */
+export function isRichPlannerConfig(config) {
+  const planner = config?.plannerConfig;
+  if (!planner || typeof planner !== 'object') return false;
+  if (planner.toolConfig || planner.declarativeMixinConfig || planner.promptSectionCustomizationConfig) return true;
+  return Object.keys(planner).length > 1;
 }
 
 /** Context size the model saw last, straight from the generator metadata. */

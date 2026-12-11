@@ -12,6 +12,10 @@
  *
  * Sign convention, stated once so nobody flips it: a *large* positive marginal ratio means
  * the ping was expensive. `marginalRatio = (before - after) / before`.
+ *
+ * v3.0.0 fix: Do NOT trip marginal_cost when usage proves high cache hit rate AND low input.
+ * A ping with hitRate >= 0.8 AND inputTokens <= 15000 is clearly a cache-hit request that
+ * should not be penalized for quota delta caused by the user's own active conversation.
  */
 
 import { marginalRatio } from './quota.mjs';
@@ -44,6 +48,13 @@ export function cacheHitRate(usage) {
   return cached / total;
 }
 
+/** Is this ping clearly a cache-hit request that should not trigger marginal_cost? */
+export function isCacheHitPing(usage, hitRateThreshold = 0.5) {
+  const hitRate = cacheHitRate(usage);
+  const inputTokens = numeric(usage?.inputTokens);
+  return hitRate !== null && hitRate >= Math.max(0.8, hitRateThreshold) && inputTokens !== null && inputTokens <= 15000;
+}
+
 export function evaluateGuard({
   budgetPercent = null,
   minQuotaPercent = 25,
@@ -62,15 +73,17 @@ export function evaluateGuard({
     });
   }
 
+  // v3.0.0: Do NOT trip marginal_cost if usage proves this was a cache-hit request
+  // (high hit rate + low input = clearly a ping, not a new conversation start)
+  const hitRate = cacheHitRate(usage);
   const ratio = marginalRatio(beforeFraction, afterFraction);
-  if (ratio !== null && ratio > costPerPingThreshold) {
+  if (ratio !== null && ratio > costPerPingThreshold && !isCacheHitPing(usage, hitRateThreshold)) {
     checks.push({
       reason: TRIP.MARGINAL,
       detail: { marginalRatio: ratio, costPerPingThreshold, beforeFraction, afterFraction },
     });
   }
 
-  const hitRate = cacheHitRate(usage);
   if (hitRate !== null && hitRate < hitRateThreshold) {
     checks.push({
       reason: TRIP.HIT_RATE,

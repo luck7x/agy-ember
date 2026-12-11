@@ -110,6 +110,10 @@ export class LsClient {
     return this.rpc('GetUserStatus', {});
   }
 
+  getUserQuotaSummary() {
+    return this.rpc('RetrieveUserQuotaSummary', {});
+  }
+
   getAllCascadeTrajectories() {
     return this.rpc('GetAllCascadeTrajectories', {});
   }

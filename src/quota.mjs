@@ -1,7 +1,7 @@
 /**
  * GetUserStatus → the only numbers that decide whether we are allowed to spend.
  *
- * Measured shape (Antigravity 2.38.0, 38 KB response):
+ * Measured shape (Antigravity 2.39.0, 38 KB response):
  *   userStatus.planStatus.planInfo.{monthlyPromptCredits, monthlyFlowCredits}
  *   userStatus.planStatus.{availablePromptCredits, availableFlowCredits}
  *   userStatus.cascadeModelConfigData.clientModelConfigs[].{
@@ -9,6 +9,9 @@
  *
  * `remainingFraction` settles with a delay, so every sample is taken twice,
  * 25 s apart, and only accepted when both reads agree (see `sampleSettled`).
+ *
+ * GetUserStatus exposes one unlabelled fraction per model. The renderer's quota summary
+ * supplies the explicit 5h and weekly buckets, keyed by model family.
  */
 
 import crypto from 'node:crypto';
@@ -32,6 +35,8 @@ export function accountHashOf({ email = null, userId = null, name = null } = {})
   return crypto.createHash('sha256').update(`agy-ember:${seed}`).digest('hex').slice(0, 12);
 }
 
+const isWeekly = (bucket) => bucket.window === 'weekly' || /weekly|week|7d/i.test(bucket.bucketId);
+
 export function parseUserStatus(json) {
   const status = json?.userStatus ?? json ?? {};
   const plan = status.planStatus ?? {};
@@ -41,13 +46,17 @@ export function parseUserStatus(json) {
   const monthlyFlowCredits = toNumber(info.monthlyFlowCredits);
   const availableFlowCredits = toNumber(plan.availableFlowCredits);
 
-  const models = (status.cascadeModelConfigData?.clientModelConfigs ?? []).map((entry) => ({
-    label: entry.label ?? '',
-    model: normalizeModelId(entry.modelOrAlias?.model ?? entry.model),
-    modelId: entry.modelId ?? '',
-    remainingFraction: toNumber(entry.quotaInfo?.remainingFraction),
-    resetTime: entry.quotaInfo?.resetTime ?? null,
-  }));
+  const models = (status.cascadeModelConfigData?.clientModelConfigs ?? []).map((entry) => {
+    const rawFraction = toNumber(entry.quotaInfo?.remainingFraction);
+    return {
+      label: entry.label ?? '',
+      model: normalizeModelId(entry.modelOrAlias?.model ?? entry.model),
+      modelId: entry.modelId ?? '',
+      rawFraction,
+      resetTime: entry.quotaInfo?.resetTime ?? null,
+      ...quotaWindows(rawFraction),
+    };
+  });
 
   return {
     planName: info.planName ?? '',
@@ -84,6 +93,68 @@ export function modelQuota(parsed, model) {
   return byId ?? null;
 }
 
+function quotaWindows(raw, short = null, weekly = null) {
+  const fiveHourFraction = short?.remainingFraction ?? null;
+  const sevenDayFraction = weekly?.remainingFraction ?? null;
+  const fractions = [raw, fiveHourFraction, sevenDayFraction].filter(Number.isFinite);
+  return {
+    remainingFraction: fractions.length ? Math.min(...fractions) : null,
+    fiveHourFraction, sevenDayFraction,
+    fiveHourResetTime: short?.resetTimeMs ?? null,
+    sevenDayResetTime: weekly?.resetTimeMs ?? null,
+    fiveHourPercent: fiveHourFraction === null ? null : fiveHourFraction * 100,
+    sevenDayPercent: sevenDayFraction === null ? null : sevenDayFraction * 100,
+    limitingWindow: weekly && (!short || sevenDayFraction < fiveHourFraction) ? '7d' : short ? '5h' : null,
+  };
+}
+
+const thirdParty = /claude|gpt|openai|\b3p\b/i;
+
+/** Project untrusted page data onto known pool names and quota fields only. */
+export function sanitizeQuotaGroups(groups) {
+  if (!Array.isArray(groups)) return [];
+  return groups.slice(0, 16).flatMap((group) => {
+    if (!Array.isArray(group?.buckets)) return [];
+    const identity = `${group.displayName ?? ''} ${group.buckets.map((bucket) => bucket?.bucketId ?? '').join(' ')}`;
+    const pool = /argon/i.test(identity) ? 'argon' : thirdParty.test(identity) ? '3p' : /gemini/i.test(identity) ? 'gemini' : null;
+    if (!pool) return [];
+    const buckets = group.buckets.slice(0, 16).flatMap((bucket) => {
+      const remainingFraction = toNumber(bucket?.remainingFraction);
+      if (!bucket || bucket.disabled || remainingFraction === null || remainingFraction < 0 || remainingFraction > 1) return [];
+      return [{
+        bucketId: `${pool}-${isWeekly(bucket) ? 'weekly' : '5h'}`,
+        remainingFraction,
+        resetTimeMs: toNumber(bucket.resetTimeMs) ?? (Number.isFinite(Date.parse(bucket.resetTime)) ? Date.parse(bucket.resetTime) : null),
+      }];
+    });
+    return buckets.length ? [{ displayName: pool, buckets }] : [];
+  });
+}
+
+/** The caller checks that the group snapshot belongs to the current account. */
+export function mergeQuotaGroups(parsed, groups) {
+  if (!parsed) return parsed;
+  const pools = new Map();
+  for (const { displayName, buckets } of sanitizeQuotaGroups(groups)) {
+    const windows = pools.get(displayName) ?? {};
+    for (const bucket of buckets) {
+      const key = isWeekly(bucket) ? 'weekly' : 'short';
+      if (!windows[key] || bucket.remainingFraction < windows[key].remainingFraction) windows[key] = bucket;
+    }
+    pools.set(displayName, windows);
+  }
+  if (!pools.size) return parsed;
+  const models = (parsed.models ?? []).map((entry) => {
+    const identity = `${entry.label} ${entry.model} ${entry.modelId}`;
+    const pool = /argon/i.test(identity) && pools.has('argon') ? 'argon'
+      : thirdParty.test(identity) || /opus|sonnet|haiku/i.test(identity) ? '3p' : 'gemini';
+    const { short, weekly } = pools.get(pool) ?? {};
+    return { ...entry, ...quotaWindows(entry.rawFraction ?? entry.remainingFraction, short, weekly) };
+  });
+  const fallback = [...pools.values()].map(({ short, weekly }) => quotaWindows(null, short, weekly));
+  return { ...parsed, models, groupFallback: fallback };
+}
+
 /**
  * The share of budget that is left, as a percentage.
  *
@@ -101,9 +172,9 @@ export function budgetPercent(parsed, model = null) {
   const own = model ? modelQuota(parsed, model)?.remainingFraction : null;
   if (Number.isFinite(own)) return own * 100;
 
-  const fractions = (parsed.models ?? [])
+  const fractions = [...(parsed.models ?? []), ...(parsed.groupFallback ?? [])]
     .map((entry) => entry.remainingFraction)
-    .filter((value) => Number.isFinite(value));
+    .filter(Number.isFinite);
   if (fractions.length) return Math.min(...fractions) * 100;
 
   return parsed.promptPercent ?? parsed.flowPercent ?? null;
@@ -152,14 +223,14 @@ export async function sampleSettled(read, {
 }
 
 function defaultSleep(ms) {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** The model with the least budget left — used when the caller has no specific model. */
 export function worstModelQuota(parsed) {
-  const list = (parsed?.models ?? []).filter((entry) => Number.isFinite(entry.remainingFraction));
-  if (!list.length) return null;
-  return list.reduce((worst, entry) => (entry.remainingFraction < worst.remainingFraction ? entry : worst));
+  return (parsed?.models ?? []).reduce((worst, entry) => (
+    Number.isFinite(entry.remainingFraction) && (!worst || entry.remainingFraction < worst.remainingFraction) ? entry : worst
+  ), null);
 }
 
 export function formatQuota(parsed, model = null) {
@@ -167,6 +238,6 @@ export function formatQuota(parsed, model = null) {
   const entry = model ? modelQuota(parsed, model) : worstModelQuota(parsed);
   const percent = budgetPercent(parsed, model);
   if (!Number.isFinite(percent)) return 'quota: unknown';
-  const label = entry?.label || entry?.model;
+  const label = entry?.label;
   return `quota: ${percent.toFixed(1)}%${label ? ` (${label})` : ''}`;
 }

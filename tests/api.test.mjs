@@ -79,7 +79,7 @@ test('GET /api/health and /api/conversations', async () => {
   const box = sandbox();
   const health = JSON.parse((await box.handler({ method: 'GET', path: '/api/health' })).body);
   assert.equal(health.ok, true);
-  assert.match(health.version, /^2\.1\./);
+  assert.match(health.version, /^3\.0\./);
 
   const list = JSON.parse((await box.handler({ method: 'GET', path: '/api/conversations' })).body);
   assert.equal(list.conversations.length, 1);
@@ -121,6 +121,9 @@ test('every advertised action is reachable and safe', async () => {
   const needsId = new Set(['focus-conversation', 'view', 'pause-conversation', 'resume-conversation', 'warm-conversation']);
   for (const action of ACTIONS) {
     const box = sandbox();
+    const state = box.readState();
+    state.accountHash = 'test-account';
+    saveState(state, box.file);
     const handler = createApi({
       readState: box.readState,
       readConfig: () => normalizeConfig(box.readState().config),
@@ -131,12 +134,15 @@ test('every advertised action is reachable and safe', async () => {
         persist: (next) => saveState(next, box.file),
         now: () => NOW,
         hibernate: async () => {},
+        compact: async () => ({ ok: true }),
       }),
       panelHtml: renderPanelHtml,
       now: () => NOW,
     });
     const payload = { action };
     if (needsId.has(action)) payload.cascadeId = 'cid-1';
+    if (action === 'template') payload.template = { cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } } };
+    if (action === 'quota-groups') payload.groups = [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.4 }] }];
     const res = await handler({ method: 'POST', path: '/api/action', body: payload });
     assert.equal(res.status, 200, `action ${action} should succeed`);
     assert.equal(JSON.parse(res.body).ok, true, `action ${action}`);
@@ -257,12 +263,42 @@ test('unknown routes and methods are explicit', async () => {
   box.cleanup();
 });
 
-test('validatePatch whitelists the UI-writable keys', () => {
-  assert.equal(validatePatch({ targetWarmMinutes: 30 }).ok, true);
+test('validatePatch whitelists the UI-writable keys', () => {  assert.equal(validatePatch({ targetWarmMinutes: 30 }).ok, true);
   assert.equal(validatePatch({ targetWarmMinutes: 30, evil: true }).ok, false);
   assert.equal(validatePatch(null).ok, false);
   assert.equal(validatePatch([]).ok, false);
   for (const key of ['targetWarmMinutes', 'warmMinTokens', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'showCapsule']) {
     assert.equal(WRITABLE_CONFIG.has(key), true, key);
   }
+});
+
+test('a captured template is stored, and null clears it', async () => {
+  const box = sandbox();
+  const body = {
+    action: 'template',
+    cascadeId: 'cid-1',
+    template: {
+      cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', thinkingLevel: 'THINKING_LEVEL_HIGH' } },
+      metadata: { requestId: 'r1' },
+      clientType: 'CLIENT_TYPE_CHAT',
+      items: [{ text: 'not ours' }],
+    },
+  };
+  const posted = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body })).body);
+  assert.equal(posted.ok, true);
+  assert.deepEqual(posted.result.keys.sort(), ['cascadeConfig', 'clientType', 'metadata'], 'items are stripped');
+
+  const stored = loadState(box.file).conversations['cid-1'];
+  assert.equal(stored.requestTemplate.clientType, 'CLIENT_TYPE_CHAT');
+  assert.equal(stored.requestTemplate.items, undefined);
+  assert.equal(stored.cascadeConfig.plannerConfig.planModel, 'MODEL_PLACEHOLDER_M532');
+
+  const cleared = JSON.parse((await box.handler({ method: 'POST', path: '/api/action', body: { action: 'template', cascadeId: 'cid-1', template: null } })).body);
+  assert.equal(cleared.result.cleared, true);
+  assert.equal(loadState(box.file).conversations['cid-1'].requestTemplate, null);
+
+  const bad = await box.handler({ method: 'POST', path: '/api/action', body: { action: 'template', cascadeId: 'cid-1', template: { metadata: {} } } });
+  assert.equal(bad.status, 400);
+  assert.equal(JSON.parse(bad.body).result.error, '模板无效');
+  box.cleanup();
 });

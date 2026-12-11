@@ -163,6 +163,8 @@ function pickConfig(config = {}) {
     warmMinTokens: config.warmMinTokens,
     hotCompactEnabled: config.hotCompactEnabled,
     hotCompactMinTokens: config.hotCompactMinTokens,
+    heavyCompactMinTokens: config.heavyCompactMinTokens,
+    heavyCompactIdleMinutes: config.heavyCompactIdleMinutes,
     maxConcurrentSessions: config.maxConcurrentSessions,
     minQuotaPercent: config.minQuotaPercent,
     costPerPingThreshold: config.costPerPingThreshold,
@@ -184,6 +186,12 @@ function toNumber(value) {
   return Number.isFinite(num) ? num : null;
 }
 
+function parseClock(value) {
+  if (value === null || value === undefined) return null;
+  const parsed = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 export function summarizeAudit(event) {
   if (!event) return '';
   switch (event.type) {
@@ -193,7 +201,9 @@ export function summarizeAudit(event) {
       return `命中 ${formatPercent(event.hitRate, { asFraction: true })} · 缓存 ${formatTokens(cached)} / 新增 ${formatTokens(fresh)}`;
     }
     case 'trip':
-      return `剩余额度 ${Number.isFinite(event.quotaPercent) ? `${event.quotaPercent.toFixed(1)}%` : '—'} 低于保护线`;
+      return event.reason === 'budget_floor'
+        ? `剩余额度 ${Number.isFinite(event.quotaPercent) ? `${event.quotaPercent.toFixed(1)}%` : '—'} 低于保护线`
+        : TRIP_REASON_TEXT[event.reason] ?? '已触发保护';
     case 'compact':
       return event.ok ? `已压缩 · ${event.handoffFiles ?? 0} 个文件锚点` : `压缩失败：${TRIP_REASON_TEXT[event.reason] ?? '未知原因'}`;
     case 'hibernate':
@@ -292,7 +302,10 @@ export function capsuleOf({ status, armed, enabled, view, pool, config }) {
   if (enabled === false) return { text: '保活已关', tone: 'off', badge: null };
   if (armed === false) return { text: '保活已关', tone: 'off', badge: null };
   if (status === UI_STATUS.TRIPPED) {
-    return { text: `已暂停 · 额度 ${view?.budgetText ?? '—'}`, tone: 'tripped', badge: null };
+    const reason = view?.tripReason === 'budget_floor'
+      ? `额度 ${view.budgetText ?? '—'}`
+      : TRIP_REASON_TEXT[view?.tripReason] ?? '已触发保护';
+    return { text: `已暂停 · ${reason}`, tone: 'tripped', badge: null };
   }
   if (!view) return { text: '暂无会话', tone: 'idle', badge: null };
 
@@ -323,9 +336,14 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   const record = viewId ? state.conversations?.[viewId] ?? null : null;
   const status = deriveStatus({ config, armed, record });
 
-  const modelBudget = quota ? budgetPercent(quota, record?.model) : null;
-  const budget = Number.isFinite(record?.budgetPercent) ? record.budgetPercent : modelBudget;
-  const label = record?.modelLabel ?? (quota ? modelQuota(quota, record?.model)?.label ?? null : null);
+  const currentModelQuota = modelQuota(quota, record?.model);
+  const modelBudget = budgetPercent(quota, record?.model);
+  const budget = Number.isFinite(modelBudget) ? modelBudget : record?.budgetPercent;
+  const label = currentModelQuota?.label ?? record?.modelLabel ?? null;
+  const budgetText = formatPercent(budget);
+  const { fiveHourFraction, sevenDayFraction } = currentModelQuota ?? {};
+  const quotaDetail = Number.isFinite(fiveHourFraction) && Number.isFinite(sevenDayFraction)
+    ? ` (5h ${formatPercent(fiveHourFraction, { asFraction: true })} · 7天 ${formatPercent(sevenDayFraction, { asFraction: true })})` : '';
   // Which hit rate is worth showing: the ping inside *this* window if there is one, otherwise the
   // user's own latest turn. A 0% from yesterday's cold ping must never describe today's conversation.
   const settledAt = Date.parse(record?.settledAt ?? '');
@@ -341,12 +359,32 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
 
   const contextTokens = record?.contextTokens ?? null;
   const aboveGate = Number.isFinite(contextTokens) ? contextTokens >= config.warmMinTokens : false;
-  const warming = Boolean(record) && record.paused !== true && record.state !== 'HIBERNATING'
-    && record.state !== 'TRIPPED' && (aboveGate || record.manualWarm === true);
 
   const warmth = warmthOf({ record, state, config, now });
   const remainingMs = record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : null;
-  const nextPingMs = record ? Math.max(0, (Date.parse(record.nextPingAt ?? '') || now) - now) : null;
+  const pingAt = parseClock(record?.nextPingAt);
+  const nextPingMs = pingAt === null ? null : Math.max(0, pingAt - now);
+
+  // Physical heat: the cache is warm only if the server was touched within its TTL (or the agent is
+  // running right now). A 99% hit from four hours ago must never light the card up.
+  const ttlMs = Number.isFinite(record?.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+  const touchMs = Math.max(
+    parseClock(record?.lastValidPingAt) ?? 0,
+    parseClock(record?.settledAt) ?? 0,
+    parseClock(record?.lastResponseAt) ?? 0,
+  );
+  const sinceTouchMs = touchMs > 0 ? Math.max(0, now - touchMs) : null;
+  const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
+  const physicallyHot = record?.awaitingAccountWarm !== true
+    && (running || (record?.compactedRecently !== true && sinceTouchMs !== null && sinceTouchMs < ttlMs));
+
+  // "Warming" is a physical claim: it needs an open window, an armed record and no pending warm-up.
+  const warming = Boolean(record)
+    && record.paused !== true
+    && record.awaitingAccountWarm !== true
+    && (record.state === 'WARM' || record.state === 'PREHEAT_COMPACT')
+    && Number.isFinite(remainingMs) && remainingMs > 0
+    && (aboveGate || record.manualWarm === true);
 
   const pool = poolOf(state, config, now, viewId);
 
@@ -357,8 +395,8 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       model: modelTextOf({ label, model: record.model }),
       modelLabel: label ? modelTextOf({ label }) : modelTextOf({ model: record.model }),
       modelShort: modelShortOf(label ?? modelTextOf({ model: record.model })),
-      modelText: `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · 额度 ${Number.isFinite(budget) ? formatPercent(budget) : '—'}`,
-      budgetText: Number.isFinite(budget) ? formatPercent(budget) : '—',
+      modelText: `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · 额度 ${budgetText}${quotaDetail}`,
+      budgetText,
       contextTokens,
       contextText: formatTokens(contextTokens),
       contextLabel: record.status === 'CASCADE_RUN_STATUS_RUNNING' && aboveGate
@@ -371,26 +409,36 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       compactedRecently: record.compactedRecently === true,
       contextSource: record.contextSource ?? null,
       warming,
+      nextPingMs,
+      canHotCompact: Boolean(armed && enabled && warming && physicallyHot && !running
+        && record.state !== 'PREHEAT_COMPACT' && !record.compactAt && config.hotCompactEnabled
+        && Number.isFinite(contextTokens) && contextTokens >= config.hotCompactMinTokens
+        && !(Number.isFinite(budget) && budget < config.minQuotaPercent)),
       paused: record.paused === true,
       manualWarm: record.manualWarm === true,
       state: record.state ?? null,
       hitRate,
       hitSource,
-      hitText: hitRate === null ? '—' : formatPercent(hitRate, { asFraction: true }),
-      // The big number on the cache card: short, never truncated.
-      cacheText: hitSource
-        ? `${formatPercent(hitRate, { asFraction: true })} 命中`
-        : (record.status === 'CASCADE_RUN_STATUS_RUNNING'
-          ? '实时刷热'
-          : (warmth.warm ? `余温 ${warmth.text}` : '已冷却')),
+      hitText: physicallyHot && hitRate !== null ? formatPercent(hitRate, { asFraction: true }) : '—',
+      // The big number on the cache card: short, never truncated, and only "hot" when the cache is
+      // *physically* warm right now.
+      cacheText: physicallyHot
+        ? (hitSource && Number.isFinite(hitRate) ? `${formatPercent(hitRate, { asFraction: true })} 命中` : '实时刷热')
+        : '已冷却',
       // The countdown lives in the sub-line, where there is room for it.
-      cacheSub: warming
-        ? `${formatCountdown(nextPingMs)} 后续命`
-        : (warmth.warm ? `${warmth.text} 后过期` : ''),
+      cacheSub: physicallyHot
+        ? (warming && nextPingMs !== null && nextPingMs > 0
+          ? `${formatCountdown(nextPingMs)} 后续命`
+          : (Number.isFinite(warmth.ms) && warmth.ms > 0 ? `${warmth.text} 后过期` : ''))
+        : (Number.isFinite(hitRate) && hitRate !== null
+          ? `上次命中 ${formatPercent(hitRate, { asFraction: true })}`
+          : (record.awaitingAccountWarm === true ? '待发言预热' : '')),
       warmthMs: warmth.ms,
       warmthText: warmth.text,
-      warmthWarm: warmth.warm,
-      cacheTone: (hitSource && Number.isFinite(hitRate) ? hitRate >= 0.5 : warmth.warm) ? 'hot' : 'cold',
+      warmthWarm: physicallyHot,
+      physicallyHot,
+      sinceTouchMs,
+      cacheTone: physicallyHot ? 'hot' : 'cold',
       remainingMs,
       remainingText: warming ? formatCountdown(remainingMs) : '无需保活',
       warmText: warming ? `${formatCountdown(remainingMs)} / ${config.targetWarmMinutes}分` : '无需保活',

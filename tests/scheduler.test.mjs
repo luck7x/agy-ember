@@ -64,42 +64,48 @@ test('a closed window hibernates and never compacts on a cold cache', () => {
   assert.equal(decision.reason, 'window_closed');
 });
 
-test('the last stretch compacts while the cache is still hot', () => {
+test('the last hot slot compacts while the cache is still warm', () => {
   const decision = decide({
-    record: record({ contextTokens: 200000, expiringAt: new Date(NOW - 1).toISOString() }),
+    record: record({ contextTokens: 200000, windowEndsAt: new Date(NOW + 60000).toISOString(), lastValidPingAt: new Date(NOW - 30000).toISOString() }),
     config,
     nowMs: NOW,
   });
   assert.equal(decision.action, 'compact');
-  assert.equal(decision.reason, 'window_expiring_hot');
+  assert.equal(decision.reason, 'last_hot_slot');
 });
 
-test('the same window hibernates when compaction is off', () => {
-  const decision = decide({
-    record: record({ expiringAt: new Date(NOW - 1).toISOString() }),
+test('with compaction off the same slot keeps pinging until the window closes', () => {
+  const slot = decide({
+    record: record({ windowEndsAt: new Date(NOW + 60000).toISOString() }),
     config: { ...config, hotCompactEnabled: false },
     nowMs: NOW,
   });
-  assert.equal(decision.action, 'hibernate');
+  assert.equal(slot.action, 'ping', 'no compaction means keep warming to the end');
+  const closed = decide({
+    record: record({ windowEndsAt: new Date(NOW - 1).toISOString() }),
+    config: { ...config, hotCompactEnabled: false },
+    nowMs: NOW,
+  });
+  assert.equal(closed.action, 'hibernate');
+  assert.equal(closed.action, 'hibernate');
 });
 
 test('a context below the compaction threshold is not compacted', () => {
   const decision = decide({
-    record: record({ contextTokens: 150000, expiringAt: new Date(NOW - 1).toISOString() }),
+    record: record({ contextTokens: 150000, windowEndsAt: new Date(NOW + 60000).toISOString() }),
     config,
     nowMs: NOW,
   });
-  assert.equal(decision.action, 'hibernate');
-  assert.equal(decision.reason, 'window_expiring');
+  assert.equal(decision.action, 'ping', 'too small to be worth a compaction');
 });
 
 test('compaction happens at most once per window', () => {
   const decision = decide({
-    record: record({ expiringAt: new Date(NOW - 1).toISOString(), compactAt: new Date(NOW - 300000).toISOString() }),
+    record: record({ windowEndsAt: new Date(NOW + 60000).toISOString(), compactAt: new Date(NOW - 300000).toISOString() }),
     config,
     nowMs: NOW,
   });
-  assert.equal(decision.action, 'hibernate');
+  assert.equal(decision.action, 'ping', 'already compacted in this window');
 });
 
 test('the cadence is time-first: not due means wait, due means ping', () => {
@@ -179,14 +185,14 @@ test('a cache_miss trip clears itself when the user speaks again', () => {
 test('startWindow starts the clock from now and uses the per-model TTL', () => {
   const neon = { cascadeId: 'a', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: neon, config, learner: null, now: NOW });
-  assert.equal(neon.ttlMs, 204000, 'neon starts from its own default, not the generic 300 s');
-  assert.equal(neon.pingIntervalMs, Math.round(204000 * 0.85));
+  assert.equal(neon.ttlMs, 165000, 'neon starts from its own default (2.75 min)');
+  assert.equal(neon.pingIntervalMs, Math.round(165000 * 0.85));
   assert.equal(neon.windowEndsAt, new Date(NOW + 45 * 60000).toISOString());
-  assert.equal(neon.nextPingAt, new Date(NOW + Math.round(204000 * 0.85)).toISOString());
+  assert.equal(neon.nextPingAt, new Date(NOW + Math.round(165000 * 0.85)).toISOString());
 
   const carbon = { cascadeId: 'b', model: 'carbon-1.0' };
   startWindow({ record: carbon, config, learner: null, now: NOW });
-  assert.equal(carbon.ttlMs, 120000);
+  assert.equal(carbon.ttlMs, 110000);
 
   const unknown = { cascadeId: 'c', model: 'MODEL_PLACEHOLDER_M427' };
   startWindow({ record: unknown, config, learner: null, now: NOW });
@@ -194,12 +200,12 @@ test('startWindow starts the clock from now and uses the per-model TTL', () => {
 
   const learned = { cascadeId: 'd', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: learned, config, learner: { warmGapMs: 300000, coldGapMs: 600000, samples: 4 }, now: NOW });
-  assert.equal(learned.ttlMs, 360000, 'a measured bucket wins, but a Gemini model is capped at 6 minutes');
+  assert.equal(learned.ttlMs, 210000, 'a measured bucket wins, but Neon is capped at 3.5 minutes');
 
   const polluted = { cascadeId: 'e', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: polluted, config, learner: { warmGapMs: 47262210, coldGapMs: null, samples: 5 }, now: NOW });
-  assert.equal(polluted.ttlMs, 360000, 'the 13-hour polluted sample can never produce a 51-minute interval');
-  assert.equal(polluted.pingIntervalMs, Math.round(360000 * 0.85));
+  assert.equal(polluted.ttlMs, 210000, 'the polluted sample can never produce a huge interval');
+  assert.equal(polluted.pingIntervalMs, Math.round(210000 * 0.85));
 });
 
 test('recordPingObservation keeps each model in its own bucket', () => {
@@ -543,7 +549,7 @@ test('settle resolves the human model label, its real budget and a label-based T
   assert.equal(result.reason, 'settled');
   assert.equal(record.model, 'MODEL_PLACEHOLDER_M535');
   assert.equal(record.modelLabel, 'Gemini 4 Neon (XHigh)', 'the enum is mapped to the readable label');
-  assert.equal(record.ttlMs, 204000, 'Neon starts at 204 s because the label says Neon');
+  assert.equal(record.ttlMs, 165000, 'Neon starts at 165 s because the label says Neon');
   assert.ok(Math.abs(record.budgetPercent - 81.23456) < 1e-9, 'budget comes from this model, not the legacy 1%');
   assert.equal(record.generatorCount, 2);
 });
@@ -551,11 +557,11 @@ test('settle resolves the human model label, its real budget and a label-based T
 test('a Carbon label wins over the enum when seeding the TTL', () => {
   const record = { cascadeId: 'cid-carbon', model: 'MODEL_PLACEHOLDER_M532', modelLabel: 'Gemini 4 Carbon (High)' };
   startWindow({ record, config, learner: null, now: NOW });
-  assert.equal(record.ttlMs, 120000);
-  assert.equal(record.pingIntervalMs, Math.round(120000 * 0.85));
+  assert.equal(record.ttlMs, 110000);
+  assert.equal(record.pingIntervalMs, Math.round(110000 * 0.85));
 });
 
-test('a marginal_cost trip survives a new user turn and a settle', async () => {
+test('a user turn clears the old marginal-cost trip and pending quota sample', async () => {
   const state = defaultState(NOW);
   arm(state, NOW);
   const record = getConversation(state, 'cid-1', NOW);
@@ -568,6 +574,7 @@ test('a marginal_cost trip survives a new user turn and a settle', async () => {
     cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
     state: SCHEDULER_STATE.TRIPPED,
     tripReason: 'marginal_cost',
+    pendingQuotaCheck: { beforeFraction: 0.43 },
     activityPending: false,
     windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
     expiringAt: new Date(NOW + 19 * 60000).toISOString(),
@@ -582,17 +589,14 @@ test('a marginal_cost trip survives a new user turn and a settle', async () => {
 
   const returned = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
   assert.equal(returned.reason, 'user_returned');
-  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'an expensive ping stays sticky');
-  assert.equal(record.tripReason, 'marginal_cost');
+  assert.equal(record.state, SCHEDULER_STATE.ACTIVE);
+  assert.equal(record.tripReason, null);
+  assert.equal(record.pendingQuotaCheck, null);
 
   const settled = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
   assert.equal(settled.reason, 'settled');
-  assert.equal(record.state, SCHEDULER_STATE.TRIPPED, 'settling does not clear it either');
-  assert.equal(record.tripReason, 'marginal_cost');
-
-  const afterwards = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
-  assert.equal(afterwards.action, 'idle');
-  assert.match(afterwards.reason, /tripped:marginal_cost/);
+  assert.equal(record.state, SCHEDULER_STATE.WARM);
+  assert.equal(record.tripReason, null);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -675,8 +679,8 @@ test('refreshConversation rebuilds the config when the model actually changed', 
 
 test('the first ping measures against the newest cache touch, not a fake 300 s gap', () => {
   assert.equal(pingAnchorGapMs({ lastPingAt: null, settledAt: new Date(NOW - 45000).toISOString(), lastSeenAt: new Date(NOW - 900000).toISOString() }, NOW), 45000);
-  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 120000).toISOString(), settledAt: new Date(NOW - 45000).toISOString() }, NOW), 45000, 'the newest touch wins over the older ping');
-  assert.equal(pingAnchorGapMs({ lastPingAt: new Date(NOW - 30000).toISOString(), settledAt: new Date(NOW - 120000).toISOString() }, NOW), 30000);
+  assert.equal(pingAnchorGapMs({ lastValidPingAt: new Date(NOW - 120000).toISOString(), settledAt: new Date(NOW - 45000).toISOString() }, NOW), 45000, 'the newest touch wins over the older ping');
+  assert.equal(pingAnchorGapMs({ lastValidPingAt: new Date(NOW - 30000).toISOString(), settledAt: new Date(NOW - 120000).toISOString() }, NOW), 30000, 'a valid ping counts as a touch');
   assert.equal(pingAnchorGapMs({}, NOW), 0);
 });
 
@@ -698,8 +702,8 @@ test('a cold miss can never raise a model TTL above its default', () => {
     config,
     label: 'Gemini 4 Carbon (High)',
   });
-  assert.equal(observation.ttlMs, 120000, 'Carbon default is 2.0m; a 300 s miss must not inflate it');
-  assert.ok(observation.ttlMs <= 120000);
+  assert.equal(observation.ttlMs, 110000, 'Carbon default is 1.8m; a 300 s miss must not inflate it');
+  assert.ok(observation.ttlMs <= 110000);
 });
 
 test('a warm hit may still raise the estimate above the default', () => {
@@ -710,7 +714,7 @@ test('a warm hit may still raise the estimate above the default', () => {
     config,
     label: 'Gemini 4 Carbon (High)',
   });
-  assert.ok(observation.ttlMs >= 120000);
+  assert.ok(observation.ttlMs >= 110000);
 });
 
 test('an account switch clears the invalid trips and waits for the user to warm up', async () => {
@@ -1108,7 +1112,7 @@ test('attaching a recently active conversation anchors the window on that activi
   assert.equal(record.windowEndsAt, new Date(NOW - 10 * 60000 + 45 * 60000).toISOString(), 'window starts at the real activity');
   // The first ping is due one interval after that activity, so a 10-minute-old conversation is
   // already due — which is exactly right: its cache has most likely expired.
-  assert.equal(record.nextPingAt, new Date(NOW - 10 * 60000 + 255000).toISOString());
+  assert.equal(record.nextPingAt, new Date(NOW - 10 * 60000 + 204000).toISOString());
 });
 
 test('the tick sleeps until the soonest conversation, not the first one', async () => {

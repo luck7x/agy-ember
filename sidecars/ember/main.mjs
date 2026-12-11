@@ -57,7 +57,7 @@ async function runOnce() {
   const [
     { connect },
     stateModule,
-    { runDaemon },
+    { runDaemon, tick, runCompact, writeHandoff, refreshConversation, readQuota, reconcileAccount, quotaWithGroups },
     { mergeConfig, DEFAULTS, configFromEnv },
     { lockPath },
     apiModule,
@@ -66,7 +66,7 @@ async function runOnce() {
     uiStateModule,
     auditModule,
     panelModule,
-    { writeHandoff },
+    { listSummaries, isRunning },
   ] = await Promise.all([
     src('ls.mjs'),
     src('state.mjs'),
@@ -79,7 +79,7 @@ async function runOnce() {
     src('ui-state.mjs'),
     src('audit.mjs'),
     src('panel.mjs'),
-    src('scheduler.mjs'),
+    src('trajectory.mjs'),
   ]);
 
   const ls = connect();
@@ -90,22 +90,77 @@ async function runOnce() {
   const persist = (state) => stateModule.saveState(state);
   const log = (level, message, extra) => write(`${level} ${message}${extra ? ` ${safe(extra)}` : ''}`);
 
-  const hibernate = async (cascadeId) => {
-    const state = readState();
-    await writeHandoff({ ls, state, cascadeId, config: readConfig(), now: Date.now(), reason: 'manual' });
-    stateModule.saveState(state);
+  // API actions and scheduler writes share one queue, so an awaited LS call cannot save a stale
+  // copy over an account switch, a new quota snapshot, or a user action.
+  let writes = Promise.resolve();
+  const serialize = (fn) => {
+    const next = writes.then(fn);
+    writes = next.catch(() => {});
+    return next;
+  };
+  let rawQuota = null;
+  let latestQuota = null;
+  let sampledAt = 0;
+  let sampling;
+  const currentQuota = (state = readState()) => {
+    latestQuota = quotaWithGroups(rawQuota, state);
+    return latestQuota;
+  };
+  const refreshQuota = (maxAge = 2000) => {
+    if (sampling) return sampling;
+    if (Date.now() - sampledAt < maxAge) return Promise.resolve();
+    sampling = readQuota(ls).then(async (quota) => {
+      sampledAt = Date.now();
+      if (!quota) return;
+      rawQuota = quota;
+      currentQuota();
+      if (quota.accountHash && quota.accountHash !== readState().accountHash) {
+        await serialize(() => {
+          const state = readState();
+          if (reconcileAccount({ state, quota, log })) persist(state);
+          currentQuota(state);
+        });
+      }
+    }).finally(() => { sampling = null; });
+    return sampling;
   };
 
-  const act = apiModule.createActions({ readState, readConfig, persist, hibernate, log });
-  const handler = apiModule.createApi({
+  const hibernate = (cascadeId, state) => writeHandoff({ ls, state, cascadeId, config: readConfig(), reason: 'manual' });
+  const compact = async (cascadeId, state) => {
+    const config = readConfig();
+    const record = state.conversations[cascadeId];
+    const blocked = { ok: false, error: '缓存已冷却、会话有新活动或额度不足，请改用休眠存断点' };
+    const eligible = (quota) => uiStateModule.buildUiState({
+      state: { ...state, viewCascadeId: cascadeId }, config, quota,
+    }).view?.canHotCompact;
+    if (!eligible(currentQuota(state))) return blocked;
+    const summary = listSummaries(await ls.getAllCascadeTrajectories()).find((entry) => entry.cascadeId === cascadeId);
+    const quota = await readQuota(ls);
+    if (reconcileAccount({ state, quota, log })) persist(state);
+    if (!summary || isRunning(summary.status) || summary.stepCount !== record.stepCount
+      || !quota || !eligible(quotaWithGroups(quota, state))) return blocked;
+    const result = await runCompact({ ls, state, record, config, log });
+    persist(state);
+    return result.ok ? result : { ...result, error: '热压缩未成功，已停止保活' };
+  };
+
+  const act = apiModule.createActions({ readState, readConfig, persist, hibernate, compact, log });
+  const api = apiModule.createApi({
     readState,
     readConfig,
+    readQuota: () => currentQuota(),
     readAudit: (limit) => auditModule.readAuditTail(undefined, limit),
     persist,
     act,
     panelHtml: panelModule.renderPanelHtml,
   });
 
+  const handler = async (request) => {
+    if (request.method !== 'POST') return api(request);
+    await refreshQuota();
+    return serialize(() => api(request));
+  };
+  await refreshQuota();
   const ui = await uiModule.startUiServer({ handler, log });
 
   const injector = new CapsuleInjector({
@@ -113,10 +168,17 @@ async function runOnce() {
     getUiState: () => uiStateModule.buildUiState({
       state: readState(),
       config: readConfig(),
+      quota: currentQuota(),
       audit: auditModule.readAuditTail(undefined, 5),
       now: Date.now(),
     }),
     onRequest: async (method, payload = {}) => {
+      if (['view', 'action', 'config', 'quota-groups'].includes(method)) await refreshQuota();
+      return serialize(() => handleRequest(method, payload));
+    },
+  });
+
+  async function handleRequest(method, payload) {
       if (method === 'view') {
         // The window switched conversations (or panes): show *that* one, remember every visible pane,
         // and measure it right away so the capsule's K number is never stale.
@@ -136,7 +198,6 @@ async function runOnce() {
         }
         const record = stateModule.getConversation(state, cascadeId, Date.now());
         try {
-          const { refreshConversation } = await src('scheduler.mjs');
           await refreshConversation({ ls, record, now: Date.now() });
         } catch (error) {
           write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);
@@ -155,13 +216,19 @@ async function runOnce() {
         return { ok: true, applied: checked.patch };
       }
       if (method === 'action') return act(payload.action, payload);
+      if (method === 'template') return act('template', payload);
+      if (method === 'quota-groups') {
+        await act(method, payload);
+        currentQuota();
+        return { ok: true }; // stale/passive telemetry must not surface as a user-action error
+      }
       return { ok: false, error: `unknown method: ${method}` };
-    },
-  });
+  }
   await injector.start();
   const injection = injector.status();
   write(`capsule injector ${injection.running ? 'running' : 'idle'} (${injection.targets.length} target(s))`);
 
+  const quotaTimer = setInterval(() => refreshQuota(0).catch(() => {}), 5000);
   try {
     return await runDaemon({
       ls,
@@ -169,9 +236,11 @@ async function runOnce() {
       config: readConfig(),
       lockFile: lockPath(),
       shouldStop: () => stopping,
+      runTick: (options) => serialize(() => tick({ ...options, config: readConfig() })),
       log,
     });
   } finally {
+    clearInterval(quotaTimer);
     injector.stop();
     await ui.close();
   }

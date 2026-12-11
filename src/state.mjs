@@ -10,10 +10,10 @@
  */
 
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
-import { maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
+import { defaultTtlForModel, maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 4;
+export const STATE_VERSION = 6;
 
 function parseTime(value) {
   if (value === null || value === undefined) return null;
@@ -34,6 +34,7 @@ export function defaultState(now = Date.now()) {
     armed: false,
     armedAt: null,
     accountHash: null,
+    quotaGroups: null,
     viewCascadeId: null,
     config: normalizeConfig(DEFAULTS),
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
@@ -64,31 +65,56 @@ export function normalizeState(raw, now = Date.now()) {
   if ((raw.version ?? 1) < 3 && [1, 3].includes(state.config.maxConcurrentSessions)) {
     state.config.maxConcurrentSessions = base.config.maxConcurrentSessions;
   }
+  // Pre-v2 state had a single global learner. Keep reading it as a fallback bucket
+  // instead of throwing the observations away.
   if (raw.learner && typeof raw.learner === 'object') {
     state.learner = { ...EMPTY_LEARNER, ...raw.learner };
   }
 
-  // v4: measured on 2026-12-10 — a 4.7%-hit cold ping (15,322 of 307,596 tokens were shared system
-  // prompt) was recorded as warm and pushed Neon (High) to a 51-minute interval, longer than the whole
-  // budget window, so it never pinged again. Clamp every bucket to what the model can physically do
-  // and recompute the windows that inherited the damage.
-  if ((raw.version ?? 1) < 4) {
+  // v5: measured 2026-12-11 — the implicit cache dies between 153 s and 216 s (audit lines 469/483),
+  // so the 360 s buckets from v4 are too aggressive; and conversations whose window closed hours ago
+  // were still sitting in WARM (the "保活中 / 00:00" zombie).
+  if ((raw.version ?? 1) < 5) {
     for (const [key, bucket] of Object.entries(state.learners ?? {})) {
       if (!bucket || typeof bucket !== 'object') continue;
-      const max = maxTtlForModel(key, bucket.label ?? '');
+      const label = bucket.label ?? '';
+      const max = maxTtlForModel(key, label);
+      const seed = defaultTtlForModel(key, state.config?.ttlFallbackMs ?? 240000, label);
+      bucket.ttlMs = Math.min(Math.max(Number.isFinite(bucket.ttlMs) ? bucket.ttlMs : seed, 60000), max);
       if (Number.isFinite(bucket.warmGapMs)) bucket.warmGapMs = Math.min(bucket.warmGapMs, max);
       if (Number.isFinite(bucket.coldGapMs)) bucket.coldGapMs = Math.min(bucket.coldGapMs, max);
+      if (bucket.warmGapMs !== null && bucket.warmGapMs !== undefined && bucket.warmGapMs > max) bucket.warmGapMs = max;
     }
     const ratio = state.config?.pingIntervalRatio ?? 0.85;
-    const fallbackTtl = state.config?.ttlFallbackMs ?? 300000;
+    const fallbackTtl = state.config?.ttlFallbackMs ?? 240000;
     for (const record of Object.values(state.conversations ?? {})) {
-      if (!record || record.state !== 'WARM') continue;
+      if (!record || typeof record !== 'object') continue;
+      const windowEnd = parseTime(record.windowEndsAt);
+      const expired = windowEnd !== null && windowEnd <= now;
       const bucket = state.learners?.[modelKey(record.model)] ?? null;
       const ttl = resolveTtlMs(bucket, record.model, fallbackTtl, record.modelLabel ?? '');
       record.ttlMs = ttl;
       record.pingIntervalMs = pingIntervalMs(ttl, ratio);
-      const anchor = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0) || now;
-      record.nextPingAt = new Date(anchor + record.pingIntervalMs).toISOString();
+      if (record.state === 'WARM' && expired) {
+        // A zombie: the window closed long ago but it was still marked warm.
+        record.state = 'HIBERNATING';
+        record.nextPingAt = null;
+        continue;
+      }
+      if (record.state === 'WARM') {
+        const anchor = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0) || now;
+        record.nextPingAt = new Date(anchor + record.pingIntervalMs).toISOString();
+      }
+    }
+  }
+  if ((raw.version ?? 1) < 6) {
+    for (const record of Object.values(state.conversations)) {
+      if (!record || typeof record !== 'object') continue;
+      record.pendingQuotaCheck = null;
+      if (record.state !== 'TRIPPED' || record.tripReason !== 'marginal_cost') continue;
+      record.state = (parseTime(record.windowEndsAt) ?? 0) > now ? 'WARM' : 'HIBERNATING';
+      record.tripReason = null;
+      if (record.state === 'HIBERNATING') record.nextPingAt = null;
     }
   }
   return state;
@@ -148,8 +174,12 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     nextPingAt: null,
     pings: 0,
     lastPingAt: null,
+    lastValidPingAt: null,
     lastHitRate: null,
     turnHitRate: null,
+    lastTouchAt: null,
+    pendingQuotaCheck: null,
+    requestTemplate: null,
     lastGapMs: null,
     state: 'ACTIVE',
     tripReason: null,

@@ -22,12 +22,16 @@ export const TTL_TIERS_MS = [
 ];
 
 /**
- * Known per-model prompt-cache TTLs. Measured/derived elsewhere, used only as the *starting*
- * point for a model we have never observed — the learner takes over after the first ping.
+ * Known per-model prompt-cache TTLs (v3).
+ *
+ * Measured 2026-12-11 in audit.jsonl: two pings at gaps of 153 s and 216 s both came back with
+ * `cacheReadTokens: null` on Neon High — the implicit cache can die between 2.5 and 3.6 minutes.
+ * So the defaults are deliberately below the observed cliff: Carbon 110 s, Neon 165 s, other 240 s.
  */
 export const MODEL_DEFAULT_TTL_MS = {
-  carbon: 120000,
-  neon: 204000,
+  carbon: 110000,
+  neon: 165000,
+  other: 240000,
 };
 
 /**
@@ -38,20 +42,32 @@ export const MODEL_DEFAULT_TTL_MS = {
  * prefix) was accepted as a "warm" sample and pushed Neon (High) to a 51-minute interval — longer
  * than the 45-minute budget window, so the conversation was never pinged again.
  */
-export const GEMINI_MAX_TTL_MS = 360000;
+export const GEMINI_MAX_TTL_MS = 300000;
 export const EXPLICIT_CACHE_MAX_TTL_MS = 3600000;
+
+const GEMINI_FAMILY_MAX_MS = {
+  carbon: 150000,
+  neon: 210000,
+  other: 300000,
+};
+
+function geminiFamily(haystack) {
+  if (haystack.includes('carbon')) return 'carbon';
+  if (haystack.includes('neon')) return 'neon';
+  return 'other';
+}
 
 export function maxTtlForModel(model, modelLabel = '') {
   const haystack = `${modelKey(model)} ${String(modelLabel ?? '')}`.toLowerCase();
   if (/(claude|opus|sonnet|haiku|anthropic)/.test(haystack)) return EXPLICIT_CACHE_MAX_TTL_MS;
-  return GEMINI_MAX_TTL_MS;
+  return GEMINI_FAMILY_MAX_MS[geminiFamily(haystack)];
 }
 
 /** Never let a TTL exceed what the provider can physically do. */
 export function clampTtlToModel(ttlMs, model, modelLabel = '', fallbackMs = GEMINI_MAX_TTL_MS) {
   const max = maxTtlForModel(model, modelLabel);
   const value = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : fallbackMs;
-  return Math.min(Math.max(value, 30000), max);
+  return Math.min(Math.max(value, 60000), max);
 }
 
 export function modelKey(model) {
@@ -67,12 +83,12 @@ export function modelKey(model) {
  * Kept deliberately small for Carbon: warming a Carbon conversation with a Neon-sized interval
  * would simply miss the window every time.
  */
-export function defaultTtlForModel(model, fallbackMs = 300000, modelLabel = '') {
+export function defaultTtlForModel(model, fallbackMs = 240000, modelLabel = '') {
   const haystack = `${modelKey(model)} ${String(modelLabel ?? '')}`.toLowerCase();
-  for (const [needle, ttl] of Object.entries(MODEL_DEFAULT_TTL_MS)) {
-    if (haystack.includes(needle)) return ttl;
+  if (/(claude|opus|sonnet|haiku|anthropic)/.test(haystack)) {
+    return Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : 240000;
   }
-  return Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : 300000;
+  return MODEL_DEFAULT_TTL_MS[geminiFamily(haystack)];
 }
 
 export function pingIntervalMs(ttlMs, ratio = 0.85) {
@@ -150,15 +166,20 @@ export function observePing(learner, {
   usage,
   hitRateThreshold = 0.5,
   maxTtlMs = GEMINI_MAX_TTL_MS,
+  currentTtlMs = null,
 } = {}) {
+  const max = Number.isFinite(maxTtlMs) && maxTtlMs > 0 ? maxTtlMs : GEMINI_MAX_TTL_MS;
+  const seed = Number.isFinite(learner?.ttlMs)
+    ? learner.ttlMs
+    : (Number.isFinite(currentTtlMs) && currentTtlMs > 0 ? currentTtlMs : max);
   const state = {
+    ttlMs: Math.min(Math.max(seed, 60000), max),
     warmGapMs: learner?.warmGapMs ?? null,
     coldGapMs: learner?.coldGapMs ?? null,
     samples: learner?.samples ?? 0,
   };
   if (!Number.isFinite(gapMs) || gapMs <= 0) return state;
 
-  const max = Number.isFinite(maxTtlMs) && maxTtlMs > 0 ? maxTtlMs : GEMINI_MAX_TTL_MS;
   const sampleGap = Math.min(gapMs, max);
   const cached = numeric(usage?.cacheReadTokens) ?? 0;
   const input = numeric(usage?.inputTokens) ?? 0;
@@ -168,16 +189,23 @@ export function observePing(learner, {
 
   state.samples += 1;
   if (warm) {
+    // A real hit may nudge the estimate up, but only gently: +15 s per sample, never past the ceiling.
+    state.ttlMs = Math.min(max, state.ttlMs + 15000);
     state.warmGapMs = state.warmGapMs === null ? sampleGap : Math.max(state.warmGapMs, sampleGap);
     if (state.coldGapMs !== null && state.coldGapMs <= state.warmGapMs) state.coldGapMs = null;
   } else {
+    // A miss is the best evidence we have: the cache dies somewhere below this gap. Pull the
+    // effective TTL to 78% of it immediately rather than waiting for a second sample.
+    if (gapMs <= max * 2) state.ttlMs = Math.max(60000, Math.min(state.ttlMs, Math.round(gapMs * 0.78)));
     state.coldGapMs = state.coldGapMs === null ? sampleGap : Math.min(state.coldGapMs, sampleGap);
     if (state.warmGapMs !== null && state.warmGapMs >= state.coldGapMs) state.warmGapMs = null;
   }
   return state;
 }
 
-export function learnerTtlMs(learner, fallbackMs = 300000) {
+export function learnerTtlMs(learner, fallbackMs = 240000) {
+  const explicit = learner?.ttlMs;
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
   return estimateTtlMs({
     warmGapMs: learner?.warmGapMs ?? null,
     coldGapMs: learner?.coldGapMs ?? null,
@@ -187,11 +215,11 @@ export function learnerTtlMs(learner, fallbackMs = 300000) {
 
 /**
  * What a conversation should assume before it has observed anything: the per-model default
- * verbatim (no tier snapping — snapping exists to *reduce* a measured estimate, and 204 s is
+ * verbatim (no tier snapping — snapping exists to *reduce* a measured estimate, and 165 s is
  * a deliberate starting point for Neon, not an accident).
  */
-export function resolveTtlMs(learner, model, fallbackMs = 300000, modelLabel = '') {
-  const observed = Boolean(learner && (learner.warmGapMs || learner.coldGapMs));
+export function resolveTtlMs(learner, model, fallbackMs = 240000, modelLabel = '') {
+  const observed = Boolean(learner && (Number.isFinite(learner.ttlMs) || learner.warmGapMs || learner.coldGapMs));
   const fallback = defaultTtlForModel(model, fallbackMs, modelLabel);
   const ttl = observed ? learnerTtlMs(learner, fallback) : fallback;
   return clampTtlToModel(ttl, model, modelLabel, fallback);

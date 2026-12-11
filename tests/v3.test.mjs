@@ -1,0 +1,714 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { normalizeConfig } from '../src/config.mjs';
+import { createActions, sanitizeTemplate, validatePatch } from '../src/api.mjs';
+import { evaluateGuard } from '../src/guard.mjs';
+import { budgetPercent, mergeQuotaGroups, parseUserStatus } from '../src/quota.mjs';
+import { compactItems, compactRequest } from '../src/compact.mjs';
+import { pingRequest } from '../src/ping.mjs';
+import {
+  SCHEDULER_STATE, attachConversation, decide, detectAccountSwitch, lastTouchOf, processPendingQuotaCheck,
+  quotaWithGroups, readQuota, refreshConversation, runCompact, tick,
+} from '../src/scheduler.mjs';
+import { arm, defaultState, getConversation, normalizeState } from '../src/state.mjs';
+import {
+  GEMINI_MAX_TTL_MS, defaultTtlForModel, maxTtlForModel, observePing, resolveTtlMs,
+} from '../src/ttl.mjs';
+import { buildUiState, summarizeAudit } from '../src/ui-state.mjs';
+
+const NOW = Date.UTC(2026, 11, 11, 10, 0, 0);
+const config = normalizeConfig({});
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-v3-test-'));
+process.env.EMBER_DATA_DIR = dataDir;
+test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+function rec(overrides = {}) {
+  return {
+    cascadeId: 'cid-1',
+    model: 'MODEL_PLACEHOLDER_M532',
+    modelLabel: 'Gemini 4 Neon (High)',
+    contextTokens: 250000,
+    state: SCHEDULER_STATE.WARM,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    ttlMs: 165000,
+    pingIntervalMs: 140250,
+    windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    lastValidPingAt: new Date(NOW - 30000).toISOString(),
+    settledAt: new Date(NOW - 30000).toISOString(),
+    compactAt: null,
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// TTL: tightened defaults, per-family ceilings, conservative learner
+// ---------------------------------------------------------------------------------------------
+
+test('the v3 defaults sit below the measured 153 s cliff', () => {
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_CARBON', 240000, 'Gemini 4 Carbon (High)'), 110000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 240000, 'Gemini 4 Neon (High)'), 165000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M525', 240000, 'Gemini 4 Hydrogen (High)'), 240000);
+  assert.equal(GEMINI_MAX_TTL_MS, 300000);
+});
+
+test('each Gemini family has its own ceiling; Claude keeps the hour', () => {
+  assert.equal(maxTtlForModel('M536', 'Gemini 4 Carbon (High)'), 150000);
+  assert.equal(maxTtlForModel('M532', 'Gemini 4 Neon (High)'), 210000);
+  assert.equal(maxTtlForModel('M525', 'Gemini 4 Hydrogen (High)'), 300000);
+  assert.equal(maxTtlForModel('M402', 'Claude Opus 5.5 (High)'), 3600000);
+});
+
+test('a cold miss pulls the effective TTL to 78% of the gap immediately', () => {
+  const learner = observePing({ ttlMs: 165000, samples: 3 }, {
+    gapMs: 153028,
+    usage: { inputTokens: '360422' },
+    hitRateThreshold: 0.5,
+    maxTtlMs: 210000,
+  });
+  assert.equal(learner.ttlMs, Math.round(153028 * 0.78), 'the observed cliff becomes the new estimate');
+  assert.equal(learner.coldGapMs, 153028);
+  assert.ok(learner.ttlMs < 165000);
+});
+
+test('a cold miss never goes below 60 s and never above the ceiling', () => {
+  const tiny = observePing({ ttlMs: 165000 }, { gapMs: 30000, usage: { inputTokens: '1' }, maxTtlMs: 210000 });
+  assert.equal(tiny.ttlMs, 60000);
+  const huge = observePing({ ttlMs: 165000 }, { gapMs: 10 * 3600000, usage: { inputTokens: '1' }, maxTtlMs: 210000 });
+  assert.equal(huge.ttlMs, 165000, 'an implausible gap does not move the estimate');
+});
+
+test('a warm hit only nudges the estimate by 15 s', () => {
+  const learner = observePing({ ttlMs: 165000 }, {
+    gapMs: 140000,
+    usage: { inputTokens: '2000', cacheReadTokens: '248000' },
+    hitRateThreshold: 0.5,
+    maxTtlMs: 210000,
+  });
+  assert.equal(learner.ttlMs, 180000);
+  const atCeiling = observePing({ ttlMs: 210000 }, { gapMs: 140000, usage: { inputTokens: '1', cacheReadTokens: '9999' }, maxTtlMs: 210000 });
+  assert.equal(atCeiling.ttlMs, 210000);
+});
+
+test('resolveTtlMs honours the learner, then the model ceiling', () => {
+  assert.equal(resolveTtlMs({ ttlMs: 190000 }, 'M532', 240000, 'Gemini 4 Neon (High)'), 190000);
+  assert.equal(resolveTtlMs({ ttlMs: 190000 }, 'M536', 240000, 'Gemini 4 Carbon (High)'), 150000);
+  assert.equal(resolveTtlMs(null, 'M532', 240000, 'Gemini 4 Neon (High)'), 165000);
+});
+
+test('a v5 state resets the aggressive 360 s buckets', () => {
+  const state = normalizeState({
+    version: 4,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 360000, warmGapMs: 360000, coldGapMs: null, samples: 5, label: 'Gemini 4 Neon (High)' } },
+  });
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 210000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 210000);
+});
+
+test('a v5 state turns an expired WARM zombie into HIBERNATING', () => {
+  const state = normalizeState({
+    version: 4,
+    conversations: {
+      'cid-zombie': {
+        cascadeId: 'cid-zombie',
+        model: 'MODEL_PLACEHOLDER_M532',
+        modelLabel: 'Gemini 4 Neon (High)',
+        state: 'WARM',
+        contextTokens: 391795,
+        windowEndsAt: new Date(NOW - 11 * 3600000).toISOString(),
+        nextPingAt: new Date(NOW - 10 * 3600000).toISOString(),
+      },
+    },
+  }, NOW);
+  assert.equal(state.conversations['cid-zombie'].state, 'HIBERNATING');
+  assert.equal(state.conversations['cid-zombie'].nextPingAt, null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// decide(): expired-first, last hot slot, heavy fast compaction
+// ---------------------------------------------------------------------------------------------
+
+test('an expired window hibernates before awaitingAccountWarm or the cache-limit notice', () => {
+  const decision = decide({
+    record: rec({
+      windowEndsAt: new Date(NOW - 1000).toISOString(),
+      awaitingAccountWarm: true,
+      contextOverCacheLimit: true,
+    }),
+    config,
+    nowMs: NOW,
+  });
+  assert.equal(decision.action, 'hibernate');
+  assert.equal(decision.reason, 'window_closed');
+});
+
+test('an already-hibernating conversation is not re-hibernated every tick', () => {
+  const decision = decide({
+    record: rec({ state: 'HIBERNATING', windowEndsAt: new Date(NOW - 1000).toISOString() }),
+    config,
+    nowMs: NOW,
+  });
+  assert.equal(decision.action, 'idle');
+  assert.equal(decision.reason, 'hibernating');
+});
+
+test('four ticks on a conversation that expired hours ago write exactly one breakpoint', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 12,
+    lastUserInputStepIndex: 9,
+    contextTokens: 405673,
+    model: 'MODEL_PLACEHOLDER_M532',
+    modelLabel: 'Gemini 4 Neon (High)',
+    state: 'WARM',
+    ttlMs: 165000,
+    windowEndsAt: new Date(NOW - 11 * 3600000).toISOString(),
+    nextPingAt: new Date(NOW - 10 * 3600000).toISOString(),
+  });
+
+  const writes = [];
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-1': { stepCount: 12, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 9, lastUserInputTime: new Date(NOW - 11 * 3600000).toISOString() } } };
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: new Date(NOW - 11 * 3600000).toISOString() } },
+          { type: 'CORTEX_STEP_TYPE_CHECKPOINT', metadata: { createdAt: new Date(NOW - 10 * 3600000).toISOString() } },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { inputTokens: '1000', cacheReadTokens: '404673' } } },
+        ],
+      };
+    },
+    async getGeneratorMetadata() { return { generatorMetadata: [] }; },
+    async getCascadeTrajectory(id, opts) {
+      if (!opts || opts.verbosity === undefined) writes.push(id);
+      return { trajectory: { steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: new Date(NOW - 11 * 3600000).toISOString() } }], generatorMetadata: [] }, numTotalSteps: 1 };
+    },
+    async sendUserCascadeMessage() { throw new Error('no ping may be sent'); },
+    async revertToCascadeStep() {},
+  };
+
+  for (let i = 0; i < 4; i += 1) {
+    await tick({
+      ls, state, config, now: NOW + i * 5600, save: false, reload: false,
+      audit: false,
+    });
+  }
+
+  assert.equal(writes.length, 1, 'one breakpoint, not four');
+  assert.equal(record.state, 'HIBERNATING');
+});
+
+test('the last hot slot compacts while the cache is warm and the window nearly over', () => {
+  const compact = decide({
+    record: rec({ windowEndsAt: new Date(NOW + 60000).toISOString(), lastValidPingAt: new Date(NOW - 20000).toISOString() }),
+    config,
+    nowMs: NOW,
+  });
+  assert.equal(compact.action, 'compact');
+  assert.equal(compact.reason, 'last_hot_slot');
+
+  const cold = decide({
+    record: rec({ windowEndsAt: new Date(NOW + 60000).toISOString(), lastValidPingAt: new Date(NOW - 600000).toISOString(), settledAt: null }),
+    config,
+    nowMs: NOW,
+  });
+  assert.equal(cold.action, 'ping', 'a cold cache is never compacted — that would be a full-price read');
+});
+
+test('a heavy 392K conversation compacts after 6 idle minutes instead of pinging for 45', () => {
+  const heavy = rec({
+    contextTokens: 391795,
+    windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+    // The user stopped 7 minutes ago; our own pings kept the cache warm since then.
+    lastValidPingAt: new Date(NOW - 140000).toISOString(),
+    settledAt: new Date(NOW - 7 * 60000).toISOString(),
+    lastResponseAt: new Date(NOW - 7 * 60000).toISOString(),
+  });
+  const decision = decide({ record: heavy, config, nowMs: NOW });
+  assert.equal(decision.action, 'compact');
+  assert.equal(decision.reason, 'heavy_hot_compaction');
+
+  const notIdleEnough = decide({
+    record: rec({ contextTokens: 391795, lastValidPingAt: new Date(NOW - 140000).toISOString(), settledAt: new Date(NOW - 60000).toISOString(), lastResponseAt: new Date(NOW - 60000).toISOString() }),
+    config,
+    nowMs: NOW,
+  });
+  assert.notEqual(notIdleEnough.reason, 'heavy_hot_compaction');
+
+  const coldCache = decide({
+    record: rec({
+      contextTokens: 391795,
+      lastValidPingAt: new Date(NOW - 10 * 60000).toISOString(),
+      settledAt: new Date(NOW - 7 * 60000).toISOString(),
+      lastResponseAt: new Date(NOW - 7 * 60000).toISOString(),
+    }),
+    config,
+    nowMs: NOW,
+  });
+  assert.notEqual(coldCache.reason, 'heavy_hot_compaction', 'a cold cache is never compacted');
+
+  const small = decide({
+    record: rec({ contextTokens: 200000, lastValidPingAt: new Date(NOW - 140000).toISOString(), settledAt: new Date(NOW - 7 * 60000).toISOString(), lastResponseAt: new Date(NOW - 7 * 60000).toISOString() }),
+    config,
+    nowMs: NOW,
+  });
+  assert.notEqual(small.reason, 'heavy_hot_compaction', 'under the heavy threshold it keeps warming');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Zero cold-ping gate
+// ---------------------------------------------------------------------------------------------
+
+function gateLs(record) {
+  const calls = { send: 0, handoff: 0 };
+  return {
+    calls,
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': { stepCount: 10, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 9, lastUserInputTime: new Date(NOW - 60000).toISOString() } } }; },
+    async getTrajectorySteps() { return { steps: [] }; },
+    async getGeneratorMetadata() { return { generatorMetadata: [] }; },
+    async getCascadeTrajectory() { calls.handoff += 1; return { trajectory: { steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: new Date(NOW - 60000).toISOString() } }], generatorMetadata: [] }, numTotalSteps: 1 }; },
+    async sendUserCascadeMessage() { calls.send += 1; },
+    async revertToCascadeStep() {},
+  };
+}
+
+test('a physically cold cache never gets the 0% ping: it hibernates with a breakpoint', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 10,
+    lastUserInputStepIndex: 9,
+    contextTokens: 392000,
+    model: 'MODEL_PLACEHOLDER_M532',
+    modelLabel: 'Gemini 4 Neon (High)',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    state: 'WARM',
+    ttlMs: 165000,
+    windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    // Four hours since anything touched the cache.
+    lastValidPingAt: new Date(NOW - 4 * 3600000).toISOString(),
+    settledAt: new Date(NOW - 4 * 3600000).toISOString(),
+  });
+
+  const ls = gateLs(record);
+  const result = await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(ls.calls.send, 0, 'no ping was sent');
+  assert.equal(record.state, 'HIBERNATING');
+  assert.equal(record.hibernateReason, 'cache_expired_idle');
+  assert.ok(ls.calls.handoff > 0, 'a breakpoint is still written');
+  assert.notEqual(result.action, 'ping');
+});
+
+test('a warm cache still gets pinged inside the window', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = getConversation(state, 'cid-1', NOW);
+  Object.assign(record, {
+    stepCount: 10,
+    lastUserInputStepIndex: 9,
+    contextTokens: 250000,
+    model: 'MODEL_PLACEHOLDER_M532',
+    modelLabel: 'Gemini 4 Neon (High)',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    state: 'WARM',
+    ttlMs: 165000,
+    windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    lastValidPingAt: new Date(NOW - 60000).toISOString(),
+    settledAt: new Date(NOW - 60000).toISOString(),
+  });
+
+  const ls = gateLs(record);
+  ls.getTrajectorySteps = async () => ({ steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { inputTokens: '4000', cacheReadTokens: '246000' } } }] });
+  await tick({ ls, state, config, now: NOW, save: false, audit: false, reload: false });
+  assert.equal(ls.calls.send, 1, 'a warm cache is worth one ping');
+  assert.ok(record.lastValidPingAt, 'a real hit records the touch');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Non-blocking quota settlement
+// ---------------------------------------------------------------------------------------------
+
+function quotaLs(fractions) {
+  let index = 0;
+  return {
+    async getUserStatus() {
+      const value = fractions[Math.min(index, fractions.length - 1)];
+      index += 1;
+      return {
+        userStatus: {
+          planStatus: {},
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: value } }],
+          },
+        },
+      };
+    },
+  };
+}
+
+test('the quota check settles over two later ticks instead of sleeping in the ping', async () => {
+  const record = rec({
+    pendingQuotaCheck: { beforeFraction: 0.9, budgetPercent: 90, dueAt: new Date(NOW).toISOString(), firstSample: null, usage: { inputTokens: '4000', cacheReadTokens: '246000' } },
+  });
+
+  const first = await processPendingQuotaCheck({ ls: quotaLs([0.85, 0.85, 0.85]), record, config, now: NOW, audit: false });
+  assert.equal(first.stage, 'first');
+  assert.equal(record.pendingQuotaCheck.firstSample, 0.85);
+  assert.ok(Date.parse(record.pendingQuotaCheck.dueAt) > NOW, 'the second read is scheduled, not awaited');
+
+  const second = await processPendingQuotaCheck({
+    ls: quotaLs([0.85]), record, config, now: NOW + config.quotaSettleMs, audit: false,
+  });
+  assert.equal(second.stage, 'settled');
+  assert.equal(record.pendingQuotaCheck, null);
+});
+
+test('UI prefers live dual quota and renders distinct reasons; config and compact action are wired', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  state.accountHash = 'test-account';
+  state.viewCascadeId = state.activeCascadeId = 'mock';
+  const record = Object.assign(getConversation(state, 'mock', NOW), rec({
+    cascadeId: 'mock', budgetPercent: 40, nextPingAt: new Date(NOW + 50000).toISOString(),
+  }));
+  const calls = [];
+  const act = createActions({ readState: () => state, persist() {}, now: () => NOW, compact: (id) => { calls.push(id); return { ok: true }; } });
+  const groups = [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.6 }, { bucketId: 'gemini-weekly', remainingFraction: 0.24 }] }];
+  assert.equal((await act('quota-groups', { groups })).ok, true);
+  const raw = { accountHash: state.accountHash, models: [{ model: record.model, label: record.modelLabel, rawFraction: 0.5 }] };
+  const quota = quotaWithGroups(raw, state);
+  assert.equal(quotaWithGroups({ ...raw, accountHash: 'other' }, state).models[0].remainingFraction, undefined);
+  const patch = { heavyCompactMinTokens: 350000, heavyCompactIdleMinutes: 10 };
+  assert.equal(validatePatch(patch).ok, true);
+  const build = () => buildUiState({ state, now: NOW, quota, config: { ...config, minQuotaPercent: 4, ...patch } });
+  const ui = build();
+  assert.match(ui.view.modelText, /额度 24% \(5h 60% · 7天 24%\)/);
+  assert.equal(ui.view.nextPingMs, 50000);
+  assert.equal(ui.view.canHotCompact, true);
+  assert.deepEqual({ heavyCompactMinTokens: ui.config.heavyCompactMinTokens, heavyCompactIdleMinutes: ui.config.heavyCompactIdleMinutes }, patch);
+  assert.equal((await act('compact-now')).ok, true);
+  assert.deepEqual(calls, ['mock']);
+  record.state = 'TRIPPED';
+  for (const [reason, text] of [['cache_miss', '缓存未命中'], ['marginal_cost', '单次扣费过高']]) {
+    record.tripReason = reason;
+    assert.equal(build().capsule.text, `已暂停 · ${text}`);
+    assert.equal(summarizeAudit({ type: 'trip', reason, quotaPercent: 40 }), text);
+  }
+});
+
+test('an unsettled quota sample is retried instead of guessed', async () => {
+  const record = rec({
+    pendingQuotaCheck: { beforeFraction: 0.9, budgetPercent: 90, dueAt: new Date(NOW).toISOString(), firstSample: 0.85, usage: { inputTokens: '1', cacheReadTokens: '9999' } },
+  });
+  const result = await processPendingQuotaCheck({ ls: quotaLs([0.8]), record, config, now: NOW, audit: false });
+  assert.equal(result.stage, 'unsettled');
+  assert.equal(record.pendingQuotaCheck.firstSample, 0.8);
+});
+
+test('a settled expensive ping trips the marginal-cost breaker off the hot path', async () => {
+  const record = rec({
+    pendingQuotaCheck: { beforeFraction: 0.9, dueAt: new Date(NOW).toISOString(), firstSample: 0.8, usage: { inputTokens: '20000', cacheReadTokens: '230000' } },
+  });
+  const result = await processPendingQuotaCheck({ ls: quotaLs([0.8]), record, config, now: NOW, audit: false });
+  assert.equal(result.stage, 'settled');
+  assert.equal(record.state, 'TRIPPED');
+  assert.equal(record.tripReason, 'marginal_cost');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Account switch: the 5-hour reset is not a new account
+// ---------------------------------------------------------------------------------------------
+
+test('dual buckets match by model family, preserve raw quota and take the lowest valid fraction', () => {
+  const makeModel = (label, model, remainingFraction) => ({ label, model, quotaInfo: { remainingFraction } });
+  const parsed = parseUserStatus({ cascadeModelConfigData: { clientModelConfigs: [
+    makeModel('Gemini 4 Neon (High)', 'neon', 0.8), makeModel('Claude Opus', 'opus', 0.9),
+    makeModel('Orchestrator (Argon)', 'argon', 0.04), makeModel('Gemini Carbon', 'carbon', 0.015),
+  ] } });
+  const groups = [
+    { displayName: 'Gemini Models', buckets: [
+      { bucketId: 'gemini-weekly', remainingFraction: 0.03, resetTimeMs: NOW },
+      { bucketId: 'gemini-5h', remainingFraction: 1 },
+      { bucketId: 'gemini-weekly', remainingFraction: 0, disabled: true },
+    ] },
+    { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', remainingFraction: 0.5 }] },
+    { displayName: 'Argon', buckets: [{ bucketId: 'argon-cap', window: 'weekly', remainingFraction: 0 }] },
+  ];
+  const quota = mergeQuotaGroups(parsed, groups);
+  assert.equal(budgetPercent(parsed, 'neon'), 80, 'unlabelled raw fraction survives without a reset time');
+  assert.equal(budgetPercent(quota, 'neon'), 3);
+  assert.equal(budgetPercent(quota, 'opus'), 50);
+  assert.equal(budgetPercent(quota, 'argon'), 0);
+  assert.equal(budgetPercent(quota, 'carbon'), 1.5, 'raw may still be the lower bound');
+  assert.equal(quota.models[0].limitingWindow, '7d');
+  assert.equal(quota.models[0].fiveHourPercent, 100);
+  assert.equal(quota.models[0].sevenDayPercent, 3);
+  assert.equal(quota.models[0].sevenDayResetTime, NOW);
+  assert.equal(decide({ record: rec(), config: { ...config, minQuotaPercent: 4 }, nowMs: NOW, quotaPercent: budgetPercent(quota, 'neon') }).reason, 'budget_floor');
+});
+
+test('LS quota-summary response supplies exact windows even when the page and raw fraction are absent', async () => {
+  const ls = {
+    async getUserStatus() { return { userStatus: { userId: 'test-user', cascadeModelConfigData: {
+      clientModelConfigs: [{ label: 'Gemini Neon', model: 'neon', quotaInfo: {} }],
+    } } }; },
+    async getUserQuotaSummary() { return { response: { groups: [{ displayName: 'Gemini Models', buckets: [
+      { bucketId: 'gemini-5h', remainingFraction: 0.02 },
+      { bucketId: 'gemini-weekly', remainingFraction: 0.24, resetTime: new Date(NOW).toISOString() },
+    ] }] } }; },
+  };
+  const quota = await readQuota(ls);
+  assert.equal(budgetPercent(quota, 'neon'), 2);
+  assert.equal(quota.models[0].sevenDayResetTime, NOW);
+  const olderGroups = { accountHash: quota.accountHash, groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0 }] }] };
+  assert.equal(quotaWithGroups(quota, { quotaGroups: olderGroups }), quota);
+});
+
+test('high hit and low fresh input overrule account-wide delta, but never the budget floor', () => {
+  const sample = { beforeFraction: 0.43, afterFraction: 0.4, usage: { inputTokens: 2100, cacheReadTokens: 170000 }, minQuotaPercent: 4 };
+  assert.deepEqual(evaluateGuard({ ...sample, budgetPercent: 40 }).reasons, []);
+  assert.deepEqual(evaluateGuard({ ...sample, budgetPercent: 3 }).reasons, ['budget_floor']);
+  assert.deepEqual(evaluateGuard({ ...sample, usage: { cacheReadTokens: 170000 } }).reasons, ['marginal_cost']);
+});
+
+test('a running session, account switch, or step growth elsewhere invalidates a pending sample before dueAt', async () => {
+  const pending = { accountHash: 'A', totalStepsAtPing: 30, stepsAtPing: { watched: 20, other: 10 }, dueAt: new Date(NOW + 60000).toISOString() };
+  for (const [accountHash, summaries] of [
+    ['B', []],
+    ['A', [{ cascadeId: 'other', stepCount: 10, status: 'CASCADE_RUN_STATUS_RUNNING' }]],
+    ['A', [{ cascadeId: 'watched', stepCount: 19 }, { cascadeId: 'other', stepCount: 11 }]],
+  ]) {
+    const record = rec({ pendingQuotaCheck: pending });
+    const result = await processPendingQuotaCheck({ ls: {}, state: { accountHash }, summaries, record, config, now: NOW, audit: false });
+    assert.equal(result.stage, 'discarded');
+    assert.equal(record.pendingQuotaCheck, null);
+  }
+});
+
+test('v6 clears old marginal-cost trips without reviving expired windows or clearing other trips', () => {
+  const base = { state: 'TRIPPED', tripReason: 'marginal_cost', pendingQuotaCheck: {} };
+  const state = normalizeState({ version: 5, conversations: {
+    warm: { ...base, windowEndsAt: new Date(NOW + 1).toISOString() },
+    cold: { ...base, windowEndsAt: new Date(NOW - 1).toISOString() },
+    guard: { ...base, tripReason: 'budget_floor' },
+  } }, NOW);
+  assert.equal(state.version, 6);
+  assert.equal(state.conversations.warm.state, 'WARM');
+  assert.equal(state.conversations.cold.state, 'HIBERNATING');
+  assert.equal(state.conversations.cold.tripReason, null);
+  assert.equal(state.conversations.cold.pendingQuotaCheck, null);
+  assert.equal(state.conversations.guard.tripReason, 'budget_floor');
+});
+
+test('a rising remainingFraction on the same account is a reset, not a switch', () => {
+  const state = { accountHash: 'aaaaaaaaaaaa', lastRemainingFraction: 0.2 };
+  const event = detectAccountSwitch(state, {
+    accountHash: 'aaaaaaaaaaaa',
+    models: [{ model: 'M532', remainingFraction: 0.9 }],
+  });
+  assert.equal(event.switched, false);
+  assert.equal(event.reason, 'account_same');
+});
+
+test('a different accountHash is still a switch', () => {
+  const state = { accountHash: 'aaaaaaaaaaaa' };
+  const event = detectAccountSwitch(state, { accountHash: 'bbbbbbbbbbbb', models: [] });
+  assert.equal(event.switched, true);
+  assert.equal(event.reason, 'account_changed');
+});
+
+test('without any account identity a fraction jump is not called a switch', () => {
+  const state = { accountHash: null, lastRemainingFraction: 0.2 };
+  const event = detectAccountSwitch(state, { accountHash: null, models: [{ model: 'M532', remainingFraction: 0.9 }] });
+  assert.equal(event.switched, false, 'a 5-hour reset also jumps upward');
+  assert.equal(event.reason, 'no-signal');
+  assert.equal(state.lastRemainingFraction, 0.9, 'the fraction is still recorded');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Request template replay
+// ---------------------------------------------------------------------------------------------
+
+const TEMPLATE = {
+  cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', thinkingLevel: 'THINKING_LEVEL_HIGH' } },
+  metadata: { clientVersion: 'test-client' },
+  clientType: 'CLIENT_TYPE_CHAT',
+};
+
+const checkpointStep = { type: 'CORTEX_STEP_TYPE_CHECKPOINT', metadata: {
+  createdAt: new Date(NOW - 30_000).toISOString(), modelUsage: { inputTokens: '392000', outputTokens: '8000' },
+} };
+
+test('attach and first refresh measure the real end of a paged trajectory', async () => {
+  const ls = {
+    async getCascadeTrajectory() { return { numTotalSteps: 356, trajectory: {
+      steps: Array(100).fill({ type: 'generic' }),
+      generatorMetadata: [{ chatModel: { model: 'neon', chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 392000 } } } }],
+    } }; },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'paged': { stepCount: 356 } } }; },
+    async getTrajectorySteps(_id, offset) { assert.equal(offset, 336); return { steps: [...Array(19).fill({ type: 'generic' }), checkpointStep] }; },
+  };
+  const attached = await attachConversation({ ls, state: defaultState(NOW), cascadeId: 'paged', config, now: NOW });
+  const first = { cascadeId: 'paged', stepCount: 0 };
+  await refreshConversation({ ls, record: first, now: NOW });
+  for (const record of [attached, first]) {
+    assert.equal(record.contextTokens, 20000);
+    assert.equal(record.lastCheckpointIdx, 355);
+    assert.equal(record.stepCount, 356);
+  }
+  assert.equal(attached.windowEndsAt, new Date(NOW - 30_000 + config.targetWarmMinutes * 60000).toISOString());
+  assert.equal(attached.lastResponseAt, checkpointStep.metadata.createdAt);
+});
+
+test('successful compaction immediately updates context and sleeps without a countdown', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const record = Object.assign(getConversation(state, 'compact-test', NOW), rec({
+    cascadeId: 'compact-test', contextTokens: 392000, stepCount: 356, cascadeConfig: TEMPLATE.cascadeConfig,
+  }));
+  const offsets = [];
+  const ls = {
+    async getCascadeTrajectory() { return { trajectory: {} }; },
+    async sendUserCascadeMessage(body) { assert.deepEqual(body.items, compactItems()); },
+    async getTrajectorySteps(_id, offset) {
+      offsets.push(offset);
+      return { steps: offset === 356 ? [checkpointStep] : [...Array(20).fill({ type: 'generic' }), checkpointStep] };
+    },
+  };
+  const result = await runCompact({ ls, state, record, config, now: NOW, audit: false });
+  assert.equal(result.ok, true);
+  assert.deepEqual(offsets, [356, 336]);
+  assert.equal(record.contextTokens, 20000);
+  assert.equal(record.compactedRecently, true);
+  assert.equal(record.nextPingAt, null);
+  assert.equal(record.state, 'HIBERNATING');
+  state.viewCascadeId = record.cascadeId;
+  assert.equal(buildUiState({ state, config, now: NOW }).view.contextLabel, '已压缩 · 免保活');
+});
+
+test('ping, compact and refresh discard a template from a different model', async () => {
+  const cascadeConfig = { plannerConfig: { planModel: 'other-model', toolConfig: {} } };
+  const inputs = { cascadeId: 'mock', config, cascadeConfig, template: TEMPLATE };
+  for (const makeRequest of [pingRequest, compactRequest]) {
+    const body = makeRequest(inputs);
+    assert.equal(body.cascadeConfig, cascadeConfig);
+    assert.equal(body.metadata, undefined);
+    assert.equal(body.clientType, undefined);
+  }
+  const record = rec({ stepCount: 1, requestTemplate: TEMPLATE });
+  await refreshConversation({ record, now: NOW, ls: { async getTrajectorySteps() { return { steps: [
+    { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { userConfig: cascadeConfig } },
+  ] }; } } });
+  assert.equal(record.model, 'other-model');
+  assert.equal(record.requestTemplate, null);
+});
+
+test('a ping replays the captured template and only replaces items', () => {
+  const body = pingRequest({ cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: TEMPLATE.cascadeConfig.plannerConfig.planModel } }, template: TEMPLATE });
+  assert.equal(body.cascadeId, 'cid-1');
+  assert.equal(body.cascadeConfig.plannerConfig.planModel, 'MODEL_PLACEHOLDER_M532', 'the template config wins');
+  assert.equal(body.cascadeConfig.plannerConfig.thinkingLevel, 'THINKING_LEVEL_HIGH', 'the thinking tier survives');
+  assert.deepEqual(body.metadata, { clientVersion: 'test-client' });
+  assert.equal(body.clientType, 'CLIENT_TYPE_CHAT');
+  assert.equal(body.items.length, 1);
+  assert.ok(body.items[0].text.length > 0);
+});
+
+test('a compaction replays the same template', () => {
+  const body = compactRequest({ cascadeId: 'cid-1', cascadeConfig: null, template: TEMPLATE });
+  assert.equal(body.cascadeConfig.plannerConfig.thinkingLevel, 'THINKING_LEVEL_HIGH');
+  assert.deepEqual(body.items, compactItems());
+});
+
+test('a template without items in it cannot smuggle an items array through', () => {
+  const body = pingRequest({ cascadeId: 'cid-1', config, cascadeConfig: null, template: { ...TEMPLATE, items: [{ text: 'boom' }] } });
+  assert.equal(body.items.length, 1);
+  assert.notEqual(body.items[0].text, 'boom', 'items are always ember-owned');
+});
+
+test('sanitizeTemplate keeps only the cache-identity keys', () => {
+  const clean = sanitizeTemplate({ ...TEMPLATE, items: [{ text: 'x' }], evil: { a: 1 }, metadata: {
+    ...TEMPLATE.metadata, requestId: 'request', clientMessageId: 'message', invocationId: 'invoke', timestamp: 1, createdAt: 'old',
+  } });
+  assert.deepEqual(Object.keys(clean).sort(), ['cascadeConfig', 'clientType', 'metadata']);
+  assert.deepEqual(clean.metadata, TEMPLATE.metadata);
+  assert.equal(sanitizeTemplate({ metadata: {} }), null, 'a template needs a cascadeConfig');
+  assert.equal(sanitizeTemplate(null), null);
+  assert.equal(sanitizeTemplate({ cascadeConfig: {} }).clientType, undefined);
+});
+
+test('lastTouchOf prefers a valid ping over a stale one', () => {
+  const touch = lastTouchOf({
+    lastPingAt: new Date(NOW - 4 * 3600000).toISOString(),
+    lastValidPingAt: new Date(NOW - 60000).toISOString(),
+    settledAt: new Date(NOW - 120000).toISOString(),
+  });
+  assert.equal(touch, NOW - 60000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// UI honesty
+// ---------------------------------------------------------------------------------------------
+
+function uiOf(record) {
+  return buildUiState({
+    state: { armed: true, viewCascadeId: 'cid-1', learners: {}, conversations: { 'cid-1': record } },
+    config,
+    audit: [],
+    now: NOW,
+  });
+}
+
+test('an expired window is never described as warming', () => {
+  const ui = uiOf(rec({ windowEndsAt: new Date(NOW - 4 * 3600000).toISOString() }));
+  assert.equal(ui.view.warming, false);
+  assert.equal(ui.view.remainingText, '无需保活');
+  assert.equal(ui.view.warmText, '无需保活');
+  assert.equal(ui.capsule.text.includes('保温'), false, 'no 保温 0分 line');
+});
+
+test('an awaiting-warm conversation is not described as warming', () => {
+  const ui = uiOf(rec({ awaitingAccountWarm: true }));
+  assert.equal(ui.view.warming, false);
+  assert.equal(ui.view.notice.kind, 'account');
+});
+
+test('a four-hour-old cache is shown as cold, with the last hit as a footnote', () => {
+  const ui = uiOf(rec({
+    lastHitRate: 0.99,
+    lastPingAt: new Date(NOW - 4 * 3600000).toISOString(),
+    lastValidPingAt: new Date(NOW - 4 * 3600000).toISOString(),
+    settledAt: new Date(NOW - 4 * 3600000).toISOString(),
+  }));
+  assert.equal(ui.view.physicallyHot, false);
+  assert.equal(ui.view.cacheText, '已冷却');
+  assert.equal(ui.view.cacheSub, '上次命中 99%');
+  assert.equal(ui.view.hitText, '—', 'the pill does not claim a live hit rate');
+});
+
+test('a physically warm cache shows the hit rate and the countdown', () => {
+  const ui = uiOf(rec({
+    lastHitRate: 0.99,
+    turnHitRate: 0.98,
+    lastPingAt: new Date(NOW - 20000).toISOString(),
+    nextPingAt: new Date(NOW + 50000).toISOString(),
+    lastValidPingAt: new Date(NOW - 20000).toISOString(),
+    settledAt: new Date(NOW - 60000).toISOString(),
+  }));
+  assert.equal(ui.view.physicallyHot, true);
+  assert.equal(ui.view.cacheText, '99% 命中');
+  assert.match(ui.view.cacheSub, /^\d\d:\d\d 后续命$/);
+});

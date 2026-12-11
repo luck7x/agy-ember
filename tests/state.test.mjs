@@ -16,7 +16,7 @@ function tmpDir() {
 test('a missing state file yields defaults instead of throwing', () => {
   const file = path.join(tmpDir(), 'state.json');
   const state = loadState(file);
-  assert.equal(state.version, 4);
+  assert.equal(state.version, 6);
   assert.equal(state.config.targetWarmMinutes, 45);
   assert.deepEqual(state.conversations, {});
 });
@@ -38,7 +38,7 @@ test('loadState repairs a corrupt file', () => {
   const file = path.join(dir, 'state.json');
   fs.writeFileSync(file, '{ not json');
   const state = loadState(file);
-  assert.equal(state.version, 4);
+  assert.equal(state.version, 6);
 });
 
 test('normalizeState re-validates the config it finds on disk', () => {
@@ -89,7 +89,7 @@ test('a v1 state file migrates: no pin, and the old default pool size becomes 0 
   assert.equal('pinnedCascadeId' in state.conversations['cid-old'], false);
   assert.equal(state.config.maxConcurrentSessions, 0, 'a stored 1 was the v1 default, not a choice');
   assert.equal(state.config.targetWarmMinutes, 30, 'a real choice is kept');
-  assert.equal(state.version, 4);
+  assert.equal(state.version, 6);
 });
 
 test('a v2 state file migrates its default pool size of 3 to unlimited', () => {
@@ -125,15 +125,15 @@ test('a v3 state clamps polluted Gemini learners and re-schedules warm windows',
     },
   }, now);
 
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 360000, 'the 13-hour sample is clamped to 6 minutes');
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M427.warmGapMs, 360000);
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M427.coldGapMs, 360000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 210000, 'the 13-hour sample is clamped to the Neon ceiling');
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M427.warmGapMs, 150000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M427.coldGapMs, 150000);
   assert.equal(state.learners.MODEL_PLACEHOLDER_M402.warmGapMs, 2400000, 'Claude keeps its explicit-cache hour');
 
   const record = state.conversations['cid-neon'];
-  assert.equal(record.ttlMs, 360000, 'the window is recomputed from the cleaned bucket');
-  assert.equal(record.pingIntervalMs, 306000);
-  assert.equal(record.nextPingAt, new Date(now - 60000 + 306000).toISOString());
+  assert.equal(record.ttlMs, 165000, 'the window is recomputed from the cleaned bucket (Neon default for a legacy bucket)');
+  assert.equal(record.pingIntervalMs, Math.round(165000 * 0.85));
+  assert.equal(record.nextPingAt, new Date(now - 60000 + Math.round(165000 * 0.85)).toISOString());
 });
 
 test('setConfig clamps through the config module', () => {

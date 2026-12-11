@@ -67,9 +67,9 @@ test('modelShortOf turns a label into a compact name', () => {
 test('warmthOf counts down from the last response plus the model TTL', () => {
   const record = { model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Gemini 4 Carbon (High)', lastResponseAt: new Date(NOW - 60000).toISOString() };
   const warmth = warmthOf({ record, state: { learners: {} }, config, now: NOW });
-  assert.equal(warmth.ms, 60000, 'Carbon default is 2 min → 1 min left');
+  assert.equal(warmth.ms, 50000, 'Carbon default is 110 s → 50 s left');
   assert.equal(warmth.warm, true);
-  assert.equal(warmth.text, '01:00');
+  assert.equal(warmth.text, '00:50');
 
   const cold = warmthOf({ record: { ...record, lastResponseAt: new Date(NOW - 600000).toISOString() }, state: { learners: {} }, config, now: NOW });
   assert.equal(cold.warm, false);

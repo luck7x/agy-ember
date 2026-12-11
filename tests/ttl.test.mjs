@@ -34,11 +34,11 @@ test('observePing only trusts the newest bounds, clamped to the model ceiling', 
   assert.equal(learner.samples, 1);
 
   learner = observePing(learner, { gapMs: 400000, usage: { inputTokens: '9000' } });
-  assert.equal(learner.coldGapMs, 360000, 'a Gemini sample can never exceed the 6-minute ceiling');
+  assert.equal(learner.coldGapMs, 300000, 'a Gemini sample can never exceed the ceiling');
   assert.equal(learner.warmGapMs, 250000);
 
   learner = observePing(learner, { gapMs: 500000, usage: { inputTokens: '9000' } });
-  assert.equal(learner.coldGapMs, 360000, 'a colder sample never widens the warm bound');
+  assert.equal(learner.coldGapMs, 300000, 'a colder sample never widens the warm bound');
 
   assert.equal(learnerTtlMs(learner), 300000);
 });
@@ -49,18 +49,18 @@ test('a partial system-prompt hit is not a warm sample', () => {
     gapMs: 47262210,
     usage: { inputTokens: '307596', cacheReadTokens: '15322' },
     hitRateThreshold: 0.5,
-    maxTtlMs: 360000,
+    maxTtlMs: 300000,
   });
   assert.equal(learner.warmGapMs, null, '4.7% must not become a warm bound');
-  assert.equal(learner.coldGapMs, 360000);
+  assert.equal(learner.coldGapMs, 300000);
 });
 
 test('the model ceiling is 6 minutes for Gemini and 1 hour for explicit-cache models', () => {
-  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 360000);
-  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M427', 'Gemini 4 Carbon (High)'), 360000);
-  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M534', ''), 360000, 'unknown Gemini model is capped too');
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 210000);
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M427', 'Gemini 4 Carbon (High)'), 150000);
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M534', ''), 300000, 'unknown Gemini model is capped too');
   assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3600000);
-  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 360000);
+  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 210000);
   assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3060000, 'Claude keeps its long TTL');
 });
 
@@ -90,26 +90,26 @@ test('the tiers reach far enough for explicit 1 h caches', () => {
 });
 
 test('defaultTtlForModel starts each model from its own plateau', () => {
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_CARBON'), 120000);
-  assert.equal(defaultTtlForModel('carbon-1.0-pro'), 120000);
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532 neon'), 204000);
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M427'), 300000);
-  assert.equal(defaultTtlForModel(null), 300000);
-  assert.equal(defaultTtlForModel('anything', 450000), 450000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_CARBON'), 110000);
+  assert.equal(defaultTtlForModel('carbon-1.0-pro'), 110000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532 neon'), 165000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M427'), 240000);
+  assert.equal(defaultTtlForModel(null), 240000);
+  assert.equal(defaultTtlForModel('anything', 450000), 240000, 'Gemini defaults ignore the fallback; only Claude uses it');
   assert.equal(modelKey('  '), 'unknown');
   assert.equal(modelKey(' MODEL_PLACEHOLDER_M532 '), 'MODEL_PLACEHOLDER_M532');
 });
 
 test('resolveTtlMs uses the model default until a bucket has observations', () => {
-  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532 neon'), 204000, 'no snapping before we know anything');
-  assert.equal(resolveTtlMs({ warmGapMs: null, coldGapMs: null }, 'MODEL_PLACEHOLDER_CARBON'), 120000);
-  assert.equal(resolveTtlMs({ warmGapMs: 300000, coldGapMs: null, samples: 2 }, 'MODEL_PLACEHOLDER_CARBON'), 300000, 'once measured, the learner wins');
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532 neon'), 165000, 'no snapping before we know anything');
+  assert.equal(resolveTtlMs({ warmGapMs: null, coldGapMs: null }, 'MODEL_PLACEHOLDER_CARBON'), 110000);
+  assert.equal(resolveTtlMs({ warmGapMs: 300000, coldGapMs: null, samples: 2 }, 'MODEL_PLACEHOLDER_CARBON'), 150000, 'the Carbon ceiling still wins');
 });
 
 test('on the real machine the enum says nothing, so the label decides the TTL', () => {
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, ''), 300000, 'enum alone carries no carbon/neon');
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 204000);
-  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'gemini 4 carbon (high)'), 120000, 'label matching is case-insensitive');
-  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 204000);
-  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Carbon (High)'), 120000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, ''), 240000, 'enum alone carries no carbon/neon');
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 165000);
+  assert.equal(defaultTtlForModel('MODEL_PLACEHOLDER_M532', 300000, 'gemini 4 carbon (high)'), 110000, 'label matching is case-insensitive');
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Neon (High)'), 165000);
+  assert.equal(resolveTtlMs(null, 'MODEL_PLACEHOLDER_M532', 300000, 'Gemini 4 Carbon (High)'), 110000);
 });

@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '2.1.1';
+  const VERSION = '3.0.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -330,7 +330,7 @@
     if (input.type === 'checkbox') return input.checked;
     const value = Number(input.value);
     if (!Number.isFinite(value)) return 0;
-    if (key === 'warmMinTokens' || key === 'hotCompactMinTokens') return Math.round(value * 1000);
+    if (['warmMinTokens', 'hotCompactMinTokens', 'heavyCompactMinTokens'].includes(key)) return Math.round(value * 1000);
     if (key === 'costPerPingThreshold' || key === 'hitRateThreshold') return value / 100;
     return value;
   }
@@ -349,6 +349,138 @@
     try { fn(JSON.stringify({ id: `c${++seq}`, method, payload: payload ?? {} })); return true; } catch { return false; }
   }
 
+  /** Bodies may arrive as a string, a typed array or an ArrayBuffer; all three are decodable. */
+  function bodyToText(body) {
+    try {
+      if (typeof body === 'string') return body;
+      if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body));
+      if (ArrayBuffer.isView(body)) return new TextDecoder().decode(body);
+    } catch { /* fall through */ }
+    return null;
+  }
+
+  function captureFromText(text, cascadeIdHint) {
+    const stats = globalThis.__emberFetchStats;
+    if (typeof text !== 'string' || text.length > 2000000) { if (stats) stats.skipped = 'size'; return; }
+    let body;
+    try { body = JSON.parse(text); } catch { if (stats) stats.skipped = 'json'; return; }
+    if (!body || typeof body !== 'object') { if (stats) stats.skipped = 'shape'; return; }
+    const cascadeId = body.cascadeId || cascadeIdHint || null;
+    if (!cascadeId) { if (stats) stats.skipped = 'no-cascade'; return; }
+    const items = Array.isArray(body.items) ? body.items : [];
+    if (items.some((item) => item && item.item && item.item.slashCommand)) { if (stats) stats.skipped = 'slash'; return; }
+    const template = {};
+    for (const key of ['cascadeConfig', 'metadata', 'clientType']) {
+      if (body[key] !== undefined) template[key] = body[key];
+    }
+    if (!template.cascadeConfig) { if (stats) stats.skipped = 'no-config'; return; }
+    if (stats) { stats.captured += 1; stats.skipped = null; }
+    setTimeout(() => {
+      try { bridge('template', { cascadeId, template }); } catch { /* ignore */ }
+    }, 0);
+  }
+
+  /**
+   * Capture the renderer's *real* SendUserCascadeMessage body.
+   *
+   * Replaying that exact body (minus `items`) is what makes a ping byte-identical to a user turn:
+   * same system prompt, same tools, same thinking tier. The wrapper is passive — it clones nothing,
+   * parses only that one URL, reports on a 0 ms timer, and never touches the promise chain.
+   */
+  function captureRequestTemplate(init) {
+    try {
+      const stats = globalThis.__emberFetchStats;
+      if (stats) { stats.sends += 1; stats.lastBody = typeof init?.body; }
+      const text = bodyToText(init && init.body);
+      if (text !== null) { captureFromText(text, null); return; }
+      if (stats) stats.skipped = init && init.body ? typeof init.body : 'no-body';
+    } catch { /* ignore */ }
+  }
+
+  let quotaStore;
+  let quotaSignature;
+  let quotaReportAt = 0;
+
+  function reportQuotaGroups(raw, observedAt) {
+    if (!Array.isArray(raw) || !raw.length) return;
+    const groups = raw.slice(0, 16).map((group) => ({
+      displayName: group?.displayName,
+      buckets: Array.isArray(group?.buckets) ? group.buckets.slice(0, 16).map((bucket) => ({
+        bucketId: bucket?.bucketId, window: bucket?.window, disabled: bucket?.disabled === true,
+        remainingFraction: bucket?.remainingFraction, resetTimeMs: bucket?.resetTimeMs, resetTime: bucket?.resetTime,
+      })) : [],
+    }));
+    const signature = JSON.stringify([observedAt, groups]);
+    const now = Date.now();
+    if (signature === quotaSignature && now - quotaReportAt < 30000) return;
+    if (bridge('quota-groups', { groups, observedAt })) {
+      quotaSignature = signature;
+      quotaReportAt = now;
+    }
+  }
+
+  function readPageQuotaGroups() {
+    try {
+      if (!quotaStore) {
+        const root = document.getElementById('root');
+        if (!root) return;
+        const stack = Object.keys(root).filter((key) => /^__react(?:Container|Fiber)\$/.test(key))
+          .map((key) => root[key]?.stateNode?.current ?? root[key]);
+        const seen = new Set();
+        while (stack.length && seen.size < 2048) {
+          const fiber = stack.pop();
+          if (!fiber || seen.has(fiber)) continue;
+          seen.add(fiber);
+          const store = fiber.memoizedProps?.value?.store ?? fiber.memoizedProps?.store;
+          if (typeof store?.getState === 'function' && store.getState()?.modelQuotaApi) {
+            quotaStore = store;
+            break;
+          }
+          stack.push(fiber.return, fiber.sibling, fiber.child);
+        }
+      }
+      const query = quotaStore?.getState()?.modelQuotaApi?.queries?.all;
+      // Never re-label cached data from an older request as a new account observation.
+      if (query?.status !== 'pending') reportQuotaGroups(query?.data?.groups, query?.startedTimeStamp ?? query?.fulfilledTimeStamp);
+    } catch { /* host internals may not be available */ }
+  }
+
+  function watchFetch() {
+    const original = globalThis.fetch;
+    if (typeof original !== 'function') return;
+    let active = true;
+    const patched = function patchedFetch(input, init) {
+      let quotaRequestAt = null;
+      if (active) {
+        try {
+          const url = typeof input === 'string' ? input : (input?.url ?? '');
+          if (url.includes('RetrieveUserQuotaSummary')) quotaRequestAt = Date.now();
+          if (url.includes('SendUserCascadeMessage')) {
+            captureRequestTemplate(init);
+            if (init?.body === undefined && typeof input?.clone === 'function') {
+              input.clone().text().then((text) => { if (active) captureFromText(text, null); }).catch(() => {});
+            }
+          }
+        } catch { /* never break the host's fetch */ }
+      }
+      const promise = original.apply(this, arguments);
+      if (quotaRequestAt !== null) {
+        promise.then(async (response) => {
+          if (!response.ok || !active) return;
+          const data = await response.clone().json();
+          if (active) reportQuotaGroups(data?.response?.groups ?? data?.data?.groups ?? data?.groups, quotaRequestAt);
+        }).catch(() => {});
+      }
+      return promise;
+    };
+    globalThis.fetch = patched;
+    globalThis.__emberFetchHooked = true;
+    return () => {
+      active = false;
+      if (globalThis.fetch === patched) globalThis.fetch = original;
+    };
+  }
+
   const capsule = {
     version: VERSION,
     host: null,
@@ -365,6 +497,9 @@
         this.requestState();
         this.startTicker();
         this.watchFocus();
+        this.restoreFetch = watchFetch();
+        readPageQuotaGroups();
+        this.quotaTicker = setInterval(readPageQuotaGroups, 5000);
       } catch { /* never break the host page */ }
     },
 
@@ -385,13 +520,13 @@
       }
       // Only the countdown ticks locally — the big number is owned by the view model and must stay
       // short (`99% 命中`), never re-expanded into the old long sentence.
-      if (v.warming && Number.isFinite(v.nextPingMs)) {
+      if (v.warming && v.physicallyHot && Number.isFinite(v.nextPingMs)) {
         v.nextPingMs = Math.max(0, v.nextPingMs - 1000);
         v.nextPingText = countdown(v.nextPingMs);
-        v.cacheSub = `${v.nextPingText} 后续命`;
+        v.cacheSub = v.nextPingMs > 0 ? `${v.nextPingText} 后续命` : '';
         if (this.refs.sCache) this.refs.sCache.textContent = v.cacheSub;
       }
-      if (!v.warming && Number.isFinite(v.warmthMs)) {
+      if (!v.warming && v.physicallyHot && Number.isFinite(v.warmthMs)) {
         v.warmthMs = Math.max(0, v.warmthMs - 1000);
         v.warmthWarm = v.warmthMs > 0;
         v.warmthText = countdown(v.warmthMs);
@@ -794,7 +929,7 @@
 
       // Contextual actions: at most two, only what is useful right now.
       if (r.actions) {
-        const signature = JSON.stringify([v?.cascadeId, v?.warming, v?.paused, s.status, v?.contextTokens]);
+        const signature = JSON.stringify([v?.cascadeId, v?.warming, v?.paused, s.status, v?.contextTokens, v?.canHotCompact]);
         if (signature !== this.actionsSignature) {
           this.actionsSignature = signature;
           r.actions.replaceChildren();
@@ -810,7 +945,8 @@
           } else if (v.paused) {
             add('恢复此会话保活', 'resume-conversation');
           } else if (v.warming) {
-            add('立即趁热压缩休眠', 'hibernate');
+            if (v.canHotCompact) add('立即趁热压缩休眠', 'compact-now');
+            else add('立即休眠存断点', 'hibernate');
             add('暂停此会话', 'pause-conversation', 'danger');
           } else if ((v.contextTokens ?? 0) > 20000) {
             add('强制保活此会话', 'warm-conversation');
@@ -856,7 +992,7 @@
         const focused = this.shadow?.activeElement === input;
         if (input.type === 'checkbox') input.checked = Boolean(value);
         else if (!focused) {
-          if (key === 'warmMinTokens' || key === 'hotCompactMinTokens') input.value = String(Math.round(Number(value) / 1000));
+          if (['warmMinTokens', 'hotCompactMinTokens', 'heavyCompactMinTokens'].includes(key)) input.value = String(Math.round(Number(value) / 1000));
           else if (key === 'costPerPingThreshold' || key === 'hitRateThreshold') input.value = String(Number((Number(value) * 100).toFixed(2)));
           else input.value = String(value);
         }
@@ -881,6 +1017,8 @@
     },
 
     dispose() {
+      clearInterval(this.quotaTicker);
+      this.restoreFetch?.();
       try { clearInterval(this.ticker); } catch { /* ignore */ }
       try { clearInterval(this.locWatch); } catch { /* ignore */ }
       this.ticker = null;
@@ -972,6 +1110,15 @@
           </span>
         </div>
 
+        <div class="line">
+          <span class="lbl">超大上下文快压</span>
+          <span class="ctl">
+            <input type="number" min="0" step="10" style="width:50px" data-cfg="heavyCompactMinTokens" aria-label="快压门槛（K）">
+            <span class="unit">K · 静置</span>
+            <input type="number" min="1" style="width:42px" data-cfg="heavyCompactIdleMinutes" aria-label="快压静置分钟">
+            <span class="unit">分</span>
+          </span>
+        </div>
         <div class="line">
           <span class="lbl">最低额度底线</span>
           <span class="ctl">

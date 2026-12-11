@@ -21,7 +21,7 @@ test('tier 2: an expensive ping trips the marginal-cost breaker', () => {
     beforeFraction: 0.64,
     afterFraction: 0.62,
     costPerPingThreshold: 0.002,
-    usage: { inputTokens: '2408', cacheReadTokens: '167490' },
+    usage: { inputTokens: '24080', cacheReadTokens: '167490' },
   });
   assert.equal(result.tripped, true);
   assert.deepEqual(result.reasons, [TRIP.MARGINAL]);

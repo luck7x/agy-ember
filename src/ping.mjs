@@ -21,11 +21,18 @@ export function pingItems(config) {
   return [{ text: config.pingText }];
 }
 
-export function pingRequest({ cascadeId, config, cascadeConfig }) {
-  if (!cascadeConfig?.plannerConfig?.planModel) {
+export function pingRequest({ cascadeId, config, cascadeConfig, template = null }) {
+  const previousModel = template?.cascadeConfig?.plannerConfig?.planModel;
+  const currentModel = cascadeConfig?.plannerConfig?.planModel;
+  const stale = previousModel && currentModel && previousModel !== currentModel;
+  const replay = !stale && template && typeof template === 'object' ? { ...template } : {};
+  delete replay.items;
+  delete replay.cascadeId;
+  const effectiveConfig = replay.cascadeConfig ?? cascadeConfig;
+  if (!effectiveConfig?.plannerConfig?.planModel) {
     throw new Error('ping requires cascadeConfig.plannerConfig.planModel (the server rejects it otherwise)');
   }
-  return { cascadeId, items: pingItems(config), cascadeConfig };
+  return { ...replay, cascadeId, items: pingItems(config), cascadeConfig: effectiveConfig };
 }
 
 export function revertRequest({ cascadeId, targetStepIndex, cascadeConfig }) {
@@ -43,6 +50,7 @@ export async function pingConversation({
   cascadeId,
   config,
   cascadeConfig,
+  template = null,
   stepCountBefore,
   gapMs = null,
   now = () => Date.now(),
@@ -51,7 +59,7 @@ export async function pingConversation({
 }) {
   const targetStepIndex = Math.max(0, stepCountBefore - 1);
 
-  await ls.sendUserCascadeMessage(pingRequest({ cascadeId, config, cascadeConfig }));
+  await ls.sendUserCascadeMessage(pingRequest({ cascadeId, config, cascadeConfig, template }));
 
   const settled = await pollUntil(async () => {
     const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);

@@ -16,6 +16,9 @@ export const DEFAULTS = {
   warmMinTokens: 120000,
   hotCompactEnabled: true,
   hotCompactMinTokens: 180000,
+  // Heavy conversations are compacted early instead of being pinged ten times at 390K.
+  heavyCompactMinTokens: 320000,
+  heavyCompactIdleMinutes: 6,
   maxConcurrentSessions: 0,
   minQuotaPercent: 25,
   showCapsule: true,
@@ -23,7 +26,7 @@ export const DEFAULTS = {
   // --- how to warm --------------------------------------------------------
   pingText: 'Reply OK only. Do not call any tools.',
   pingIntervalRatio: 0.85,
-  ttlFallbackMs: 300000,
+  ttlFallbackMs: 240000,
   expiringRatio: 0.15,
 
   // --- when to stop -------------------------------------------------------
@@ -46,6 +49,8 @@ const NUMBER_BOUNDS = {
   targetWarmMinutes: [1, 1440],
   warmMinTokens: [0, 5000000],
   hotCompactMinTokens: [0, 5000000],
+  heavyCompactMinTokens: [0, 5000000],
+  heavyCompactIdleMinutes: [1, 120],
   maxConcurrentSessions: [0, 10],
   minQuotaPercent: [0, 100],
   pingIntervalRatio: [0.1, 1],
@@ -92,6 +97,7 @@ export function normalizeConfig(raw = {}) {
   out.targetWarmMinutes = Math.round(out.targetWarmMinutes);
   out.maxConcurrentSessions = Math.round(out.maxConcurrentSessions);
   out.quotaSettleConfirmations = Math.round(out.quotaSettleConfirmations);
+  out.heavyCompactIdleMinutes = Math.round(out.heavyCompactIdleMinutes);
   out.revertRetries = Math.round(out.revertRetries);
   out.stateMaxAgeDays = Math.round(out.stateMaxAgeDays);
   return out;

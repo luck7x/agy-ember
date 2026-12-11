@@ -175,22 +175,21 @@ sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会�
 | `warmMinTokens` | `120000` | 比这更小的对话不值得保温 |
 | `hotCompactEnabled` | `true` | 在窗口末段趁热压缩 |
 | `hotCompactMinTokens` | `180000` | 且上下文达到这个规模才压缩 |
+| `heavyCompactMinTokens` | `320000` | 超重会话提前压缩，不在 390K 上反复 ping |
+| `heavyCompactIdleMinutes` | `6` | …用户空闲这么久（且缓存仍热）就压 |
 | `maxConcurrentSessions` | `0` | 同时保活多少个对话——`0` = 不限（所有达标且活跃的会话），`1`–`10` 才限制数量 |
-| `minQuotaPercent` | `25` | 月度地板，低于它一律不 ping |
+| `minQuotaPercent` | `25` | 剩余额度底线，低于它不发付费 ping |
 
-> 地板看的是**当前对话模型自己的** `clientModelConfigs[].quotaInfo.remainingFraction`。
-> `planStatus.availablePromptCredits` 那一对在 Antigravity 2.0 上是静态占位值，只有所有模型都不报
-> 比例时才会回退到它。模型可读名取自 `clientModelConfigs[].label`——轨迹里只有
-> `MODEL_PLACEHOLDER_M532` 这类枚举名。
+额度保护取当前模型原始额度与可用的 **5 小时 / 7 天**额度中的最低值。双桶都有数据时，卡片同时展示两者。
+切换账号会丢弃旧额度快照、清除账号相关熔断，不会主动唤醒历史会话。下一次发言会清除旧的缓存未命中或
+单次扣费熔断；高命中、低新增的 ping 不再因其他对话消耗了账号额度而被误判。
 
-熔断不是"一碰就死"：`budget_floor` 在模型真实额度回到地板以上时自动解除（换号或调低滑块），
-`cache_miss` 在你下一句话后自动解除，只有 `marginal_cost` 需要手动清理。**切换账号**会自动清掉旧号
-造成的熔断，并暂停 ping 直到你亲自发出第一句话把新缓存热起来；上下文超过 ~300K 且连你自己的连续
-发言都命中不了缓存时，会提示 `建议 /compact` 而不再盲发 ping。
+「⚙ 设置」可改超大上下文快压的门槛和静置时间。仅在缓存仍热且符合条件时提供「立即趁热压缩休眠」；
+否则提供「立即休眠存断点」。压缩成功后即时刷新上下文 K 数。
 | `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
 | `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
 | `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
-| `ttlFallbackMs` | `300000` | 无观测模型的起始 TTL（Carbon 120 s、Neon 204 s 已内置） |
+| `ttlFallbackMs` | `240000` | 无观测模型的起始 TTL（Carbon 110 s、Neon 165 s 已内置；Gemini 上限 150/210/300 s） |
 
 | `showCapsule` | `true` | 是否在聊天页显示悬浮胶囊 |
 
@@ -200,7 +199,7 @@ hook 和 CLI。
 ## 自己验证
 
 ```bash
-node --test "tests/*.test.mjs"     # 270 个离线单测，不联网、不花额度
+node --test "tests/*.test.mjs"     # 310 个离线单测，不联网、不花额度
 node bin/probe-ls.mjs              # 对本机 language server 的契约自检
 node bin/ember.mjs status          # 调度器此刻的判断
 node scripts/check-upstream.mjs    # 同行项目有没有学到新东西

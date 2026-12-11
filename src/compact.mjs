@@ -34,11 +34,18 @@ export function compactItems() {
   ];
 }
 
-export function compactRequest({ cascadeId, cascadeConfig }) {
-  if (!cascadeConfig?.plannerConfig?.planModel) {
+export function compactRequest({ cascadeId, cascadeConfig, template = null }) {
+  const previousModel = template?.cascadeConfig?.plannerConfig?.planModel;
+  const currentModel = cascadeConfig?.plannerConfig?.planModel;
+  const stale = previousModel && currentModel && previousModel !== currentModel;
+  const replay = !stale && template && typeof template === 'object' ? { ...template } : {};
+  delete replay.items;
+  delete replay.cascadeId;
+  const effectiveConfig = replay.cascadeConfig ?? cascadeConfig;
+  if (!effectiveConfig?.plannerConfig?.planModel) {
     throw new Error('compact requires cascadeConfig.plannerConfig.planModel (the server rejects it otherwise)');
   }
-  return { cascadeId, items: compactItems(), cascadeConfig };
+  return { ...replay, cascadeId, items: compactItems(), cascadeConfig: effectiveConfig };
 }
 
 export function findCompactCommand(json) {
@@ -52,12 +59,13 @@ export async function compactConversation({
   cascadeId,
   config,
   cascadeConfig,
+  template = null,
   stepCountBefore,
   now = () => Date.now(),
   sleepImpl = sleep,
   log = () => {},
 }) {
-  await ls.sendUserCascadeMessage(compactRequest({ cascadeId, cascadeConfig }));
+  await ls.sendUserCascadeMessage(compactRequest({ cascadeId, cascadeConfig, template }));
 
   const settled = await pollUntil(async () => {
     const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);

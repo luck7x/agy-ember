@@ -48,17 +48,28 @@ userStatus.cascadeModelConfigData.clientModelConfigs[]{
   quotaInfo.{remainingFraction, resetTime} }
 ```
 
-`remainingFraction` is per model, 7 decimals. **`availablePromptCredits` is a legacy Codeium
-placeholder on 2.0** — measured at 500 / 50 000 (1%) on an account whose models reported 63–98%.
-Never use it as the budget floor; use the conversation model's `remainingFraction` (ember falls back
-to the worst model, and only then to the plan pair).
+`GetUserStatus` on LS 2.39.0 returns only one `quotaInfo.remainingFraction` per model; `resetTime`
+is not sufficient to identify both quota windows. `availablePromptCredits` is a legacy placeholder and
+is only a last resort when no model or quota group reports a fraction.
+
+On LS 2.39.0, the read-only `RetrieveUserQuotaSummary({})` RPC returns both windows at
+`response.groups`. The capsule can also passively read the renderer's
+`store.getState().modelQuotaApi.queries.all.data.groups` or clone matching fetch responses; the
+Redux query can be empty in a live window, so the sidecar prefers the direct LS result.
+Groups contain `displayName` and `buckets[]` with `bucketId`, `remainingFraction`, `window`, and
+optional `resetTime` (LS ISO string) or `resetTimeMs` (renderer milliseconds). Bucket IDs such as `gemini-weekly` and `3p-weekly` identify the weekly window;
+other enabled buckets such as `gemini-5h` and `3p-5h` are short-window quota. The capsule reads
+this data without mutating the host; the sidecar merges Gemini, third-party and Argon pools with
+the matching model and uses the minimum of the available fractions, including raw LS quota.
+Only sanitized fields are stored locally. A verified account change invalidates old groups.
 
 `clientModelConfigs[].label` is also the only place the human model name lives: the trajectory's
 `plannerConfig.planModel` is an enum such as `MODEL_PLACEHOLDER_M532`, with no "Carbon"/"Neon" in it.
 
-**Settlement delay.** A value read immediately after a request can spike and drop again minutes
-later. ember therefore reads twice, 25 s apart, and only acts when both reads agree
-(`src/quota.mjs → sampleSettled`).
+**Settlement delay.** Two later readings must agree before an LS quota delta can be attributed to a
+ping. Any account change, running conversation, or growing trajectory invalidates the sample.
+Request usage showing high cache reuse with at most 15K fresh input suppresses marginal-cost
+attribution; it does not bypass the live quota floor.
 
 ### 3.2 `GetAllCascadeTrajectories` — read, ~5 KB for the whole account
 
@@ -314,6 +325,21 @@ There is no `connect-src` and no `default-src`, and the HTML carries no CSP `<me
 also exempt from mixed-content blocking. An HTTP call from the page to a sidecar port would therefore
 have worked. The binding bridge is still the chosen path because it needs no HTTP at all, adds no
 polling in the renderer, and is the same channel the injection already uses.
+
+## 6b. Cache identity and the implicit-cache cliff
+
+Measured 2026-12-11 on this machine:
+
+| Observation | Evidence |
+| :-- | :-- |
+| A ping carrying only `{plannerConfig:{planModel}}` missed the cache at 216 s and at 153 s | audit lines 469 / 483, `cacheReadTokens: null` |
+| The renderer's own body carries more than `items` | captured `SendUserCascadeMessage` body: `cascadeConfig`, `metadata`, `clientType` |
+| Replaying that body keeps the prefix identical | `pingRequest()` spreads the template and replaces `items` only |
+| The generator metadata can carry a fuller planner config | `GetCascadeTrajectory(verbosity: FULL)` → `generatorMetadata[].chatModel.plannerConfig` when present |
+
+So: Carbon 110 s / Neon 165 s / other Gemini 240 s defaults, ceilings 150 / 210 / 300 s, and a hard
+rule that a ping is never sent once `now − lastTouch > ttl × 1.1` (the cache is physically dead by
+then — a 300K cold read is a waste of money).
 
 ## 7. Sidecar UI contract
 

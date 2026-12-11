@@ -3,6 +3,56 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.0.0] — 2026-12-11
+
+A cache-hit and compaction-timing rewrite, driven by five measured failures.
+
+### Cache hits: replay the renderer's own request
+
+- The capsule passively captures the render request's `cascadeConfig`, static `metadata` and
+  `clientType`. Ping and compaction replay these fields with new `items`, excluding per-request
+  metadata. If the model changes, the old template is discarded. A FULL trajectory is a fallback.
+- **The implicit-cache cliff is real**: audit lines 469/483 show Neon High missing at gaps of 153 s and
+  216 s. Defaults are now Carbon **110 s**, Neon **165 s**, other Gemini **240 s**, with hard ceilings
+  of 150 / 210 / 300 s (only explicit-cache Claude may reach 1 h).
+- `observePing` is now a conservative envelope learner: a miss immediately pulls the effective TTL to
+  `gap × 0.78` (floor 60 s); a real hit nudges it up by at most 15 s.
+- The v5 migration resets the aggressive 360 s cache TTL estimates on load.
+- **Zero Cold-Ping Gate**: before sending a ping, `sinceTouch = now − max(lastValidPingAt, settledAt,
+  lastResponseAt)` is compared with `ttl × 1.1`. If the cache is physically dead (sleep, restart, a long
+  pause) the ping is *not sent*; the conversation hibernates with `reason: cache_expired_idle` and a
+  breakpoint. Late cold pings are now zero.
+
+### Compaction: last hot slot, heavy fast lane, no blocking
+
+- The old "last 60 seconds" needle is gone. `decide()` compacts when `remaining ≤ pingInterval × 1.15`
+  **and** the cache is still physically warm (`sinceTouch < ttl × 0.95`) — a 2.5-3.5 minute window.
+- Heavy conversations (`contextTokens ≥ 320 k`) compact after `heavyCompactIdleMinutes` (6) of *user*
+  idleness while the cache is still warm, instead of burning a dozen 390K pings for 45 minutes.
+- Quota settlement runs on later ticks. A concurrent turn, growing trajectory, or account change
+  invalidates attribution. High-hit pings with at most 15K fresh input do not trip marginal cost.
+- Attach and first-view reads measure the paginated tail. After a successful compaction, Ember
+  immediately refreshes context from the checkpoint and hibernates. Both views distinguish manual
+  hot compaction from saving a breakpoint and expose the heavy-compaction settings.
+
+### Correctness and honesty
+
+- Sidecar polls the live account's 5h and weekly buckets about every five seconds, with passive
+  renderer capture as a fallback. The lowest observed fraction drives the floor and the UI shows both windows.
+  A quota jump alone is never an account switch.
+- An expired window is settled first in `decide()`, before the account-warm wait and the cache-limit
+  notice, and the v5 migration turns existing expired-WARM zombies into `HIBERNATING`. An already
+  hibernating conversation is no longer re-hibernated every tick (four identical breakpoints were
+  written in twelve seconds); the breakpoint is written once per window.
+- Switching accounts clears stored quota buckets and quota/cache trips without warming old history.
+  State v6 clears legacy marginal-cost trips; the UI and audit name the actual trip reason.
+- `warming` now requires an open window, a WARM/PREHEAT_COMPACT state and no pending account warm-up,
+  so `保温 0分 / 00:00 / 00:00 后续命` cannot be rendered.
+- The cache card is physically honest: it only lights up when the server was touched within the TTL (or
+  the agent is running). A four-hour-old 99% becomes `已冷却` with `上次命中 99%` as a footnote.
+
+- **310 offline tests** (was 270).
+
 ## [2.1.1] — 2026-12-10
 
 Four chained bugs behind a screenshot that said `0%命中...` or `—`.

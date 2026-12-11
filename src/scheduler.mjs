@@ -24,12 +24,12 @@ import { extractIndex, renderMarkdown, renderSystemMessage } from './handoff.mjs
 import { acquireLock } from './lock.mjs';
 import { ensureDir, handoffMarkdownPath, handoffPath, writeJsonAtomic } from './paths.mjs';
 import { pingConversation } from './ping.mjs';
-import { budgetPercent, modelQuota, parseUserStatus, sampleSettled } from './quota.mjs';
-import { evaluateGuard, cacheHitRate } from './guard.mjs';
+import { budgetPercent, mergeQuotaGroups, modelQuota, parseUserStatus } from './quota.mjs';
+import { evaluateGuard, cacheHitRate, isCacheHitPing } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
 import {
   cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastUsage, listSummaries,
-  measureContext, modelOf, numSteps,
+  measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
 import { defaultTtlForModel, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
@@ -47,6 +47,19 @@ export const SCHEDULER_STATE = {
 };
 
 /**
+ * The newest moment the server's cache was *actually* touched by this conversation.
+ * A cold ping does not warm anything, so `lastValidPingAt` only moves on a real hit.
+ */
+export function lastTouchOf(record) {
+  return Math.max(
+    parseTime(record?.lastValidPingAt) ?? 0,
+    parseTime(record?.settledAt) ?? 0,
+    parseTime(record?.lastResponseAt) ?? 0,
+    parseTime(record?.lastTouchAt) ?? 0,
+  );
+}
+
+/**
  * Pure decision function — this is what the tests drive.
  * @returns {{action: 'idle'|'ping'|'compact'|'hibernate'|'trip', reason: string, waitMs?: number}}
  */
@@ -55,8 +68,20 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   if (!record) return { action: 'idle', reason: 'no_active_conversation' };
   if (record.state === SCHEDULER_STATE.TRIPPED) return { action: 'idle', reason: `tripped:${record.tripReason ?? 'unknown'}` };
   if (isRunning(record.status)) return { action: 'idle', reason: 'conversation_busy' };
-  // A brand-new account has no cache for this conversation: the first ping would be a full-price
-  // 300K read. Wait for the user's own first message to warm the prefix.
+
+  const windowEndsAt = parseTime(record.windowEndsAt);
+  if (windowEndsAt === null) return { action: 'idle', reason: 'no_window' };
+  const remaining = windowEndsAt - nowMs;
+  // v3: an expired window is settled first — before the account-warm wait and the cache-limit
+  // notice — so a conversation that expired hours ago can never sit in WARM saying "保活中 00:00".
+  // A record already hibernating stays quiet: its breakpoint was written once, not every tick
+  // (measured 2026-12-11: four identical breakpoints in twelve seconds).
+  if (remaining <= 0) {
+    return record.state === SCHEDULER_STATE.HIBERNATING
+      ? { action: 'idle', reason: 'hibernating' }
+      : { action: 'hibernate', reason: 'window_closed' };
+  }
+
   if (record.awaitingAccountWarm === true) return { action: 'idle', reason: 'awaiting_account_warm' };
   // The server stopped caching this context; pinging would just buy cold reads.
   if (record.contextOverCacheLimit === true) return { action: 'idle', reason: 'context_over_cache_limit' };
@@ -70,19 +95,33 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   if (contextSize < config.warmMinTokens && record.manualWarm !== true) return { action: 'idle', reason: 'below_warm_min_tokens' };
   if (record.state === SCHEDULER_STATE.HIBERNATING) return { action: 'idle', reason: 'hibernating' };
 
-  const windowEndsAt = parseTime(record.windowEndsAt);
-  if (windowEndsAt === null) return { action: 'idle', reason: 'no_window' };
+  const ttlMs = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+  const interval = Number.isFinite(record.pingIntervalMs) && record.pingIntervalMs > 0
+    ? record.pingIntervalMs
+    : Math.max(30000, Math.round(ttlMs * config.pingIntervalRatio));
+  const touch = lastTouchOf(record);
+  const sinceTouch = touch > 0 ? Math.max(0, nowMs - touch) : null;
+  const physicallyHot = sinceTouch === null || sinceTouch < ttlMs * 0.95;
+  // "Idle" for the heavy-compaction rule means the *user* has stopped, not that our own pings paused.
+  const userTouch = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0);
+  const userIdleMs = userTouch > 0 ? Math.max(0, nowMs - userTouch) : null;
+  const compactAllowed = config.hotCompactEnabled && !record.compactAt && contextSize >= config.hotCompactMinTokens;
 
-  const remaining = windowEndsAt - nowMs;
-  if (remaining <= 0) return { action: 'hibernate', reason: 'window_closed' };
-
-  const expiringAt = parseTime(record.expiringAt) ?? windowEndsAt;
-  if (nowMs >= expiringAt) {
-    const bigEnough = contextSize >= config.hotCompactMinTokens;
-    if (config.hotCompactEnabled && bigEnough && !record.compactAt) {
-      return { action: 'compact', reason: 'window_expiring_hot' };
+  // Heavy conversations are compacted as soon as the user has been idle a few minutes (our pings kept
+  // the cache warm), instead of burning a dozen 390K pings for 45 minutes.
+  if (compactAllowed) {
+    const heavyIdleMs = Math.max(1, config.heavyCompactIdleMinutes ?? 6) * 60000;
+    if (contextSize >= (config.heavyCompactMinTokens ?? 320000)
+      && userIdleMs !== null && userIdleMs >= heavyIdleMs
+      && physicallyHot) {
+      return { action: 'compact', reason: 'heavy_hot_compaction' };
     }
-    return { action: 'hibernate', reason: 'window_expiring' };
+  }
+
+  // Last-Hot-Slot: compact when the budget window has less time left than one more full ping needs,
+  // while the cache is still physically warm — instead of the old 60-second needle.
+  if (compactAllowed && remaining <= interval * 1.15 && physicallyHot) {
+    return { action: 'compact', reason: 'last_hot_slot' };
   }
 
   const nextPingAt = parseTime(record.nextPingAt);
@@ -119,18 +158,46 @@ export function pickActive(state, summaries) {
 export async function attachConversation({ ls, state, cascadeId, config, quota = null, lastActiveAt = null, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
-  const steps = trajectory.steps ?? [];
-  const model = modelOf(trajectory);
+  let steps = trajectory.steps ?? [];
+  let fromIndex = 0;
+  const totalSteps = numSteps(json);
+  if (totalSteps > steps.length) {
+    const tailOffset = Math.max(0, totalSteps - 20);
+    try {
+      const tail = await ls.getTrajectorySteps(cascadeId, tailOffset);
+      if (tail?.steps?.length) {
+        steps = tail.steps;
+        fromIndex = tailOffset;
+      }
+    } catch { /* keep the available page */ }
+  }
+  const model = modelOf({ steps }) ?? modelOf(trajectory);
   const modelLabel = modelQuota(quota, model)?.label ?? null;
   const ttlMs = resolveTtlMs(learnerFor(state, model), model, config.ttlFallbackMs, modelLabel);
-  const checkpointIdx = lastCheckpointIndex(steps, 0);
-  const measured = measureContext({ steps, fromIndex: 0, checkpointIdx });
+  const checkpointIdx = lastCheckpointIndex(steps, fromIndex);
+  const measured = measureContext({ steps, fromIndex, checkpointIdx });
+
+  // Secondary fallback for the request template: a FULL trajectory sometimes exposes the planner
+  // config the renderer actually used. Cheap to try once, and never fatal.
+  let cascadeConfig = cascadeConfigFor(hasUserConfig(steps) ? { steps } : trajectory, { model });
+  if (!hasUserConfig(steps)) {
+    try {
+      const full = await ls.getCascadeTrajectory(cascadeId, { verbosity: 3 });
+      const richer = plannerConfigFromTrajectory(full?.trajectory ?? {});
+      if (richer) {
+        cascadeConfig = { ...(cascadeConfig ?? {}), plannerConfig: { ...(cascadeConfig?.plannerConfig ?? {}), ...richer } };
+      }
+    } catch {
+      // verbosity FULL is a bonus, not a requirement.
+    }
+  }
 
   // Anchor the budget window on the conversation's *real* last activity, not on "now". A history
   // conversation from yesterday would otherwise get a fresh 45-minute window and be pinged for
   // nothing; if its window is already over it goes straight to sleep.
   const existing = state.conversations?.[cascadeId] ?? null;
   const forced = existing?.manualWarm === true;
+  // Use the real last step time from the tail when available.
   const lastStepAt = parseTime(steps.length ? steps[steps.length - 1]?.metadata?.createdAt : null);
   const anchor = Math.max(lastStepAt ?? 0, parseTime(lastActiveAt) ?? 0) || now;
   const windowMs = Math.max(1, config.targetWarmMinutes) * 60000;
@@ -146,12 +213,13 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   const record = updateConversation(state, cascadeId, {
     model,
     modelLabel,
-    cascadeConfig: cascadeConfigFor(trajectory),
+    cascadeConfig,
     contextTokens: measured.tokens ?? contextTokens(trajectory),
     contextSource: measured.source ?? 'generator',
     compactedRecently: measured.compactedRecently === true,
     lastCheckpointIdx: checkpointIdx,
-    stepCount: numSteps(json) || steps.length,
+    stepCount: Math.max(totalSteps, fromIndex + steps.length),
+    lastResponseAt: lastStepAt === null ? null : iso(lastStepAt),
     generatorCount: trajectory.generatorMetadata?.length ?? 0,
     turnHitRate: cacheHitRate(lastUsage(steps)) ?? null,
     ttlMs,
@@ -176,10 +244,9 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
 export function applyUserReturn({ state, record, summary, config, now = Date.now() }) {
   const previousInputAt = parseTime(record.lastUserInputTime);
   const trip = record.tripReason;
-  // A user message re-warms the cache by itself, so a cache_miss trip is meaningless now. A quota
-  // trip and an expensive-ping trip are not: those stay until they clear on their own or a human
-  // clears them.
-  const clearTrip = record.state === SCHEDULER_STATE.TRIPPED && trip === 'cache_miss';
+  // A new user turn invalidates the old ping's hit and cost attribution.
+  const clearTrip = record.state === SCHEDULER_STATE.TRIPPED && ['cache_miss', 'marginal_cost'].includes(trip);
+  clearPendingQuotaChecks(state);
   const keepTrip = record.state === SCHEDULER_STATE.TRIPPED && !clearTrip;
   const wasAwaiting = record.awaitingAccountWarm === true;
 
@@ -249,23 +316,33 @@ export function annotateQuota(record, quota) {
  * still reports the pre-compaction size (measured: 458K for a conversation that was just squashed to
  * ~27K).
  */
-export async function refreshConversation({ ls, record, now = Date.now() }) {
-  const stepCount = record.stepCount ?? 0;
+export async function refreshConversation({ ls, record, now = Date.now(), tailOnly = false }) {
+  let stepCount = record.stepCount ?? 0;
+  const unknownCount = stepCount === 0;
+  if (unknownCount) {
+    try {
+      stepCount = listSummaries(await ls.getAllCascadeTrajectories())
+        .find((summary) => summary.cascadeId === record.cascadeId)?.stepCount ?? 0;
+    } catch { /* fall back to the first page */ }
+  }
   const base = Math.max(0, stepCount - 1);
   const checkpointIdx = record.lastCheckpointIdx ?? null;
-  const wanted = Math.min(
-    record.lastUserInputStepIndex ?? base,
-    checkpointIdx ?? base,
-    Math.max(0, stepCount - 8),
-  );
-  const offset = Math.max(0, Math.min(base, wanted));
-
-  const tail = await ls.getTrajectorySteps(record.cascadeId, offset);
+  const wanted = Math.min(record.lastUserInputStepIndex ?? base, checkpointIdx ?? base, Math.max(0, stepCount - 8));
+  const endOffset = Math.max(0, stepCount - 20);
+  let offset = tailOnly || unknownCount ? endOffset : Math.max(0, Math.min(base, wanted));
+  let tail = await ls.getTrajectorySteps(record.cascadeId, offset);
+  if (offset < endOffset && offset + (tail?.steps?.length ?? 0) < stepCount) {
+    offset = endOffset;
+    tail = await ls.getTrajectorySteps(record.cascadeId, offset);
+  }
   const steps = tail?.steps ?? [];
   if (!steps.length) throw new Error('empty trajectory tail');
 
   const model = modelOf({ steps }) ?? record.model ?? null;
   const modelChanged = Boolean(model && record.model && model !== record.model);
+  if (modelChanged && record.requestTemplate?.cascadeConfig?.plannerConfig?.planModel !== model) {
+    record.requestTemplate = null;
+  }
 
   let cascadeConfig;
   if (hasUserConfig(steps)) {
@@ -274,6 +351,17 @@ export async function refreshConversation({ ls, record, now = Date.now() }) {
     cascadeConfig = record.cascadeConfig;
   } else {
     cascadeConfig = model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null;
+  }
+
+  // v3: the plain step tail does not carry `userInput.userConfig` — only a FULL trajectory does. A
+  // ping with the `{planModel}` stand-in is a *different request* and the server has no cache entry
+  // for it (measured: 155,224 input tokens, 0 cached). Fetch the real config once and keep it.
+  if (!isRichPlannerConfig(cascadeConfig)) {
+    try {
+      const full = await ls.getCascadeTrajectory(record.cascadeId, { verbosity: 3 });
+      const rich = cascadeConfigFor(full?.trajectory);
+      if (isRichPlannerConfig(rich) && rich.plannerConfig.planModel === model) cascadeConfig = rich;
+    } catch { /* keep the available config */ }
   }
 
   const foundCheckpoint = lastCheckpointIndex(steps, offset);
@@ -350,35 +438,72 @@ export function detectAccountSwitch(state, quota) {
   const known = state.accountHash ?? null;
   const hashChanged = Boolean(incoming && known && incoming !== known);
   if (incoming) state.accountHash = incoming;
-  if (hashChanged) return { switched: true, reason: 'account_changed' };
+  if (hashChanged) {
+    state.quotaGroups = null;
+    return { switched: true, reason: 'account_changed' };
+  }
 
-  // The fallback runs whether or not an account field exists: usage only ever goes down, so a
-  // jump of more than 10 points means a different account (or a monthly reset).
+  // v3: when both hashes exist and agree, this is the *same* account — a rising remainingFraction is
+  // the 5-hour window resetting, never a switch. The quota-jump heuristic is only for builds that
+  // expose no account identity at all.
+  if (incoming && known) return { switched: false, reason: 'account_same' };
+
+  // Neither hash is available. A rising remainingFraction can never distinguish a new account from
+  // the 5-hour window rolling over (both jump upward, and a reset can start from any fraction), so a
+  // fraction jump alone is not evidence of a switch. Staying armed is the cheaper mistake: a
+  // genuinely cold prefix is caught by the zero cold-ping gate on the first real ping.
   const fractions = (quota.models ?? [])
     .map((entry) => entry.remainingFraction)
     .filter((value) => Number.isFinite(value));
-  if (!fractions.length) return { switched: false, reason: incoming ? 'account_same' : 'no-signal' };
-
-  const worst = Math.min(...fractions);
-  const previous = state.lastRemainingFraction;
-  state.lastRemainingFraction = worst;
-  if (Number.isFinite(previous) && worst - previous > 0.10) return { switched: true, reason: 'quota_jump' };
-  return { switched: false, reason: incoming ? 'account_same' : 'no-signal' };
+  if (fractions.length) state.lastRemainingFraction = Math.min(...fractions);
+  return { switched: false, reason: incoming || known ? 'account_same' : 'no-signal' };
 }
 
 /** Clear the trips a new account invalidates; the rest stay sticky. */
-export function clearAccountTrips(state) {
+function clearPendingQuotaChecks(state) {
+  for (const record of Object.values(state.conversations ?? {})) record.pendingQuotaCheck = null;
+}
+
+export function clearAccountTrips(state, now = Date.now()) {
+  state.quotaGroups = null;
+  state.quotaAccountChangedAt = now;
+  clearPendingQuotaChecks(state);
   let cleared = 0;
   for (const record of Object.values(state.conversations ?? {})) {
-    const reason = record.tripReason;
+    record.budgetPercent = null;
+    record.modelRemainingFraction = null;
     if (record.state !== SCHEDULER_STATE.TRIPPED) continue;
-    if (reason !== 'budget_floor' && reason !== 'cache_miss') continue;
+    if (!['budget_floor', 'cache_miss', 'marginal_cost'].includes(record.tripReason)) continue;
     record.state = SCHEDULER_STATE.ACTIVE;
     record.tripReason = null;
     record.contextOverCacheLimit = false;
     cleared += 1;
   }
   return cleared;
+}
+
+export function reconcileAccount({ state, quota, now = Date.now(), audit = true, log = () => {} }) {
+  const previous = state.accountHash;
+  const event = detectAccountSwitch(state, quota);
+  if (event.switched) {
+    const cleared = clearAccountTrips(state, now);
+    let waiting = 0;
+    for (const record of Object.values(state.conversations ?? {})) {
+      if (record.state === SCHEDULER_STATE.TRIPPED) continue;
+      record.awaitingAccountWarm = true;
+      waiting += 1;
+    }
+    if (audit) appendAudit(auditEvent('account_switch', { reason: event.reason, cleared, waiting }, { now }));
+    log('info', 'account switch detected', { cleared, waiting });
+  }
+  return previous !== state.accountHash;
+}
+
+export function quotaWithGroups(quota, state) {
+  if (quota?.groupFallback?.length) return quota; // direct LS samples win over cached renderer data
+  const saved = state?.quotaGroups;
+  return quota?.accountHash && saved?.accountHash === quota.accountHash
+    ? mergeQuotaGroups(quota, saved.groups) : quota;
 }
 
 /** Write the handoff index and re-arm the one-shot injection. */
@@ -413,12 +538,14 @@ export async function writeHandoff({ ls, state, cascadeId, config, now = Date.no
 }
 
 export async function readQuota(ls) {
-  try {
-    const json = await ls.getUserStatus();
-    return parseUserStatus(json);
-  } catch {
-    return null;
-  }
+  const [status, summary] = await Promise.allSettled([
+    Promise.resolve().then(() => ls.getUserStatus()),
+    Promise.resolve().then(() => ls.getUserQuotaSummary?.()),
+  ]);
+  if (status.status !== 'fulfilled') return null;
+  const quota = parseUserStatus(status.value);
+  const response = summary.value;
+  return mergeQuotaGroups(quota, response?.response?.groups ?? response?.data?.groups ?? response?.groups);
 }
 
 /** One scheduling pass. Returns the decision plus a suggested wait. */
@@ -504,23 +631,9 @@ export async function tick({
     return { action: 'idle', reason: 'not_armed', waitMs: Math.max(config.pollIntervalMs, 15000) };
   }
 
-  const quota = await readQuota(ls);
-
-  // A different account has no cache for these conversations: clear the trips that switch
-  // invalidates, and wait for the user's own first message to warm the prefix instead of firing a
-  // guaranteed-cold 300K ping.
-  const accountEvent = detectAccountSwitch(state, quota);
-  if (accountEvent.switched) {
-    const cleared = clearAccountTrips(state);
-    let waiting = 0;
-    for (const entry of Object.values(state.conversations ?? {})) {
-      if (entry.state === SCHEDULER_STATE.TRIPPED) continue;
-      entry.awaitingAccountWarm = true;
-      waiting += 1;
-    }
-    if (audit) appendAudit(auditEvent('account_switch', { reason: accountEvent.reason, cleared, waiting }, { now }));
-    log('info', 'account switch detected', { reason: accountEvent.reason, cleared, waiting });
-  }
+  const rawQuota = await readQuota(ls);
+  reconcileAccount({ state, quota: rawQuota, now, audit, log });
+  const quota = quotaWithGroups(rawQuota, state);
 
   const all = await ls.getAllCascadeTrajectories();
   const summaries = listSummaries(all);
@@ -529,11 +642,17 @@ export async function tick({
     return { action: 'idle', reason: 'no_conversations', waitMs: config.pollIntervalMs };
   }
 
+  // Discard contaminated samples even for conversations that will not be selected this tick.
+  for (const record of Object.values(state.conversations ?? {})) {
+    if (record.pendingQuotaCheck && quotaCheckContaminated(record.pendingQuotaCheck, state, summaries)) {
+      record.pendingQuotaCheck = null;
+    }
+  }
   const pool = selectPool(state, summaries, config, now);
   const results = [];
   for (const summary of pool) {
     try {
-      results.push(await tickConversation({ ls, state, config, quota, summary, now, log, audit }));
+      results.push(await tickConversation({ ls, state, config, quota, summary, summaries, now, log, audit }));
     } catch (error) {
       log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
       results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
@@ -553,7 +672,7 @@ export async function tick({
 }
 
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
-export async function tickConversation({ ls, state, config, quota, summary, now = Date.now(), log = () => {}, audit = true } = {}) {
+export async function tickConversation({ ls, state, config, quota, summary, summaries = [summary], now = Date.now(), log = () => {}, audit = true } = {}) {
   const active = summary;
   let record = getConversation(state, active.cascadeId, now);
   record.status = active.status;
@@ -595,6 +714,7 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
       log('warn', 'tail refresh failed; falling back to a full attach', { message: error?.message });
     }
     if (refreshed) {
+      clearPendingQuotaChecks(state);
       // The agent has settled: this is the moment the idle clock starts.
       annotateQuota(record, quota);
 
@@ -614,9 +734,8 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
       record.lastHitRate = null;
       record.settledAfterAccountSwitch = false;
 
-      // The user's own turn just finished, so the cache question is settled: a cache_miss trip from
-      // before it is stale. (A cold, huge, continuous turn is handled by the notice above instead.)
-      if (record.state === SCHEDULER_STATE.TRIPPED && record.tripReason === 'cache_miss') {
+      // A previous ping's hit and cost no longer describe this user turn.
+      if (record.state === SCHEDULER_STATE.TRIPPED && ['cache_miss', 'marginal_cost'].includes(record.tripReason)) {
         record.state = SCHEDULER_STATE.WARM;
         record.tripReason = null;
       }
@@ -674,6 +793,12 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
     if (audit) appendAudit(auditEvent('recover', { cascadeId: active.cascadeId, reason: 'budget_recovered', budgetPercent: quotaPercent }, { now }));
   }
 
+  // Settle the previous ping before deciding whether we can send another paid action.
+  try {
+    await processPendingQuotaCheck({ ls, state, record, config, summaries, now, audit, log });
+  } catch (error) {
+    log('warn', 'quota check failed', { cascadeId: active.cascadeId, message: error?.message });
+  }
   const decision = decide({ record, config, nowMs: now, quotaPercent });
   log('debug', 'decision', { cascadeId: active.cascadeId, ...decision });
 
@@ -684,7 +809,20 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
       return { ...decision, waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
     case 'ping': {
-      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit })), cascadeId: active.cascadeId };
+      // Zero Cold-Ping Gate: if the cache is physically dead (sleep, restart, a long pause), the ping
+      // is guaranteed to be a full-price 300K read. Hibernate with a breakpoint instead.
+      const touch = lastTouchOf(record);
+      const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+      const sinceTouch = touch > 0 ? now - touch : 0;
+      if (touch > 0 && sinceTouch > ttl * 1.1) {
+        log('info', 'cache expired before the ping; sleeping instead', { cascadeId: active.cascadeId, sinceTouch, ttl });
+        return {
+          ...(await runHibernate({ ls, state, record, config, now, log, audit, reason: 'cache_expired_idle' })),
+          cascadeId: active.cascadeId,
+          waitMs: config.pollIntervalMs,
+        };
+      }
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, log, audit })), cascadeId: active.cascadeId };
     }
     case 'compact': {
       return { ...(await runCompact({ ls, state, record, config, now, log, audit })), cascadeId: active.cascadeId };
@@ -698,25 +836,20 @@ export async function tickConversation({ ls, state, config, quota, summary, now 
 }
 
 /**
- * The real idle gap before a ping.
- *
- * Measured 2026-12-10: a conversation pinged yesterday, then talked through many turns today, was
- * measured against the *old* `lastPingAt` and produced a 47,262,210 ms (13 h) "gap". The anchor must
- * be the last moment the server's cache was touched — the newest of the ping, the settle and the last
- * model response.
+ * The real idle gap before a ping. Anchored on the newest moment the cache was touched — a ping,
+ * a settle or the last model response — because an old `lastPingAt` from yesterday produced a
+ * 47,262,210 ms "gap" on this machine (measured 2026-12-10).
  */
 export function pingAnchorGapMs(record, now = Date.now()) {
-  const anchor = Math.max(
-    parseTime(record?.lastPingAt) ?? 0,
-    parseTime(record?.settledAt) ?? 0,
-    parseTime(record?.lastResponseAt) ?? 0,
-  );
+  const anchor = lastTouchOf(record);
   return anchor > 0 ? Math.max(0, now - anchor) : 0;
 }
 
-async function runPing({ ls, state, record, config, quota, quotaPercent, now, log, audit }) {
+async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, log, audit }) {
+  const overlapping = Object.values(state.conversations).some((entry) => entry.pendingQuotaCheck);
+  clearPendingQuotaChecks(state);
   const modelBefore = modelQuota(quota, record.model);
-  const beforeFraction = modelBefore?.remainingFraction ?? null;
+  const beforeFraction = modelBefore?.rawFraction ?? modelBefore?.remainingFraction ?? null;
   const gapMs = pingAnchorGapMs(record, now);
 
   const outcome = await pingConversation({
@@ -724,6 +857,9 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
     cascadeId: record.cascadeId,
     config,
     cascadeConfig: record.cascadeConfig,
+    // The renderer's own request template wins: replaying it keeps the system prompt, tools and
+    // thinking tier byte-identical, which is the whole cache-hit story.
+    template: record.requestTemplate ?? null,
     stepCountBefore: record.stepCount,
     gapMs,
     // Polling must use the real clock: a frozen `now` would make the settle timeout unreachable.
@@ -741,10 +877,14 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
     : null;
   const ttlMs = observation?.ttlMs ?? learnerTtlMs(learnerFor(state, record.model), defaultTtlForModel(record.model, config.ttlFallbackMs));
   const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);
+  const hitRate = cacheShare(outcome.usage);
+  const validHit = outcome.ok && Number.isFinite(hitRate) && hitRate >= config.hitRateThreshold;
 
   Object.assign(record, {
     pings: (record.pings ?? 0) + 1,
     lastPingAt: iso(now),
+    lastValidPingAt: validHit ? iso(now) : record.lastValidPingAt ?? null,
+    lastTouchAt: validHit ? iso(now) : record.lastTouchAt ?? null,
     lastGapMs: gapMs,
     ttlMs,
     pingIntervalMs: interval,
@@ -754,28 +894,26 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
     stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
     lastPingOk: outcome.ok,
     lastPingReason: outcome.reason ?? null,
-    lastHitRate: cacheShare(outcome.usage),
+    lastHitRate: hitRate,
+    // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
+    pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
+      && !summaries.some((summary) => isRunning(summary.status))
+      ? {
+        beforeFraction, dueAt: iso(now + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
+        accountHash: state.accountHash ?? null,
+        totalStepsAtPing: summaries.reduce((total, summary) => total + summary.stepCount, 0),
+        stepsAtPing: Object.fromEntries(summaries.map(({ cascadeId, stepCount }) => [cascadeId, stepCount])),
+      }
+      : null,
   });
 
   let tripped = null;
   if (outcome.ok) {
-    let afterFraction = null;
-    if (beforeFraction !== null) {
-      const settled = await sampleSettled(async () => {
-        const fresh = await readQuota(ls);
-        return modelQuota(fresh, record.model)?.remainingFraction ?? null;
-      }, {
-        settleMs: config.quotaSettleMs,
-        confirmations: config.quotaSettleConfirmations,
-        attempts: Math.max(2, config.quotaSettleConfirmations + 1),
-      });
-      afterFraction = settled.value;
-    }
     const verdict = evaluateGuard({
       budgetPercent: quotaPercent,
       minQuotaPercent: config.minQuotaPercent,
       beforeFraction,
-      afterFraction,
+      afterFraction: null, // the settled sample arrives on a later tick
       costPerPingThreshold: config.costPerPingThreshold,
       usage: outcome.usage,
       hitRateThreshold: config.hitRateThreshold,
@@ -816,7 +954,72 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, now, lo
   };
 }
 
-async function runCompact({ ls, state, record, config, now, log, audit }) {
+/**
+ * Settle a previous ping's quota sample without blocking the tick.
+ *
+ * The old code slept 50-75 s inside `runPing` (two 25 s samples), freezing every other conversation
+ * in the pool. Now the ping records `pendingQuotaCheck` and a later tick reads the settled fraction:
+ * first read at `dueAt`, second read one `quotaSettleMs` later, then the marginal-cost and hit-rate
+ * tiers are evaluated.
+ */
+function quotaCheckContaminated(pending, state, summaries) {
+  return (state && pending.accountHash !== (state.accountHash ?? null))
+    || summaries.some((summary) => isRunning(summary.status)
+      || summary.stepCount > (pending.stepsAtPing?.[summary.cascadeId] ?? (pending.stepsAtPing ? 0 : Infinity)))
+    || summaries.reduce((total, summary) => total + summary.stepCount, 0) > pending.totalStepsAtPing;
+}
+
+export async function processPendingQuotaCheck({ ls, state, record, config, summaries = [], now = Date.now(), audit = true, log = () => {} } = {}) {
+  const pending = record?.pendingQuotaCheck;
+  if (!pending) return null;
+  const discard = () => { record.pendingQuotaCheck = null; return { stage: 'discarded' }; };
+  if (quotaCheckContaminated(pending, state, summaries)) return discard();
+  const due = parseTime(pending.dueAt);
+  if (due === null || now < due) return null;
+
+  const fresh = await readQuota(ls);
+  if (fresh?.accountHash && pending.accountHash && fresh.accountHash !== pending.accountHash) {
+    if (state) reconcileAccount({ state, quota: fresh, now, log, audit });
+    return discard();
+  }
+  const model = modelQuota(fresh, record.model);
+  const fraction = model?.rawFraction ?? model?.remainingFraction ?? null;
+  if (!Number.isFinite(fraction)) {
+    record.pendingQuotaCheck = null;
+    return { stage: 'unreadable' };
+  }
+  if (!Number.isFinite(pending.firstSample)) {
+    record.pendingQuotaCheck = { ...pending, firstSample: fraction, dueAt: iso(now + config.quotaSettleMs) };
+    return { stage: 'first' };
+  }
+  if (Math.abs(pending.firstSample - fraction) > 1e-9) {
+    // Not settled yet: take this reading as the new candidate and ask for one more.
+    record.pendingQuotaCheck = { ...pending, firstSample: fraction, dueAt: iso(now + config.quotaSettleMs) };
+    return { stage: 'unsettled' };
+  }
+
+  record.pendingQuotaCheck = null;
+  const verdict = evaluateGuard({
+    budgetPercent: budgetPercent(quotaWithGroups(fresh, state), record.model),
+    minQuotaPercent: config.minQuotaPercent,
+    beforeFraction: pending.beforeFraction ?? null,
+    afterFraction: fraction,
+    costPerPingThreshold: config.costPerPingThreshold,
+    usage: pending.usage ?? null,
+    hitRateThreshold: config.hitRateThreshold,
+  });
+  if (verdict.tripped) {
+    Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: verdict.reasons[0] });
+    if (audit) appendAudit(auditEvent('trip', {
+      cascadeId: record.cascadeId, reason: verdict.reasons[0], detail: 'settled_quota', quotaPercent: verdict.checks[0]?.detail?.budgetPercent,
+    }, { now }));
+    log('warn', 'settled quota tripped the guard', { cascadeId: record.cascadeId, reasons: verdict.reasons });
+  }
+  return { stage: 'settled', verdict };
+}
+
+export async function runCompact({ ls, state, record, config, now = Date.now(), log = () => {}, audit = true }) {
+  clearPendingQuotaChecks(state);
   Object.assign(record, { state: SCHEDULER_STATE.PREHEAT_COMPACT });
 
   // Write the handoff BEFORE compacting. A future language server may prune old steps once a
@@ -834,13 +1037,25 @@ async function runCompact({ ls, state, record, config, now, log, audit }) {
     cascadeId: record.cascadeId,
     config,
     cascadeConfig: record.cascadeConfig,
+    template: record.requestTemplate ?? null,
     stepCountBefore: record.stepCount,
     now: Date.now,
     log: (level, message, extra) => log(level, message, extra),
   });
 
+  if (outcome.ok) {
+    try {
+      await refreshConversation({ ls, record, now, tailOnly: true });
+    } catch (error) {
+      log('warn', 'post-compact refresh failed', { message: error?.message });
+      record.contextTokens = null;
+      record.contextSource = null;
+    }
+    record.compactedRecently = true;
+  }
   Object.assign(record, {
     state: SCHEDULER_STATE.HIBERNATING,
+    nextPingAt: null,
     compactAt: outcome.ok ? iso(now) : record.compactAt ?? null,
     compactReason: outcome.reason ?? null,
     handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
@@ -858,12 +1073,18 @@ async function runCompact({ ls, state, record, config, now, log, audit }) {
 
   return {
     action: 'compact',
+    ok: outcome.ok,
     reason: outcome.ok ? 'compacted' : `compact_failed:${outcome.reason}`,
     waitMs: config.pollIntervalMs,
   };
 }
 
 async function runHibernate({ ls, state, record, config, now, log, audit, reason }) {
+  const lastWrite = Number.isFinite(Date.parse(record.handoffAt ?? '')) ? Date.parse(record.handoffAt) : null;
+  if (record.state === SCHEDULER_STATE.HIBERNATING && record.hibernateReason === reason
+    && lastWrite !== null && now - lastWrite < 10 * 60000) {
+    return { action: 'hibernate', reason, waitMs: config.pollIntervalMs, skipped: true };
+  }
   let handoff = null;
   try {
     handoff = await writeHandoff({ ls, state, cascadeId: record.cascadeId, config, now, reason });
@@ -873,6 +1094,7 @@ async function runHibernate({ ls, state, record, config, now, log, audit, reason
   Object.assign(record, {
     state: SCHEDULER_STATE.HIBERNATING,
     hibernateReason: reason,
+    handoffAt: new Date(now).toISOString(),
     handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
   });
   if (audit) {
@@ -911,6 +1133,7 @@ export async function runDaemon({
   sleepImpl = sleep,
   lockFile,
   shouldStop = () => false,
+  runTick = tick,
   once = false,
 } = {}) {
   const lock = acquireLock(lockFile, { label: 'ember-daemon' });
@@ -925,7 +1148,7 @@ export async function runDaemon({
     while (!shouldStop()) {
       let waitMs = config.pollIntervalMs;
       try {
-        const result = await tick({ ls, state, config, now: typeof now === 'function' ? now() : now, log });
+        const result = await runTick({ ls, state, config, now: typeof now === 'function' ? now() : now, log });
         waitMs = result.waitMs ?? config.pollIntervalMs;
         backoffMs = 5000;
         if (result.reason === 'not_armed') {

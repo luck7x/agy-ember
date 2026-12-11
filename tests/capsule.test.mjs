@@ -12,7 +12,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '2\.1\.1'/);
+  assert.match(asset, /const VERSION = '3\.0\.0'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -72,7 +72,7 @@ test('the view follows the focused pane, not the pathname', () => {
 
 test('the local ticker never re-expands the short cache text', () => {
   // Regression: tickLocal used to rebuild `命中 · 后续命` every second, undoing the view model.
-  assert.ok(asset.includes('v.cacheSub = `${v.nextPingText} 后续命`'), 'the ticker only refreshes the countdown');
+  assert.ok(asset.includes('v.nextPingMs > 0 ? `${v.nextPingText} 后续命`'), 'the ticker only refreshes a live countdown');
   assert.equal(asset.includes('${v.hitText}命中'), false, 'no long sentence in the ticker');
 });
 
@@ -155,7 +155,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '2.1.1');
+  assert.equal(capsuleVersion(), '3.0.0');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });

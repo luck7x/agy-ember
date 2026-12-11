@@ -190,25 +190,24 @@ The sidecar and `ember daemon` share one file lock, so running both never double
 | `warmMinTokens` | `120000` | do not warm conversations smaller than this |
 | `hotCompactEnabled` | `true` | compact during the last stretch of the window |
 | `hotCompactMinTokens` | `180000` | and only once the context is this big |
+| `heavyCompactMinTokens` | `320000` | heavy conversations compact early instead of pinging at 390K |
+| `heavyCompactIdleMinutes` | `6` | …once the user has been idle this long (cache still warm) |
 | `maxConcurrentSessions` | `0` | how many conversations are kept warm at once — `0` = no limit (every eligible one), `1`–`10` caps it |
-| `minQuotaPercent` | `25` | monthly floor; below it, no paid pings at all |
+| `minQuotaPercent` | `25` | remaining quota floor; below it, no paid pings |
 
-> The floor is judged on **the conversation's own model**
-> (`clientModelConfigs[].quotaInfo.remainingFraction`). The legacy
-> `planStatus.availablePromptCredits` pair is a static placeholder on Antigravity 2.0 and is only used
-> when no model reports a fraction at all. Model names come from `clientModelConfigs[].label`, because
-> the trajectory only carries enums like `MODEL_PLACEHOLDER_M532`.
+The floor uses the lowest of the model's raw quota and the live **5-hour / weekly** buckets when
+available. Both windows appear in the card when reported. Switching accounts discards the old
+quota snapshot and clears account-related trips without waking historical conversations. Your next
+message clears stale cache-miss and marginal-cost trips. A high-hit ping with little fresh input
+is not blamed for account-wide quota movement during another turn.
 
-A trip is not permanent by accident: `budget_floor` releases itself as soon as the model's real
-budget is back above the floor (new account, or a lowered slider), `cache_miss` releases itself on
-your next message, and only `marginal_cost` waits for a manual clear. Switching accounts clears the
-trips the old account caused and pauses pinging until your own first message warms the new cache; a
-conversation above ~300K that even *your* turns cannot cache gets a `建议 /compact` hint instead of
-blind pings.
+The settings gear exposes the heavy-context threshold and idle time. Manual hot compaction is only
+offered while the cache is warm and eligible; otherwise the action saves a breakpoint. Successful
+compaction refreshes the context count immediately.
 | `costPerPingThreshold` | `0.002` | a ping costing more than 0.2% of what was left is a full-price read |
 | `hitRateThreshold` | `0.5` | below this cache-hit share the ping warmed nothing |
 | `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
-| `ttlFallbackMs` | `300000` | starting TTL for a model with no observations (Carbon 120 s, Neon 204 s are built in) |
+| `ttlFallbackMs` | `240000` | starting TTL for a model with no observations (Carbon 110 s, Neon 165 s are built in; Gemini caps at 150/210/300 s) |
 
 | `showCapsule` | `true` | show the floating capsule in the chat page |
 
@@ -218,7 +217,7 @@ belongs to the hook and the CLI.
 ## Verify it yourself
 
 ```bash
-node --test "tests/*.test.mjs"     # 270 offline tests, no network, no quota
+node --test "tests/*.test.mjs"     # 310 offline tests, no network, no quota
 node bin/probe-ls.mjs              # live contract check against your language server
 node bin/ember.mjs status          # what the scheduler believes right now
 node scripts/check-upstream.mjs    # did the peer project learn something new?

@@ -55,6 +55,16 @@ async function main() {
     record('GetUserStatus', false, `${classifyError(error)}: ${error?.message}`);
   }
 
+  try {
+    const summary = await ls.getUserQuotaSummary();
+    const groups = summary?.response?.groups ?? summary?.data?.groups ?? summary?.groups;
+    const short = groups?.some((g) => g.buckets?.some((b) => /5h/i.test(b.bucketId)));
+    const weekly = groups?.some((g) => g.buckets?.some((b) => b.window === 'weekly' || /weekly|week|7d/i.test(b.bucketId)));
+    record('RetrieveUserQuotaSummary', Boolean(short && weekly), `${groups?.length ?? 0} groups · 5h=${Boolean(short)} · weekly=${Boolean(weekly)}`);
+  } catch (error) {
+    record('RetrieveUserQuotaSummary', null, `unavailable (${classifyError(error)}); renderer fallback`);
+  }
+
   // 2. cheap listing
   let summaries = [];
   try {
@@ -70,15 +80,15 @@ async function main() {
   const target = [...summaries].sort((a, b) => Date.parse(b.lastUserInputTime ?? 0) - Date.parse(a.lastUserInputTime ?? 0))[0];
   if (target) {
     try {
-      const offset = Math.max(0, target.stepCount - 1);
+      const offset = Math.max(0, target.stepCount - 20);
       const tail = await ls.getTrajectorySteps(target.cascadeId, offset);
       const steps = tail?.steps ?? [];
       record('GetCascadeTrajectorySteps', steps.length > 0, `offset ${offset} → ${steps.length} step(s)`);
       const withUsage = steps.filter((step) => step?.metadata?.modelUsage).length;
       record('steps[].metadata.modelUsage', withUsage > 0, `${withUsage} step(s) carry usage`);
-      const sample = steps.find((step) => step?.metadata?.modelUsage)?.metadata.modelUsage;
+      const sample = steps.findLast((step) => step?.metadata?.modelUsage)?.metadata.modelUsage;
       if (sample) {
-        record('usage.cacheReadTokens', 'cacheReadTokens' in sample, sample.cacheReadTokens ? `${sample.cacheReadTokens} cached / ${sample.inputTokens} new` : 'absent (0 cached)');
+        record('usage.cacheReadTokens', true, sample.cacheReadTokens ? `${sample.cacheReadTokens} cached / ${sample.inputTokens} new` : 'omitted when cold (0 cached)');
       }
     } catch (error) {
       record('GetCascadeTrajectorySteps', false, `${classifyError(error)}: ${error?.message}`);

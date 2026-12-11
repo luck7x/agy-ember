@@ -69,8 +69,9 @@ const STYLE = `
 
   .row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; margin-bottom: 10px; }
   button { font: inherit; font-size: 11px; color: inherit; cursor: pointer; border-radius: 9px; padding: 7px 6px;
-    background: rgba(255,255,255,.05); border: 1px solid var(--line); width: 100%;
+    background: rgba(255,255,255,.05); border: 1px solid var(--line);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row > button, .presets > button { width: 100%; }
   button:hover { background: rgba(255,193,94,.16); border-color: rgba(255,193,94,.45); }
   button.danger { color: #ffb4b4; border-color: rgba(239,68,68,.4); }
   button.danger:hover { background: rgba(239,68,68,.2); }
@@ -189,7 +190,7 @@ const SCRIPT = `
     $('#bar').style.width = Math.round((v.progress || 0) * 100) + '%';
 
     const actions = $('#actions');
-    const signature = JSON.stringify([v.cascadeId, v.warming, v.paused, s.status, v.contextTokens]);
+    const signature = JSON.stringify([v.cascadeId, v.warming, v.paused, s.status, v.contextTokens, v.canHotCompact]);
     if (actions.dataset.sig !== signature) {
       actions.dataset.sig = signature;
       actions.textContent = '';
@@ -202,7 +203,11 @@ const SCRIPT = `
       };
       if (s.status === 'TRIPPED') add('⚡ 解除暂停恢复保活', 'clear-trip');
       else if (v.paused) add('恢复此会话保活', 'resume-conversation');
-      else if (v.warming) { add('立即趁热压缩休眠', 'hibernate'); add('暂停此会话', 'pause-conversation', 'danger'); }
+      else if (v.warming) {
+        if (v.canHotCompact) add('立即趁热压缩休眠', 'compact-now');
+        else add('立即休眠存断点', 'hibernate');
+        add('暂停此会话', 'pause-conversation', 'danger');
+      }
       else if ((v.contextTokens || 0) > 20000) add('强制保活此会话', 'warm-conversation');
     }
 
@@ -246,7 +251,7 @@ const SCRIPT = `
       if (value === undefined) continue;
       if (input.type === 'checkbox') input.checked = Boolean(value);
       else if (document.activeElement !== input) {
-        input.value = (key === 'warmMinTokens' || key === 'hotCompactMinTokens')
+        input.value = ['warmMinTokens', 'hotCompactMinTokens', 'heavyCompactMinTokens'].includes(key)
           ? String(Math.round(Number(value) / 1000))
           : (key === 'costPerPingThreshold' || key === 'hitRateThreshold')
             ? String(Number((Number(value) * 100).toFixed(2)))
@@ -293,7 +298,7 @@ const SCRIPT = `
     if (input.type === 'checkbox') return input.checked;
     const n = Number(input.value);
     if (!Number.isFinite(n)) return 0;
-    if (key === 'warmMinTokens' || key === 'hotCompactMinTokens') return Math.round(n * 1000);
+    if (['warmMinTokens', 'hotCompactMinTokens', 'heavyCompactMinTokens'].includes(key)) return Math.round(n * 1000);
     if (key === 'costPerPingThreshold' || key === 'hitRateThreshold') return n / 100;
     return n;
   }
@@ -424,6 +429,15 @@ export function renderPanelHtml() {
       <span class="ctl">
         <input type="number" min="0" step="10" data-cfg="hotCompactMinTokens" title="压缩门槛（K）"><span class="unit">K</span>
         <input type="checkbox" class="sw" data-cfg="hotCompactEnabled" aria-label="到期趁热压缩">
+      </span>
+    </div>
+    <div class="line">
+      <span class="lbl">超大上下文快压</span>
+      <span class="ctl">
+        <input type="number" min="0" step="10" style="width:50px" data-cfg="heavyCompactMinTokens" aria-label="快压门槛（K）">
+        <span class="unit">K · 静置</span>
+        <input type="number" min="1" style="width:42px" data-cfg="heavyCompactIdleMinutes" aria-label="快压静置分钟">
+        <span class="unit">分</span>
       </span>
     </div>
     <div class="line">
