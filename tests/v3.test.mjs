@@ -712,3 +712,83 @@ test('a physically warm cache shows the hit rate and the countdown', () => {
   assert.equal(ui.view.cacheText, '99% 命中');
   assert.match(ui.view.cacheSub, /^\d\d:\d\d 后续命$/);
 });
+
+test('a transient send_error retries quickly while hot instead of sleeping a full interval', async () => {
+  const state = {
+    version: 6,
+    armed: true,
+    accountHash: null,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 120000, warmGapMs: 89000, coldGapMs: null, samples: 4, label: 'Gemini 4 Neon (High)' } },
+    conversations: {},
+  };
+  const record = rec({
+    cascadeId: 'cid-eof',
+    attachedAt: new Date(NOW - 400000).toISOString(),
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    stepCount: 20,
+    lastUserInputStepIndex: 18,
+    lastUserInputTime: new Date(NOW - 400000).toISOString(),
+    contextTokens: 122000,
+    ttlMs: 120000,
+    pingIntervalMs: 102000,
+    pings: 4,
+    lastHitRate: 0.984,
+    lastValidPingAt: new Date(NOW - 103000).toISOString(),
+    lastTouchAt: new Date(NOW - 103000).toISOString(),
+    settledAt: new Date(NOW - 384000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    windowEndsAt: new Date(NOW + 38 * 60000).toISOString(),
+  });
+  state.conversations['cid-eof'] = record;
+
+  let attempts = 0;
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'a@test.invalid',
+          cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.95 } }] },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-eof': { stepCount: 20, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 18, lastUserInputTime: new Date(NOW - 400000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { attempts += 1; },
+    async getTrajectorySteps() {
+      if (attempts === 1) {
+        return { steps: [{ type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', errorMessage: { error: { shortError: 'API error: EOF' } } }] };
+      }
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: { modelUsage: { inputTokens: '2049', cacheReadTokens: '123054', outputTokens: '12' } },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  // Attempt 1 hits transient EOF at gap 103 s (29 s hot headroom left before 132 s gate):
+  // must schedule a fast 8 s retry, keep the 98.4% hit rate, and NOT sleep 102 s into hibernation.
+  const first = await tick({ ls, state, config, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(first.reason, 'ping_failed:send_error');
+  assert.equal(record.state, 'WARM');
+  assert.equal(record.pings, 4);
+  assert.equal(record.lastHitRate, 0.984);
+  assert.equal(record.consecutivePingErrors, 1);
+  const retryDelay = Date.parse(record.nextPingAt) - NOW;
+  assert.ok(retryDelay >= 3000 && retryDelay <= 8000, `expected fast retry (3-8 s), got ${retryDelay} ms`);
+
+  // Attempt 2 fires 8 s later (gap 111 s < 132 s), succeeds with 98.4% hit, and keeps warming.
+  const second = await tick({ ls, state, config, now: NOW + retryDelay, save: false, reload: false, audit: false });
+  assert.equal(second.reason, 'ping_ok');
+  assert.equal(record.state, 'WARM');
+  assert.equal(record.pings, 5);
+  assert.equal(record.consecutivePingErrors, 0);
+  assert.ok(record.lastHitRate > 0.98);
+});

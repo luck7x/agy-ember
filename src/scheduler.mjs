@@ -265,6 +265,7 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
     tripReason: keepTrip ? trip : null,
     activityPending: true,
     compactAt: null,
+    consecutivePingErrors: 0,
     lastSeenAt: iso(now),
   });
   state.activeCascadeId = record.cascadeId;
@@ -875,26 +876,38 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       label: record.modelLabel ?? modelBefore?.label ?? null,
     })
     : null;
-  const ttlMs = observation?.ttlMs ?? learnerTtlMs(learnerFor(state, record.model), defaultTtlForModel(record.model, config.ttlFallbackMs));
+  const label = record.modelLabel ?? modelBefore?.label ?? '';
+  const ttlMs = observation?.ttlMs ?? resolveTtlMs(learnerFor(state, record.model), record.model, config.ttlFallbackMs, label);
   const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);
   const hitRate = cacheShare(outcome.usage);
   const validHit = outcome.ok && Number.isFinite(hitRate) && hitRate >= config.hitRateThreshold;
+  const transientError = !outcome.ok && (outcome.reason === 'send_error' || outcome.reason === 'no_response');
+  const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
+  const touch = lastTouchOf(record);
+  const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttlMs * 1.1) - now) : 0;
+  // A single upstream SSE EOF must not sleep a full ping interval and let a hot cache die into
+  // `cache_expired_idle`. Retry quickly (3-8 s) up to twice while the cache still has hot headroom.
+  const canFastRetry = transientError && consecutivePingErrors <= 2 && remainingHotMs > 4000;
+  const nextDelayMs = canFastRetry
+    ? Math.min(8000, Math.max(3000, Math.floor(remainingHotMs / 2)))
+    : interval;
 
   Object.assign(record, {
-    pings: (record.pings ?? 0) + 1,
+    pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
     lastPingAt: iso(now),
     lastValidPingAt: validHit ? iso(now) : record.lastValidPingAt ?? null,
     lastTouchAt: validHit ? iso(now) : record.lastTouchAt ?? null,
     lastGapMs: gapMs,
     ttlMs,
     pingIntervalMs: interval,
-    nextPingAt: iso(now + interval),
+    nextPingAt: iso(now + nextDelayMs),
     state: SCHEDULER_STATE.WARM,
     dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
     stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
     lastPingOk: outcome.ok,
     lastPingReason: outcome.reason ?? null,
-    lastHitRate: hitRate,
+    lastHitRate: outcome.ok || hitRate !== null ? hitRate : (record.lastHitRate ?? null),
+    consecutivePingErrors,
     // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
     pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
       && !summaries.some((summary) => isRunning(summary.status))
@@ -948,7 +961,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   return {
     action: 'ping',
     reason: outcome.ok ? (tripped ? `ping_tripped:${tripped}` : 'ping_ok') : `ping_failed:${outcome.reason}`,
-    waitMs: tripped ? config.pollIntervalMs : interval,
+    waitMs: tripped ? config.pollIntervalMs : nextDelayMs,
     usage: outcome.usage ?? null,
     tripped,
   };
