@@ -184,7 +184,9 @@ export function observePing(learner, {
   const cached = numeric(usage?.cacheReadTokens) ?? 0;
   const input = numeric(usage?.inputTokens) ?? 0;
   const total = input + cached;
-  const hitRate = total > 0 ? cached / total : 0;
+  // Missing usage telemetry (e.g. step reverted before modelUsage attached) is NOT a cache miss.
+  if (total <= 0) return state;
+  const hitRate = cached / total;
   const warm = hitRate >= hitRateThreshold && cached > 0;
 
   state.samples += 1;

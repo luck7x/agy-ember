@@ -868,7 +868,9 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     log: (level, message, extra) => log(level, message, extra),
   });
 
-  const observation = outcome.ok
+  const hitRate = cacheShare(outcome.usage);
+  const hasUsage = outcome.ok && outcome.usage !== null && outcome.usage !== undefined && Number.isFinite(hitRate);
+  const observation = hasUsage
     ? recordPingObservation(state, record.model, {
       gapMs,
       usage: outcome.usage,
@@ -879,8 +881,10 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const label = record.modelLabel ?? modelBefore?.label ?? '';
   const ttlMs = observation?.ttlMs ?? resolveTtlMs(learnerFor(state, record.model), record.model, config.ttlFallbackMs, label);
   const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);
-  const hitRate = cacheShare(outcome.usage);
-  const validHit = outcome.ok && Number.isFinite(hitRate) && hitRate >= config.hitRateThreshold;
+  const validHit = hasUsage && hitRate >= config.hitRateThreshold;
+  // A completed ping whose usage telemetry never arrived still ran on the server and touched the
+  // cache — keep lastTouchAt advancing so the Zero Cold-Ping Gate does not falsely hibernate it.
+  const touched = validHit || (outcome.ok && !hasUsage);
   const transientError = !outcome.ok && (outcome.reason === 'send_error' || outcome.reason === 'no_response');
   const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
   const touch = lastTouchOf(record);
@@ -895,8 +899,8 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   Object.assign(record, {
     pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
     lastPingAt: iso(now),
-    lastValidPingAt: validHit ? iso(now) : record.lastValidPingAt ?? null,
-    lastTouchAt: validHit ? iso(now) : record.lastTouchAt ?? null,
+    lastValidPingAt: touched ? iso(now) : record.lastValidPingAt ?? null,
+    lastTouchAt: touched ? iso(now) : record.lastTouchAt ?? null,
     lastGapMs: gapMs,
     ttlMs,
     pingIntervalMs: interval,
@@ -906,7 +910,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
     lastPingOk: outcome.ok,
     lastPingReason: outcome.reason ?? null,
-    lastHitRate: outcome.ok || hitRate !== null ? hitRate : (record.lastHitRate ?? null),
+    lastHitRate: hasUsage ? hitRate : (record.lastHitRate ?? null),
     consecutivePingErrors,
     // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
     pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !isCacheHitPing(outcome.usage, config.hitRateThreshold)

@@ -3,6 +3,11 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.0.3] — 2026-12-13
+
+- **Wait for `metadata.modelUsage` before reverting a ping step**: `pingConversation()` previously broke out of polling the instant a streaming `PLANNER_RESPONSE` appeared, reverting the step before `modelUsage` attached and returning `{ ok: true, usage: null }`.
+- **Never treat missing usage telemetry as a cache miss**: `observePing()` and `runPing()` now ignore `usage: null` instead of slashing the learned TTL by `0.78×` and freezing `lastTouchAt` (which falsely tripped the Zero Cold-Ping Gate before the hot-compaction slot could fire).
+
 ## [3.0.2] — 2026-12-13
 
 - **Fast retry on transient upstream ping errors (`send_error` / `no_response`)**: previously a single transient SSE `EOF` slept a full ping interval (~100 s), letting a hot 98%-hit session cross the Zero Cold-Ping Gate and prematurely hibernate into `已冷却 / 免保`. Ember now retries up to twice in 3–8 s while the cache still has hot headroom, and preserves `lastHitRate` and `pings` across failed sends.

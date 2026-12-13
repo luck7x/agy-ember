@@ -122,3 +122,26 @@ test('a ping that never gets an answer times out instead of hanging', async () =
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'no_response');
 });
+
+test('a streaming PLANNER_RESPONSE waits for modelUsage before reverting', async () => {
+  let polls = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      polls += 1;
+      if (polls === 1) return { steps: [{ type: STEP.PLANNER_RESPONSE, metadata: {} }] };
+      return { steps: answered };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': { stepCount: 5 } } }; },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, true);
+  assert.equal(polls, 2, 'must wait for modelUsage instead of reverting on the bare streaming step');
+  assert.equal(result.usage.cacheReadTokens, '167490');
+});

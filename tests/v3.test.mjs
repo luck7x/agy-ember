@@ -792,3 +792,63 @@ test('a transient send_error retries quickly while hot instead of sleeping a ful
   assert.equal(record.consecutivePingErrors, 0);
   assert.ok(record.lastHitRate > 0.98);
 });
+
+test('missing usage telemetry on an ok ping never poisons TTL or stalls lastTouchAt', async () => {
+  const state = {
+    version: 6,
+    armed: true,
+    accountHash: null,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 210000, warmGapMs: 179000, coldGapMs: null, samples: 6, label: 'Gemini 4 Neon (High)' } },
+    conversations: {},
+  };
+  const record = rec({
+    cascadeId: 'cid-nousage',
+    attachedAt: new Date(NOW - 400000).toISOString(),
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532' } },
+    stepCount: 20,
+    lastUserInputStepIndex: 18,
+    lastUserInputTime: new Date(NOW - 400000).toISOString(),
+    contextTokens: 166000,
+    ttlMs: 210000,
+    pingIntervalMs: 178500,
+    pings: 3,
+    lastHitRate: 0.988,
+    lastValidPingAt: new Date(NOW - 179000).toISOString(),
+    lastTouchAt: new Date(NOW - 179000).toISOString(),
+    settledAt: new Date(NOW - 600000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+    windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+  });
+  state.conversations['cid-nousage'] = record;
+
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'a@test.invalid',
+          cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.90 } }] },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-nousage': { stepCount: 20, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 18, lastUserInputTime: new Date(NOW - 400000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() {},
+    async getTrajectorySteps() { return { steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: {} }] }; },
+    async revertToCascadeStep() {},
+  };
+
+  const result = await tick({
+    ls, state, config: normalizeConfig({ pingSettleTimeoutMs: 6000, pollIntervalMs: 1000 }),
+    now: NOW, save: false, reload: false, audit: false,
+  });
+  assert.equal(result.reason, 'ping_ok');
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 210000, 'missing usage must not slash TTL');
+  assert.equal(record.ttlMs, 210000);
+  assert.equal(record.lastHitRate, 0.988, 'preserve previous known hit rate');
+  assert.equal(record.lastTouchAt, new Date(NOW).toISOString(), 'completed ping still advances lastTouchAt');
+});

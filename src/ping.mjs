@@ -61,14 +61,21 @@ export async function pingConversation({
 
   await ls.sendUserCascadeMessage(pingRequest({ cascadeId, config, cascadeConfig, template }));
 
+  let firstAnsweredAt = null;
+  const usageGraceMs = 5000;
   const settled = await pollUntil(async () => {
     const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
     const steps = tail?.steps ?? [];
     if (!steps.length) return null;
     const failed = errorStep(steps);
     if (failed) return { steps, failed };
-    const answered = steps.some((step) => step.type === STEP.PLANNER_RESPONSE || lastUsage(steps));
-    return answered ? { steps, failed: null } : null;
+    if (lastUsage(steps)) return { steps, failed: null };
+    // PLANNER_RESPONSE can appear while streaming before metadata.modelUsage is attached; reverting
+    // immediately destroys the step before telemetry lands and turns a 99%-hit ping into usage=null.
+    if (!steps.some((step) => step.type === STEP.PLANNER_RESPONSE)) return null;
+    const t = now();
+    if (firstAnsweredAt === null) firstAnsweredAt = t;
+    return t - firstAnsweredAt >= usageGraceMs ? { steps, failed: null } : null;
   }, {
     timeoutMs: config.pingSettleTimeoutMs,
     intervalMs: Math.min(4000, Math.max(1000, Math.round(config.pollIntervalMs / 2))),
