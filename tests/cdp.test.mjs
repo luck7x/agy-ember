@@ -80,13 +80,17 @@ test('the window path yields the conversation id the capsule follows', () => {
   assert.equal(cascadeIdFromPath(null), null);
 });
 
-test('only loopback https chat pages are injected into', () => {
+test('only loopback http(s) chat pages are injected into', () => {
   assert.equal(isChatPage({ type: 'page', url: 'https://127.0.0.1:50812/c/abc?project=x' }), true);
+  assert.equal(isChatPage({ type: 'page', url: 'http://127.0.0.1:52724/c/abc?project=x' }), true);
   assert.equal(isChatPage({ type: 'page', url: 'https://localhost:50812/c/abc' }), true);
+  assert.equal(isChatPage({ type: 'page', url: 'http://localhost:52724/', title: 'Antigravity' }), true);
   assert.equal(isChatPage({ type: 'page', url: 'https://127.0.0.1:50812/', title: 'Antigravity' }), true);
+  assert.equal(isChatPage({ type: 'page', url: 'http://127.0.0.1:3000/', title: 'Local Dev App' }), false);
   assert.equal(isChatPage({ type: 'page', url: 'https://example.com/c/abc' }), false);
-  assert.equal(isChatPage({ type: 'page', url: 'http://127.0.0.1:50812/c/abc' }), false);
+  assert.equal(isChatPage({ type: 'page', url: 'http://example.com/c/abc' }), false);
   assert.equal(isChatPage({ type: 'iframe', url: 'https://127.0.0.1:50812/c/abc' }), false);
+  assert.equal(isChatPage({ type: 'page', url: 'data:text/html,<h1>loading</h1>' }), false);
   assert.equal(isChatPage(null), false);
 });
 

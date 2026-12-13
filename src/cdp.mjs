@@ -49,11 +49,11 @@ export function readActivePort(file = defaultActivePortFile()) {
   }
 }
 
-/** A chat page is an https page served by the local language server. */
+/** A chat page is a loopback http(s) page served by the local Antigravity UI server. */
 export function isChatPage(target) {
   if (!target || target.type !== 'page') return false;
   const url = String(target.url ?? '');
-  if (!/^https:\/\/(127\.0\.0\.1|localhost):\d+\//.test(url)) return false;
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost):\d+\//.test(url)) return false;
   return url.includes('/c/') || /Antigravity/i.test(String(target.title ?? ''));
 }
 

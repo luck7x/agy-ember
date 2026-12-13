@@ -3,6 +3,10 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.0.1] — 2026-12-13
+
+- **Compatibility fix for newer Antigravity desktop builds**: allow loopback `http://127.0.0.1:<port>/` and `http://localhost:<port>/` chat page targets in `isChatPage()` (in addition to `https://`), restoring floating capsule injection after the client switched its local UI origin from HTTPS to HTTP.
+
 ## [3.0.0] — 2026-12-11
 
 A cache-hit and compaction-timing rewrite, driven by five measured failures.
