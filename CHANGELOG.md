@@ -3,6 +3,11 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.1.0] — 2026-12-13
+
+- **Per-window warm duration + global default**: each conversation can now override the global default warm duration (`record.customWarmMinutes`) directly from a compact one-row selector on the main card (`默认 / 15分 / 30分 / 45分 / 60分 / 90分`) or via an arbitrary minute input in Settings (`本窗独立时长`), without affecting other windows.
+- **Immediate window recalculation**: changing a conversation's duration via `set-warm-minutes` updates its `windowEndsAt` and `expiringAt` right away; changing the global default (`默认保活时长`) updates all open default-following windows while preserving conversations with custom overrides.
+
 ## [3.0.3] — 2026-12-13
 
 - **Wait for `metadata.modelUsage` before reverting a ping step**: `pingConversation()` previously broke out of polling the instant a streaming `PLANNER_RESPONSE` appeared, reverting the step before `modelUsage` attached and returning `{ ok: true, usage: null }`.

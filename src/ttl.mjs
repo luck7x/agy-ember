@@ -127,6 +127,14 @@ export function estimateTtlMs({ warmGapMs = null, coldGapMs = null, fallbackMs =
   return snapDownToSafeTier(fallbackMs);
 }
 
+/** Per-conversation warm duration override (minutes), falling back to global `targetWarmMinutes`. */
+export function effectiveWarmMinutes(record, config = {}) {
+  const custom = Number(record?.customWarmMinutes);
+  if (Number.isFinite(custom) && custom >= 1) return Math.min(1440, Math.round(custom));
+  const fallback = Number(config?.targetWarmMinutes);
+  return Number.isFinite(fallback) && fallback >= 1 ? Math.min(1440, Math.round(fallback)) : 45;
+}
+
 /**
  * Everything the scheduler needs for one conversation window.
  * `expiringAt` is when the *budget window* enters its last stretch — that is where

@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.0.3';
+  const VERSION = '3.1.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -182,6 +182,15 @@
     :host([data-theme="light"]) .presets button { background: rgba(160,110,30,.06); border-color: rgba(160,110,30,.16); }
     .presets button.on { background: rgba(255,193,94,.26); border-color: rgba(255,193,94,.55); color: #ffe4b5; }
     :host([data-theme="light"]) .presets button.on { color: #7a4409; }
+    .win-warm { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+    .win-warm[hidden] { display: none; }
+    .win-warm-head { display: flex; align-items: center; justify-content: space-between; font-size: 10px; opacity: .68; }
+    .win-presets { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; }
+    .win-presets button { width: 100%; padding: 3px 1px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 10px;
+      color: inherit; background: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    :host([data-theme="light"]) .win-presets button { background: rgba(160,110,30,.05); border-color: rgba(160,110,30,.15); }
+    .win-presets button.on { background: rgba(255,193,94,.26); border-color: rgba(255,193,94,.55); color: #ffe4b5; }
+    :host([data-theme="light"]) .win-presets button.on { color: #7a4409; }
 
     .sw {
       appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 18px; border-radius: 999px;
@@ -515,7 +524,8 @@
       if (Number.isFinite(v.remainingMs) && v.warming) {
         v.remainingMs = Math.max(0, v.remainingMs - 1000);
         v.remainingText = countdown(v.remainingMs);
-        v.warmText = `${v.remainingText} / ${this.state.config.targetWarmMinutes}分`;
+        const mins = v.effectiveWarmMinutes ?? this.state.config.targetWarmMinutes;
+        v.warmText = `${v.remainingText} / ${mins}分${v.customWarmMinutes != null ? '·自定' : ''}`;
         if (this.refs.mRemaining) this.refs.mRemaining.textContent = v.remainingText;
       }
       // Only the countdown ticks locally — the big number is owned by the view model and must stay
@@ -671,6 +681,11 @@
         mRemaining: shadow.querySelector('[data-f="m-remaining"]'),
         sRemaining: shadow.querySelector('[data-f="s-remaining"]'),
         bar: shadow.querySelector('[data-f="bar"]'),
+        winWarm: shadow.querySelector('[data-f="win-warm"]'),
+        winWarmLbl: shadow.querySelector('[data-f="win-warm-lbl"]'),
+        winPresets: shadow.querySelectorAll('[data-win-preset]'),
+        winInput: shadow.querySelector('[data-win-cfg="customWarmMinutes"]'),
+        winRow: shadow.querySelector('[data-f="win-row"]'),
         actions: shadow.querySelector('[data-f="actions"]'),
         pool: shadow.querySelector('[data-f="pool"]'),
         poolTitle: shadow.querySelector('[data-f="pool-title"]'),
@@ -782,12 +797,35 @@
           return;
         }
 
+        const winPreset = target?.closest?.('[data-win-preset]')?.getAttribute('data-win-preset');
+        if (winPreset !== null && winPreset !== undefined) {
+          const cascadeId = this.state?.view?.cascadeId ?? null;
+          if (!cascadeId) return;
+          const minutes = Number(winPreset) > 0 ? Number(winPreset) : null;
+          this.request('set-warm-minutes', { cascadeId, minutes });
+          return;
+        }
+
+        if (target?.closest?.('[data-win-reset]')) {
+          const cascadeId = this.state?.view?.cascadeId ?? null;
+          if (cascadeId) this.request('set-warm-minutes', { cascadeId, minutes: null });
+          return;
+        }
+
         const preset = target?.closest?.('[data-preset]')?.getAttribute('data-preset');
         if (preset) this.patch({ targetWarmMinutes: Number(preset) });
       });
 
       shadow.addEventListener('change', (event) => {
         const target = event.target;
+        if (target?.getAttribute?.('data-win-cfg') === 'customWarmMinutes') {
+          const cascadeId = this.state?.view?.cascadeId ?? null;
+          if (!cascadeId) return;
+          const raw = String(target.value ?? '').trim();
+          const minutes = raw === '' || Number(raw) <= 0 ? null : Math.round(Number(raw));
+          this.request('set-warm-minutes', { cascadeId, minutes });
+          return;
+        }
         const key = target?.getAttribute?.('data-cfg') ?? target?.getAttribute?.('data-mirror');
         if (!key) return;
         this.patch({ [key]: coerce(key, target) });
@@ -926,6 +964,23 @@
       if (r.mRemaining) r.mRemaining.textContent = v ? (v.warming ? v.remainingText : '免保') : '—';
       if (r.sRemaining) r.sRemaining.textContent = v?.warmText ?? '';
       if (r.bar) r.bar.style.width = `${Math.round((v?.progress ?? 0) * 100)}%`;
+      if (r.winWarm) r.winWarm.hidden = !v?.cascadeId;
+      if (r.winWarmLbl && v) {
+        const defMin = s.config?.targetWarmMinutes ?? 45;
+        r.winWarmLbl.textContent = v.customWarmMinutes != null
+          ? `本窗保活时长 · 独立 ${v.customWarmMinutes}分`
+          : `本窗保活时长 · 跟随默认 (${defMin}分)`;
+      }
+      r.winPresets?.forEach((button) => {
+        const val = Number(button.getAttribute('data-win-preset'));
+        const active = v?.customWarmMinutes == null ? val === 0 : val === Number(v.customWarmMinutes);
+        button.classList.toggle('on', active);
+      });
+      if (r.winRow) r.winRow.hidden = !v?.cascadeId;
+      if (r.winInput && this.shadow?.activeElement !== r.winInput) {
+        r.winInput.value = v?.customWarmMinutes != null ? String(v.customWarmMinutes) : '';
+        r.winInput.placeholder = String(s.config?.targetWarmMinutes ?? 45);
+      }
 
       // Contextual actions: at most two, only what is useful right now.
       if (r.actions) {
@@ -1064,6 +1119,14 @@
             </div>
           </div>
           <div class="bar"><i data-f="bar"></i></div>
+          <div class="win-warm" data-f="win-warm" hidden>
+            <div class="win-warm-head"><span data-f="win-warm-lbl">本窗保活时长</span></div>
+            <div class="win-presets">
+              <button data-win-preset="0">默认</button><button data-win-preset="15">15分</button>
+              <button data-win-preset="30">30分</button><button data-win-preset="45">45分</button>
+              <button data-win-preset="60">60分</button><button data-win-preset="90">90分</button>
+            </div>
+          </div>
         </div>
 
         <div class="row" data-f="actions"></div>
@@ -1081,13 +1144,21 @@
         </div>
 
         <div class="line">
-          <span class="lbl">保活时长</span>
+          <span class="lbl">默认保活时长</span>
           <span class="ctl"><input type="number" min="1" max="1440" step="1" data-cfg="targetWarmMinutes"><span class="unit">分钟</span></span>
         </div>
         <div class="presets">
           <button data-preset="15">15分</button><button data-preset="30">30分</button>
           <button data-preset="45">45分</button><button data-preset="60">60分</button>
           <button data-preset="90">90分</button>
+        </div>
+        <div class="line" data-f="win-row" hidden>
+          <span class="lbl">本窗独立时长</span>
+          <span class="ctl">
+            <input type="number" min="1" max="1440" step="1" placeholder="默认" data-win-cfg="customWarmMinutes" aria-label="本窗独立保活时长">
+            <span class="unit">分</span>
+            <button class="pillbtn" data-win-reset>默认</button>
+          </span>
         </div>
 
         <div class="line">

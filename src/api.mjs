@@ -13,10 +13,11 @@
 import { mergeConfig } from './config.mjs';
 import { formatQuota, sanitizeQuotaGroups } from './quota.mjs';
 import { arm, disarm, getConversation, listConversations, saveState, setConfig } from './state.mjs';
+import { effectiveWarmMinutes } from './ttl.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '3.0.0';
+export const VERSION = '3.1.0';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -35,8 +36,8 @@ export const WRITABLE_CONFIG = new Set([
 
 export const ACTIONS = new Set([
   'arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation',
-  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'template',
-  'compact-now', 'quota-groups',
+  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'set-warm-minutes',
+  'template', 'compact-now', 'quota-groups',
 ]);
 
 /**
@@ -85,6 +86,20 @@ export const KNOWN_ROUTES = {
 
 export function json(status, body) {
   return { status, contentType: 'application/json', body: JSON.stringify(body) };
+}
+
+export function syncDefaultWarmWindows(state, config, at = Date.now()) {
+  for (const entry of listConversations(state)) {
+    if (entry.customWarmMinutes != null) continue;
+    if (entry.state !== 'WARM' && entry.state !== 'ACTIVE') continue;
+    const anchor = Math.max(Date.parse(entry.settledAt ?? '') || 0, Date.parse(entry.lastResponseAt ?? '') || 0) || at;
+    const effective = effectiveWarmMinutes(entry, config);
+    const endsAt = anchor + effective * 60000;
+    const ttlMs = Number.isFinite(entry.ttlMs) && entry.ttlMs > 0 ? entry.ttlMs : (config.ttlFallbackMs ?? 240000);
+    const expiringMs = Math.max(60000, Math.round(ttlMs * (config.expiringRatio ?? 0.15)));
+    entry.windowEndsAt = new Date(endsAt).toISOString();
+    entry.expiringAt = new Date(endsAt - expiringMs).toISOString();
+  }
 }
 
 export function validatePatch(patch) {
@@ -177,6 +192,11 @@ export function createApi(ctx = {}) {
       setConfig(state, checked.patch);
       if (checked.patch.enabled === true) arm(state, now());
       if (checked.patch.enabled === false) disarm(state);
+      // When the global default warm duration changes, update active/warm conversations that follow
+      // the global default (leaving conversations with a per-window override untouched).
+      if (checked.patch.targetWarmMinutes !== undefined) {
+        syncDefaultWarmWindows(state, readConfig(), now());
+      }
       persist(state);
       return json(200, { ok: true, applied: checked.patch, state: snapshot() });
     }
@@ -335,6 +355,39 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         startWindow({ record, config: config(), learner: null, now: now() });
         persist(state);
         return { ok: true, cascadeId, manualWarm: true };
+      }
+
+      case 'set-warm-minutes': {
+        if (!record) return { ok: false, error: '没有可操作的会话' };
+        const raw = payload.minutes;
+        if (raw === null || raw === '' || raw === undefined || Number(raw) <= 0) {
+          record.customWarmMinutes = null;
+        } else {
+          const parsed = Math.min(1440, Math.max(1, Math.round(Number(raw))));
+          if (!Number.isFinite(parsed)) return { ok: false, error: '时长无效' };
+          record.customWarmMinutes = parsed;
+        }
+        const resolved = config();
+        const at = now();
+        const effective = effectiveWarmMinutes(record, resolved);
+        const anchor = Math.max(
+          Date.parse(record.settledAt ?? '') || 0,
+          Date.parse(record.lastResponseAt ?? '') || 0,
+        ) || at;
+        const base = (record.state === 'WARM' || record.state === 'ACTIVE') ? anchor : at;
+        const endsAt = base + effective * 60000;
+        const ttlMs = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : (resolved.ttlFallbackMs ?? 240000);
+        const expiringMs = Math.max(60000, Math.round(ttlMs * (resolved.expiringRatio ?? 0.15)));
+        record.windowEndsAt = new Date(endsAt).toISOString();
+        record.expiringAt = new Date(endsAt - expiringMs).toISOString();
+        persist(state);
+        return {
+          ok: true,
+          cascadeId,
+          customWarmMinutes: record.customWarmMinutes,
+          effectiveWarmMinutes: effective,
+          windowEndsAt: record.windowEndsAt,
+        };
       }
 
       case 'template': {

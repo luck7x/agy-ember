@@ -13,7 +13,7 @@
  */
 
 import { budgetPercent, modelQuota } from './quota.mjs';
-import { learnerTtlMs, defaultTtlForModel, resolveTtlMs } from './ttl.mjs';
+import { learnerTtlMs, defaultTtlForModel, effectiveWarmMinutes, resolveTtlMs } from './ttl.mjs';
 
 export const UI_STATUS = {
   OFF: 'OFF',
@@ -135,7 +135,7 @@ export function deriveStatus({ config = {}, armed = false, record = null } = {})
 export function windowProgress({ record, config, now }) {
   const ends = Date.parse(record?.windowEndsAt ?? '');
   if (!Number.isFinite(ends)) return 0;
-  const total = Math.max(1, (config?.targetWarmMinutes ?? 45) * 60000);
+  const total = Math.max(1, effectiveWarmMinutes(record, config) * 60000);
   const elapsed = total - (ends - now);
   return Math.min(1, Math.max(0, elapsed / total));
 }
@@ -388,6 +388,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
 
   const pool = poolOf(state, config, now, viewId);
 
+  const customWarmMinutes = Number.isFinite(Number(record?.customWarmMinutes)) && Number(record?.customWarmMinutes) >= 1
+    ? Math.min(1440, Math.round(Number(record.customWarmMinutes)))
+    : null;
+  const effectiveWarm = effectiveWarmMinutes(record, config);
+
   const view = record
     ? {
       cascadeId: record.cascadeId,
@@ -440,8 +445,12 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       sinceTouchMs,
       cacheTone: physicallyHot ? 'hot' : 'cold',
       remainingMs,
+      customWarmMinutes,
+      effectiveWarmMinutes: effectiveWarm,
       remainingText: warming ? formatCountdown(remainingMs) : '无需保活',
-      warmText: warming ? `${formatCountdown(remainingMs)} / ${config.targetWarmMinutes}分` : '无需保活',
+      warmText: warming
+        ? `${formatCountdown(remainingMs)} / ${effectiveWarm}分${customWarmMinutes !== null ? '·自定' : ''}`
+        : (customWarmMinutes !== null ? `本窗 ${customWarmMinutes}分` : '无需保活'),
       progress: warming ? windowProgress({ record, config, now }) : 0,
       tripReason: record.tripReason ?? null,
       tripText: record.tripReason ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护') : null,

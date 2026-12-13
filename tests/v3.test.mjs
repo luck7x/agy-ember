@@ -852,3 +852,55 @@ test('missing usage telemetry on an ok ping never poisons TTL or stalls lastTouc
   assert.equal(record.lastHitRate, 0.988, 'preserve previous known hit rate');
   assert.equal(record.lastTouchAt, new Date(NOW).toISOString(), 'completed ping still advances lastTouchAt');
 });
+
+test('per-window customWarmMinutes overrides global default independently per conversation', async () => {
+  const { createApi, createActions } = await import('../src/api.mjs');
+  const { effectiveWarmMinutes } = await import('../src/ttl.mjs');
+  const { startWindow } = await import('../src/scheduler.mjs');
+
+  const state = {
+    version: 6,
+    armed: true,
+    viewCascadeId: 'cid-a',
+    activeCascadeId: 'cid-a',
+    config: normalizeConfig({ targetWarmMinutes: 45 }),
+    learners: {},
+    conversations: {
+      'cid-a': rec({ cascadeId: 'cid-a', state: 'WARM', settledAt: new Date(NOW).toISOString(), windowEndsAt: new Date(NOW + 45 * 60000).toISOString() }),
+      'cid-b': rec({ cascadeId: 'cid-b', state: 'WARM', settledAt: new Date(NOW).toISOString(), windowEndsAt: new Date(NOW + 45 * 60000).toISOString() }),
+    },
+  };
+  const readConfig = () => normalizeConfig(state.config);
+  const api = createApi({
+    readState: () => state,
+    readConfig,
+    persist: () => {},
+    act: createActions({ readState: () => state, readConfig, persist: () => {}, now: () => NOW }),
+    now: () => NOW,
+  });
+
+  // Set cid-a independently to 90 min; cid-b stays on global default 45 min.
+  const r1 = await api({ method: 'POST', path: '/api/action', body: { action: 'set-warm-minutes', cascadeId: 'cid-a', minutes: 90 } });
+  assert.equal(r1.status, 200);
+  assert.equal(state.conversations['cid-a'].customWarmMinutes, 90);
+  assert.equal(effectiveWarmMinutes(state.conversations['cid-a'], readConfig()), 90);
+  assert.equal(effectiveWarmMinutes(state.conversations['cid-b'], readConfig()), 45);
+  assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 90 * 60000);
+
+  // Changing global default to 30 min updates cid-b immediately, but leaves cid-a at 90 min.
+  const r2 = await api({ method: 'POST', path: '/api/config', body: { patch: { targetWarmMinutes: 30 } } });
+  assert.equal(r2.status, 200);
+  assert.equal(Date.parse(state.conversations['cid-b'].windowEndsAt), NOW + 30 * 60000);
+  assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 90 * 60000);
+
+  // startWindow honors the per-window override on subsequent turns too.
+  startWindow({ record: state.conversations['cid-a'], config: readConfig(), now: NOW + 1000 });
+  assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 1000 + 90 * 60000);
+
+  // Resetting cid-a back to default (minutes: null) follows the global default again.
+  const r3 = await api({ method: 'POST', path: '/api/action', body: { action: 'set-warm-minutes', cascadeId: 'cid-a', minutes: null } });
+  assert.equal(r3.status, 200);
+  assert.equal(state.conversations['cid-a'].customWarmMinutes, null);
+  assert.equal(effectiveWarmMinutes(state.conversations['cid-a'], readConfig()), 30);
+  assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 30 * 60000);
+});

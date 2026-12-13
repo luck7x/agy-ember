@@ -212,6 +212,9 @@ async function runOnce() {
         stateModule.setConfig(state, checked.patch);
         if (checked.patch.enabled === true) stateModule.arm(state, Date.now());
         if (checked.patch.enabled === false) stateModule.disarm(state);
+        if (checked.patch.targetWarmMinutes !== undefined) {
+          apiModule.syncDefaultWarmWindows(state, mergeConfig(mergeConfig(DEFAULTS, state.config), configFromEnv()), Date.now());
+        }
         stateModule.saveState(state);
         return { ok: true, applied: checked.patch };
       }

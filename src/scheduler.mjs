@@ -31,7 +31,7 @@ import {
   cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastUsage, listSummaries,
   measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
-import { defaultTtlForModel, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
+import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
 /** Above this the server stops serving the prefix from cache, even for the user's own turns. */
@@ -200,11 +200,12 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   // Use the real last step time from the tail when available.
   const lastStepAt = parseTime(steps.length ? steps[steps.length - 1]?.metadata?.createdAt : null);
   const anchor = Math.max(lastStepAt ?? 0, parseTime(lastActiveAt) ?? 0) || now;
-  const windowMs = Math.max(1, config.targetWarmMinutes) * 60000;
+  const targetWarmMinutes = effectiveWarmMinutes(existing, config);
+  const windowMs = targetWarmMinutes * 60000;
   const expired = !forced && (now - anchor) > windowMs;
 
   const plan = planWarm({
-    targetWarmMinutes: config.targetWarmMinutes,
+    targetWarmMinutes,
     ttlMs,
     ratio: config.pingIntervalRatio,
     expiringRatio: config.expiringRatio,
@@ -279,7 +280,7 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
 export function startWindow({ record, config, learner = null, now = Date.now() }) {
   const ttlMs = resolveTtlMs(learner, record.model, config.ttlFallbackMs, record.modelLabel ?? '');
   const plan = planWarm({
-    targetWarmMinutes: config.targetWarmMinutes,
+    targetWarmMinutes: effectiveWarmMinutes(record, config),
     ttlMs,
     ratio: config.pingIntervalRatio,
     expiringRatio: config.expiringRatio,
@@ -575,7 +576,8 @@ export function selectPool(state, summaries, config, now = Date.now()) {
 
     const lastAt = parseTime(summary.lastUserInputTime);
     const running = isRunning(summary.status);
-    const fresh = lastAt !== null && (now - lastAt) <= windowMs;
+    const convWindowMs = effectiveWarmMinutes(record, config) * 60000;
+    const fresh = lastAt !== null && (now - lastAt) <= convWindowMs;
     const warmish = Boolean(record) && (
       record.state === SCHEDULER_STATE.WARM
       || record.state === SCHEDULER_STATE.PREHEAT_COMPACT

@@ -79,7 +79,7 @@ test('GET /api/health and /api/conversations', async () => {
   const box = sandbox();
   const health = JSON.parse((await box.handler({ method: 'GET', path: '/api/health' })).body);
   assert.equal(health.ok, true);
-  assert.match(health.version, /^3\.0\./);
+  assert.match(health.version, /^3\.\d+\./);
 
   const list = JSON.parse((await box.handler({ method: 'GET', path: '/api/conversations' })).body);
   assert.equal(list.conversations.length, 1);

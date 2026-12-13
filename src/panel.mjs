@@ -99,6 +99,11 @@ const STYLE = `
   .presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 9px; }
   .presets button { padding: 5px 2px; font-size: 10.5px; }
   .presets button.on { background: rgba(255,193,94,.24); border-color: rgba(255,193,94,.55); }
+  .win-warm { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+  .win-warm-head { display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--muted); }
+  .win-presets { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; }
+  .win-presets button { width: 100%; padding: 3px 1px; border-radius: 6px; font-size: 10px; }
+  .win-presets button.on { background: rgba(255,193,94,.24); border-color: rgba(255,193,94,.55); color: var(--accent); }
 
   .sw { appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 18px; border-radius: 999px;
     position: relative; cursor: pointer; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.16);
@@ -188,6 +193,26 @@ const SCRIPT = `
     $('#m-remaining').textContent = v.warming ? (v.remainingText || '--:--') : '免保';
     $('#s-remaining').textContent = v.warmText || '';
     $('#bar').style.width = Math.round((v.progress || 0) * 100) + '%';
+    const winWarm = $('#win-warm');
+    if (winWarm) winWarm.hidden = !v.cascadeId;
+    const defMin = (s.config && s.config.targetWarmMinutes) || 45;
+    if ($('#win-warm-lbl') && v.cascadeId) {
+      $('#win-warm-lbl').textContent = v.customWarmMinutes != null
+        ? '本窗保活时长 · 独立 ' + v.customWarmMinutes + '分'
+        : '本窗保活时长 · 跟随默认 (' + defMin + '分)';
+    }
+    document.querySelectorAll('[data-win-preset]').forEach((btn) => {
+      const val = Number(btn.dataset.winPreset);
+      const active = v.customWarmMinutes == null ? val === 0 : val === Number(v.customWarmMinutes);
+      btn.classList.toggle('on', active);
+    });
+    const winRow = $('#win-row');
+    if (winRow) winRow.hidden = !v.cascadeId;
+    const winInput = $('#win-input');
+    if (winInput && document.activeElement !== winInput) {
+      winInput.value = v.customWarmMinutes != null ? String(v.customWarmMinutes) : '';
+      winInput.placeholder = String(defMin);
+    }
 
     const actions = $('#actions');
     const signature = JSON.stringify([v.cascadeId, v.warming, v.paused, s.status, v.contextTokens, v.canHotCompact]);
@@ -331,6 +356,22 @@ const SCRIPT = `
       catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
+    const winPreset = event.target.closest('[data-win-preset]');
+    if (winPreset) {
+      const cascadeId = state && state.view ? state.view.cascadeId : null;
+      if (!cascadeId) return;
+      const minutes = Number(winPreset.dataset.winPreset) > 0 ? Number(winPreset.dataset.winPreset) : null;
+      try { paint((await call('/api/action', { action: 'set-warm-minutes', cascadeId, minutes })).state); }
+      catch (e) { $('#note').textContent = String(e.message || e); }
+      return;
+    }
+    if (event.target.closest('#win-reset')) {
+      const cascadeId = state && state.view ? state.view.cascadeId : null;
+      if (!cascadeId) return;
+      try { paint((await call('/api/action', { action: 'set-warm-minutes', cascadeId, minutes: null })).state); }
+      catch (e) { $('#note').textContent = String(e.message || e); }
+      return;
+    }
     const preset = event.target.closest('[data-preset]');
     if (preset) {
       try { paint((await call('/api/config', { patch: { targetWarmMinutes: Number(preset.dataset.preset) } })).state); }
@@ -346,6 +387,19 @@ const SCRIPT = `
   });
 
   document.addEventListener('change', async (event) => {
+    if (event.target.id === 'win-input') {
+      const cascadeId = state && state.view ? state.view.cascadeId : null;
+      if (!cascadeId) return;
+      const raw = String(event.target.value || '').trim();
+      const minutes = raw === '' || Number(raw) <= 0 ? null : Math.round(Number(raw));
+      try {
+        const r = await call('/api/action', { action: 'set-warm-minutes', cascadeId, minutes });
+        paint(r.state);
+        $('#note').textContent = '已保存';
+        setTimeout(() => { if ($('#note').textContent === '已保存') $('#note').textContent = ''; }, 2000);
+      } catch (e) { $('#note').textContent = String(e.message || e); }
+      return;
+    }
     const key = event.target.dataset && event.target.dataset.cfg;
     if (!key) return;
     try {
@@ -389,6 +443,14 @@ export function renderPanelHtml() {
         <div class="metric"><div class="k">保活剩余</div><div class="v" id="m-remaining">—</div><div class="s" id="s-remaining"></div></div>
       </div>
       <div class="bar"><i id="bar"></i></div>
+      <div class="win-warm" id="win-warm" hidden>
+        <div class="win-warm-head"><span id="win-warm-lbl">本窗保活时长</span></div>
+        <div class="win-presets">
+          <button data-win-preset="0">默认</button><button data-win-preset="15">15分</button>
+          <button data-win-preset="30">30分</button><button data-win-preset="45">45分</button>
+          <button data-win-preset="60">60分</button><button data-win-preset="90">90分</button>
+        </div>
+      </div>
     </div>
 
     <div class="row" id="actions"></div>
@@ -406,13 +468,21 @@ export function renderPanelHtml() {
     </div>
 
     <div class="line">
-      <span class="lbl">保活时长</span>
+      <span class="lbl">默认保活时长</span>
       <span class="ctl"><input type="number" min="1" max="1440" step="1" data-cfg="targetWarmMinutes"><span class="unit">分钟</span></span>
     </div>
     <div class="presets">
       <button data-preset="15">15分</button><button data-preset="30">30分</button>
       <button data-preset="45">45分</button><button data-preset="60">60分</button>
       <button data-preset="90">90分</button>
+    </div>
+    <div class="line" id="win-row" hidden>
+      <span class="lbl">本窗独立时长</span>
+      <span class="ctl">
+        <input type="number" min="1" max="1440" step="1" id="win-input" placeholder="默认" aria-label="本窗独立保活时长">
+        <span class="unit">分</span>
+        <button class="pillbtn" id="win-reset">默认</button>
+      </span>
     </div>
 
     <div class="line">
