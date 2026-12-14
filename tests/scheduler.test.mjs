@@ -200,12 +200,12 @@ test('startWindow starts the clock from now and uses the per-model TTL', () => {
 
   const learned = { cascadeId: 'd', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: learned, config, learner: { warmGapMs: 300000, coldGapMs: 600000, samples: 4 }, now: NOW });
-  assert.equal(learned.ttlMs, 210000, 'a measured bucket wins, but Neon is capped at 3.5 minutes');
+  assert.equal(learned.ttlMs, 190000, 'a measured bucket wins, but Neon is capped at 190 s');
 
   const polluted = { cascadeId: 'e', model: 'MODEL_PLACEHOLDER_M532 neon' };
   startWindow({ record: polluted, config, learner: { warmGapMs: 47262210, coldGapMs: null, samples: 5 }, now: NOW });
-  assert.equal(polluted.ttlMs, 210000, 'the polluted sample can never produce a huge interval');
-  assert.equal(polluted.pingIntervalMs, Math.round(210000 * 0.85));
+  assert.equal(polluted.ttlMs, 190000, 'the polluted sample can never produce a huge interval');
+  assert.equal(polluted.pingIntervalMs, Math.round(190000 * 0.85));
 });
 
 test('recordPingObservation keeps each model in its own bucket', () => {
@@ -224,7 +224,7 @@ test('recordPingObservation keeps each model in its own bucket', () => {
   });
 
   assert.equal(state.learners['MODEL_PLACEHOLDER_CARBON'].warmGapMs, 100000, 'carbon keeps its own warm bound');
-  assert.equal(state.learners['MODEL_PLACEHOLDER_M532 neon'].coldGapMs, 200000, 'a neon miss does not touch carbon');
+  assert.equal(state.learners['MODEL_PLACEHOLDER_M532 neon'].coldGapMs, 190000, 'a neon miss does not touch carbon');
   assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_CARBON').coldGapMs, null);
   assert.equal(neon.learner.samples, 1);
 });
@@ -992,7 +992,7 @@ test('each conversation keeps its own window and its own learner bucket', async 
   const carbon = state.conversations['cid-carbon'];
   assert.equal(neon.lastGapMs, 200000, 'each ping measures its own gap');
   assert.equal(carbon.lastGapMs, 30000);
-  assert.equal(state.learners['MODEL_PLACEHOLDER_M534'].coldGapMs, 200000);
+  assert.equal(state.learners['MODEL_PLACEHOLDER_M534'].coldGapMs, 190000);
   assert.equal(state.learners['MODEL_PLACEHOLDER_M427'].coldGapMs, 30000);
   assert.notEqual(neon.nextPingAt, carbon.nextPingAt, 'each conversation schedules its own next ping');
 });

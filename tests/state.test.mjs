@@ -16,7 +16,7 @@ function tmpDir() {
 test('a missing state file yields defaults instead of throwing', () => {
   const file = path.join(tmpDir(), 'state.json');
   const state = loadState(file);
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
   assert.equal(state.config.targetWarmMinutes, 45);
   assert.deepEqual(state.conversations, {});
 });
@@ -38,7 +38,7 @@ test('loadState repairs a corrupt file', () => {
   const file = path.join(dir, 'state.json');
   fs.writeFileSync(file, '{ not json');
   const state = loadState(file);
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
 });
 
 test('normalizeState re-validates the config it finds on disk', () => {
@@ -89,7 +89,7 @@ test('a v1 state file migrates: no pin, and the old default pool size becomes 0 
   assert.equal('pinnedCascadeId' in state.conversations['cid-old'], false);
   assert.equal(state.config.maxConcurrentSessions, 0, 'a stored 1 was the v1 default, not a choice');
   assert.equal(state.config.targetWarmMinutes, 30, 'a real choice is kept');
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
 });
 
 test('a v2 state file migrates its default pool size of 3 to unlimited', () => {
@@ -125,7 +125,7 @@ test('a v3 state clamps polluted Gemini learners and re-schedules warm windows',
     },
   }, now);
 
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 210000, 'the 13-hour sample is clamped to the Neon ceiling');
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 190000, 'the 13-hour sample is clamped to the Neon ceiling');
   assert.equal(state.learners.MODEL_PLACEHOLDER_M427.warmGapMs, 150000);
   assert.equal(state.learners.MODEL_PLACEHOLDER_M427.coldGapMs, 150000);
   assert.equal(state.learners.MODEL_PLACEHOLDER_M402.warmGapMs, 2400000, 'Claude keeps its explicit-cache hour');
@@ -172,7 +172,7 @@ test('TTL learners are per model and never bleed into each other', () => {
 
   assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_CARBON').warmGapMs, 90000);
   assert.equal(learnerFor(state, 'MODEL_PLACEHOLDER_M532 neon').warmGapMs, 240000);
-  assert.deepEqual(learnerFor(state, 'MODEL_PLACEHOLDER_UNKNOWN'), { warmGapMs: null, coldGapMs: null, samples: 0, label: null });
+  assert.deepEqual(learnerFor(state, 'MODEL_PLACEHOLDER_UNKNOWN'), { warmGapMs: null, coldGapMs: null, samples: 0, label: null, history: [] });
   assert.equal(listLearners(state).length, 2);
 });
 

@@ -28,8 +28,9 @@ import { budgetPercent, mergeQuotaGroups, modelQuota, parseUserStatus } from './
 import { evaluateGuard, cacheHitRate, isCacheHitPing } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
 import {
-  cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastUsage, listSummaries,
-  measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
+  cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastStepTimestamp, lastUsage,
+  lastUsageTimestamp, lastUserInputIndex, listSummaries, measureContext, modelOf, numSteps,
+  plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
 import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
@@ -48,15 +49,28 @@ export const SCHEDULER_STATE = {
 
 /**
  * The newest moment the server's cache was *actually* touched by this conversation.
- * A cold ping does not warm anything, so `lastValidPingAt` only moves on a real hit.
+ * Prefers direct server-touch timestamps (`lastValidPingAt`, `lastResponseAt`, `lastTouchAt`)
+ * over `settledAt` (which includes client poll latency), falling back to `settledAt` only when
+ * no direct timestamp exists.
  */
 export function lastTouchOf(record) {
+  const response = parseTime(record?.lastResponseAt) ?? 0;
+  const settled = parseTime(record?.settledAt) ?? 0;
+  const turnTouch = response > 0 ? response : settled;
   return Math.max(
     parseTime(record?.lastValidPingAt) ?? 0,
-    parseTime(record?.settledAt) ?? 0,
-    parseTime(record?.lastResponseAt) ?? 0,
     parseTime(record?.lastTouchAt) ?? 0,
+    turnTouch,
   );
+}
+
+/** True when a record is a blank skeleton that has never been attached to its trajectory. */
+export function isUnattached(record) {
+  return Boolean(record)
+    && !record.cascadeConfig
+    && !record.model
+    && record.lastUserInputStepIndex === null
+    && (record.stepCount ?? 0) === 0;
 }
 
 /**
@@ -155,7 +169,7 @@ export function pickActive(state, summaries) {
 }
 
 /** Attach = the one expensive read per conversation. Everything after that is tail reads. */
-export async function attachConversation({ ls, state, cascadeId, config, quota = null, lastActiveAt = null, now = Date.now() }) {
+export async function attachConversation({ ls, state, cascadeId, config, quota = null, summary = null, lastActiveAt = null, now = Date.now() }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
   let steps = trajectory.steps ?? [];
@@ -197,12 +211,13 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   // nothing; if its window is already over it goes straight to sleep.
   const existing = state.conversations?.[cascadeId] ?? null;
   const forced = existing?.manualWarm === true;
-  // Use the real last step time from the tail when available.
-  const lastStepAt = parseTime(steps.length ? steps[steps.length - 1]?.metadata?.createdAt : null);
-  const anchor = Math.max(lastStepAt ?? 0, parseTime(lastActiveAt) ?? 0) || now;
+  const running = isRunning(summary?.status);
+  // Prefer the real server completion timestamp from the newest usage/step in the tail.
+  const lastStepAt = parseTime(lastUsageTimestamp(steps)) ?? parseTime(lastStepTimestamp(steps));
+  const anchor = Math.max(lastStepAt ?? 0, parseTime(lastActiveAt ?? summary?.lastUserInputTime) ?? 0) || now;
   const targetWarmMinutes = effectiveWarmMinutes(existing, config);
   const windowMs = targetWarmMinutes * 60000;
-  const expired = !forced && (now - anchor) > windowMs;
+  const expired = !forced && !running && (now - anchor) > windowMs;
 
   const plan = planWarm({
     targetWarmMinutes,
@@ -211,7 +226,13 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     expiringRatio: config.expiringRatio,
     nowMs: anchor,
   });
+  const userIdx = summary?.lastUserInputStepIndex ?? lastUserInputIndex(steps, fromIndex) ?? existing?.lastUserInputStepIndex ?? null;
+  const userTime = summary?.lastUserInputTime ?? existing?.lastUserInputTime ?? null;
   const record = updateConversation(state, cascadeId, {
+    title: summary?.title || existing?.title || '',
+    status: summary?.status ?? existing?.status ?? null,
+    lastUserInputStepIndex: userIdx,
+    lastUserInputTime: userTime,
     model,
     modelLabel,
     cascadeConfig,
@@ -219,20 +240,56 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     contextSource: measured.source ?? 'generator',
     compactedRecently: measured.compactedRecently === true,
     lastCheckpointIdx: checkpointIdx,
-    stepCount: Math.max(totalSteps, fromIndex + steps.length),
-    lastResponseAt: lastStepAt === null ? null : iso(lastStepAt),
+    stepCount: Math.max(totalSteps, fromIndex + steps.length, summary?.stepCount ?? 0),
+    settledAt: lastStepAt === null && !lastActiveAt && !summary?.lastUserInputTime ? existing?.settledAt ?? null : iso(anchor),
+    lastResponseAt: lastStepAt === null ? (lastActiveAt || summary?.lastUserInputTime ? iso(anchor) : null) : iso(lastStepAt),
+    lastTouchAt: lastStepAt === null && !lastActiveAt && !summary?.lastUserInputTime ? existing?.lastTouchAt ?? null : iso(anchor),
     generatorCount: trajectory.generatorMetadata?.length ?? 0,
     turnHitRate: cacheHitRate(lastUsage(steps)) ?? null,
     ttlMs,
     pingIntervalMs: plan.pingIntervalMs,
     windowEndsAt: iso(plan.windowEndsAt),
     expiringAt: iso(plan.expiringAt),
-    nextPingAt: expired ? null : iso(anchor + plan.pingIntervalMs),
-    state: expired ? SCHEDULER_STATE.HIBERNATING : SCHEDULER_STATE.WARM,
+    nextPingAt: (expired || running) ? null : iso(anchor + plan.pingIntervalMs),
+    state: running
+      ? SCHEDULER_STATE.ACTIVE
+      : (expired ? SCHEDULER_STATE.HIBERNATING : SCHEDULER_STATE.WARM),
+    hibernateReason: expired ? 'window_closed' : existing?.hibernateReason ?? null,
     tripReason: null,
-    activityPending: false,
+    activityPending: running,
+    validPingsInWindow: 0,
+    consecutiveCacheMisses: 0,
+    consecutivePingErrors: 0,
     attachedAt: iso(now),
   }, now);
+  return record;
+}
+
+const SOFT_TRIPS = new Set(['cache_miss', 'marginal_cost']);
+
+/**
+ * Unified transition for any active execution (new user message OR background-task / subagent
+ * wakeup). Active execution writes fresh KV cache on the server, so prior session-level soft trips
+ * and stale hit-rate readings no longer describe this conversation.
+ */
+export function applyConversationRunning({ state, record, summary, now = Date.now() }) {
+  const trip = record.tripReason;
+  const keepTrip = record.state === SCHEDULER_STATE.TRIPPED && !SOFT_TRIPS.has(trip);
+  if (state) clearPendingQuotaChecks(state);
+
+  Object.assign(record, {
+    status: summary?.status ?? record.status,
+    state: keepTrip ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
+    tripReason: keepTrip ? trip : null,
+    activityPending: true,
+    awaitingAccountWarm: false,
+    contextOverCacheLimit: false,
+    compactAt: null,
+    lastHitRate: null,
+    consecutiveCacheMisses: 0,
+    consecutivePingErrors: 0,
+    lastSeenAt: iso(now),
+  });
   return record;
 }
 
@@ -244,30 +301,18 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
  */
 export function applyUserReturn({ state, record, summary, config, now = Date.now() }) {
   const previousInputAt = parseTime(record.lastUserInputTime);
-  const trip = record.tripReason;
-  // A new user turn invalidates the old ping's hit and cost attribution.
-  const clearTrip = record.state === SCHEDULER_STATE.TRIPPED && ['cache_miss', 'marginal_cost'].includes(trip);
-  clearPendingQuotaChecks(state);
-  const keepTrip = record.state === SCHEDULER_STATE.TRIPPED && !clearTrip;
   const wasAwaiting = record.awaitingAccountWarm === true;
+  applyConversationRunning({ state, record, summary, now });
 
   Object.assign(record, {
-    status: summary.status,
     lastUserInputStepIndex: summary.lastUserInputStepIndex ?? record.lastUserInputStepIndex,
     lastUserInputTime: summary.lastUserInputTime ?? record.lastUserInputTime,
     stepCount: summary.stepCount ?? record.stepCount,
     contextTokens: null,
     turnGapMs: previousInputAt ? Math.max(0, now - previousInputAt) : null,
     // The user spoke: whatever account warm-up we were waiting for just happened.
-    awaitingAccountWarm: false,
     settledAfterAccountSwitch: wasAwaiting,
-    contextOverCacheLimit: false,
-    state: keepTrip ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
-    tripReason: keepTrip ? trip : null,
-    activityPending: true,
-    compactAt: null,
-    consecutivePingErrors: 0,
-    lastSeenAt: iso(now),
+    validPingsInWindow: 0,
   });
   state.activeCascadeId = record.cascadeId;
   return record;
@@ -275,9 +320,11 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
 
 /**
  * Start (or restart) the budget window from `now`. Callers pass the per-model learner so a
- * Carbon conversation never inherits a Neon-sized interval.
+ * Carbon conversation never inherits a Neon-sized interval. When `cacheAnchorMs` is provided (the
+ * real server completion timestamp), the first ping is anchored to it while the user's budget
+ * window still starts at `now`.
  */
-export function startWindow({ record, config, learner = null, now = Date.now() }) {
+export function startWindow({ record, config, learner = null, now = Date.now(), cacheAnchorMs = null }) {
   const ttlMs = resolveTtlMs(learner, record.model, config.ttlFallbackMs, record.modelLabel ?? '');
   const plan = planWarm({
     targetWarmMinutes: effectiveWarmMinutes(record, config),
@@ -286,12 +333,14 @@ export function startWindow({ record, config, learner = null, now = Date.now() }
     expiringRatio: config.expiringRatio,
     nowMs: now,
   });
+  const pingAnchor = (Number.isFinite(cacheAnchorMs) && cacheAnchorMs <= now) ? cacheAnchorMs : now;
+  const nextPingMs = Math.max(now + 5000, pingAnchor + plan.pingIntervalMs);
   Object.assign(record, {
     ttlMs,
     pingIntervalMs: plan.pingIntervalMs,
     windowEndsAt: iso(plan.windowEndsAt),
     expiringAt: iso(plan.expiringAt),
-    nextPingAt: iso(now + plan.pingIntervalMs),
+    nextPingAt: iso(nextPingMs),
   });
   return record;
 }
@@ -389,6 +438,7 @@ export async function refreshConversation({ ls, record, now = Date.now(), tailOn
     }
   }
 
+  const foundUserIdx = lastUserInputIndex(steps, offset);
   Object.assign(record, {
     model,
     cascadeConfig,
@@ -396,6 +446,7 @@ export async function refreshConversation({ ls, record, now = Date.now(), tailOn
     contextSource: source ?? record.contextSource ?? null,
     compactedRecently: measured.compactedRecently === true,
     lastCheckpointIdx: effectiveCheckpoint,
+    lastUserInputStepIndex: record.lastUserInputStepIndex ?? foundUserIdx,
     generatorCount,
     stepCount: offset + steps.length,
     lastSeenAt: iso(now),
@@ -681,10 +732,50 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
   record.status = active.status;
   record.title = active.title || record.title;
 
+  // First observation of a conversation must attach from its real trajectory history BEFORE any
+  // user_return comparison. Otherwise opening a 13-day-old chat sees `lastUserInputStepIndex: null`
+  // vs `124`, misclassifies it as "user just spoke", opens a fresh 45-min window, and fires a cold ping.
+  if (isUnattached(record)) {
+    try {
+      record = await attachConversation({
+        ls,
+        state,
+        cascadeId: active.cascadeId,
+        config,
+        quota,
+        summary: active,
+        lastActiveAt: active.lastUserInputTime,
+        now,
+      });
+      if (audit) {
+        appendAudit(auditEvent('attach', {
+          cascadeId: active.cascadeId,
+          model: record.model,
+          contextTokens: record.contextTokens,
+          contextSource: record.contextSource ?? null,
+          stepCount: record.stepCount,
+        }, { now }));
+      }
+    } catch (error) {
+      log('warn', 'attach failed', { cascadeId: active.cascadeId, message: error?.message });
+      return { action: 'idle', reason: 'attach_failed', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+    }
+    if (isRunning(active.status)) {
+      return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+    }
+  }
+
   const lastKnownIndex = record.lastUserInputStepIndex;
-  const userReturned = active.lastUserInputStepIndex !== null
+  const userReturned = lastKnownIndex !== null
+    && lastKnownIndex !== undefined
+    && active.lastUserInputStepIndex !== null
     && active.lastUserInputStepIndex !== undefined
     && active.lastUserInputStepIndex !== lastKnownIndex;
+  // Legacy / view-seeded record missing lastUserInputStepIndex: seed quietly without inventing a turn.
+  if (lastKnownIndex === null && active.lastUserInputStepIndex !== null && active.lastUserInputStepIndex !== undefined) {
+    record.lastUserInputStepIndex = active.lastUserInputStepIndex;
+    if (!record.lastUserInputTime && active.lastUserInputTime) record.lastUserInputTime = active.lastUserInputTime;
+  }
 
   if (userReturned) {
     applyUserReturn({ state, record, summary: active, config, now });
@@ -692,11 +783,11 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
     return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
   }
 
-  // While the agent runs, it keeps refreshing the cache itself, so the idle window must not
-  // start yet — a long tool chain would otherwise burn the budget on a conversation that was
-  // never idle. Its context is still worth measuring: a running conversation shows a live K.
+  // While the agent runs (user turn OR background-task/subagent callback wakeup), it keeps
+  // refreshing the cache itself. Transition through the unified running state so stale soft trips
+  // and expired hit rates clear immediately rather than staying frozen on screen until settle.
   if (isRunning(active.status)) {
-    record.activityPending = true;
+    applyConversationRunning({ state, record, summary: active, now });
     const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
     if (record.contextTokens === null || grew) {
       try {
@@ -718,7 +809,8 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
     }
     if (refreshed) {
       clearPendingQuotaChecks(state);
-      // The agent has settled: this is the moment the idle clock starts.
+      // The agent has settled: anchor the cache clock on the server's real completion timestamp
+      // (`finishedGeneratingAt` / `completedAt`), not the delayed poll-discovery time.
       annotateQuota(record, quota);
 
       // Did the user's own just-finished turn also come back cold at a huge context? If the cache
@@ -730,20 +822,28 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
       if (!cached && continued && huge && record.settledAfterAccountSwitch !== true && record.compactedRecently !== true) {
         record.contextOverCacheLimit = true;
       }
+      const serverDoneAt = parseTime(lastUsageTimestamp(refreshed.steps)) ?? parseTime(lastStepTimestamp(refreshed.steps));
+      const responseAt = (serverDoneAt !== null && serverDoneAt <= now && (now - serverDoneAt) < 10 * 60000)
+        ? serverDoneAt
+        : now;
       record.settledAt = iso(now);
-      record.lastResponseAt = iso(now);
+      record.lastResponseAt = iso(responseAt);
+      record.lastTouchAt = iso(responseAt);
       record.turnHitRate = cacheHitRate(usage) ?? record.turnHitRate ?? null;
       // A new window means the previous window's ping no longer describes this conversation.
       record.lastHitRate = null;
       record.settledAfterAccountSwitch = false;
+      record.validPingsInWindow = 0;
+      record.consecutiveCacheMisses = 0;
+      record.consecutivePingErrors = 0;
 
       // A previous ping's hit and cost no longer describe this user turn.
-      if (record.state === SCHEDULER_STATE.TRIPPED && ['cache_miss', 'marginal_cost'].includes(record.tripReason)) {
+      if (record.state === SCHEDULER_STATE.TRIPPED && SOFT_TRIPS.has(record.tripReason)) {
         record.state = SCHEDULER_STATE.WARM;
         record.tripReason = null;
       }
 
-      startWindow({ record, config, learner: learnerFor(state, record.model), now });
+      startWindow({ record, config, learner: learnerFor(state, record.model), now, cacheAnchorMs: responseAt });
       Object.assign(record, {
         activityPending: false,
         state: record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
@@ -765,7 +865,16 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
 
   if (!record.cascadeConfig || record.contextTokens === null || !record.model) {
     try {
-      record = await attachConversation({ ls, state, cascadeId: active.cascadeId, config, quota, lastActiveAt: active.lastUserInputTime, now });
+      record = await attachConversation({
+        ls,
+        state,
+        cascadeId: active.cascadeId,
+        config,
+        quota,
+        summary: active,
+        lastActiveAt: active.lastUserInputTime,
+        now,
+      });
       if (audit) {
         appendAudit(auditEvent('attach', {
           cascadeId: active.cascadeId,
@@ -884,9 +993,12 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const ttlMs = observation?.ttlMs ?? resolveTtlMs(learnerFor(state, record.model), record.model, config.ttlFallbackMs, label);
   const interval = observation?.pingIntervalMs ?? pingIntervalMs(ttlMs, config.pingIntervalRatio);
   const validHit = hasUsage && hitRate >= config.hitRateThreshold;
-  // A completed ping whose usage telemetry never arrived still ran on the server and touched the
-  // cache — keep lastTouchAt advancing so the Zero Cold-Ping Gate does not falsely hibernate it.
-  const touched = validHit || (outcome.ok && !hasUsage);
+  const provenWarm = (record.validPingsInWindow ?? 0) > 0
+    || (Number.isFinite(record.turnHitRate) && record.turnHitRate >= config.hitRateThreshold);
+  const validPingsInWindow = validHit ? (record.validPingsInWindow ?? 0) + 1 : (record.validPingsInWindow ?? 0);
+  const consecutiveCacheMisses = validHit
+    ? 0
+    : (hasUsage ? (record.consecutiveCacheMisses ?? 0) + 1 : (record.consecutiveCacheMisses ?? 0));
   const transientError = !outcome.ok && (outcome.reason === 'send_error' || outcome.reason === 'no_response');
   const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
   const touch = lastTouchOf(record);
@@ -898,35 +1010,8 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     ? Math.min(8000, Math.max(3000, Math.floor(remainingHotMs / 2)))
     : interval;
 
-  Object.assign(record, {
-    pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
-    lastPingAt: iso(now),
-    lastValidPingAt: touched ? iso(now) : record.lastValidPingAt ?? null,
-    lastTouchAt: touched ? iso(now) : record.lastTouchAt ?? null,
-    lastGapMs: gapMs,
-    ttlMs,
-    pingIntervalMs: interval,
-    nextPingAt: iso(now + nextDelayMs),
-    state: SCHEDULER_STATE.WARM,
-    dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
-    stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
-    lastPingOk: outcome.ok,
-    lastPingReason: outcome.reason ?? null,
-    lastHitRate: hasUsage ? hitRate : (record.lastHitRate ?? null),
-    consecutivePingErrors,
-    // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
-    pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
-      && !summaries.some((summary) => isRunning(summary.status))
-      ? {
-        beforeFraction, dueAt: iso(now + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
-        accountHash: state.accountHash ?? null,
-        totalStepsAtPing: summaries.reduce((total, summary) => total + summary.stepCount, 0),
-        stepsAtPing: Object.fromEntries(summaries.map(({ cascadeId, stepCount }) => [cascadeId, stepCount])),
-      }
-      : null,
-  });
-
   let tripped = null;
+  let evictionRewarmed = false;
   if (outcome.ok) {
     const verdict = evaluateGuard({
       budgetPercent: quotaPercent,
@@ -938,10 +1023,53 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       hitRateThreshold: config.hitRateThreshold,
     });
     if (verdict.tripped) {
-      tripped = verdict.reasons[0];
-      Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: tripped });
+      // On a conversation that already proved it caches cleanly, an isolated single miss is
+      // typically a stochastic server-side LRU eviction — and this very ping just re-populated the
+      // prefix cache on the server. Keep warming once at the tightened interval; trip immediately
+      // if a second consecutive miss occurs or if the session was never proven warm.
+      const onlyCacheMiss = verdict.reasons.length === 1 && verdict.reasons[0] === 'cache_miss';
+      if (onlyCacheMiss && provenWarm && consecutiveCacheMisses === 1) {
+        evictionRewarmed = true;
+      } else {
+        tripped = verdict.reasons[0];
+      }
     }
   }
+
+  // A completed ping touches the server cache on a hit, on missing-telemetry completion, or when an
+  // isolated eviction ping just re-warmed a proven-warm session.
+  const touched = validHit || (outcome.ok && !hasUsage) || evictionRewarmed;
+
+  Object.assign(record, {
+    pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
+    validPingsInWindow,
+    consecutiveCacheMisses,
+    lastPingAt: iso(now),
+    lastValidPingAt: validHit || (outcome.ok && !hasUsage) ? iso(now) : record.lastValidPingAt ?? null,
+    lastTouchAt: touched ? iso(now) : record.lastTouchAt ?? null,
+    lastGapMs: gapMs,
+    ttlMs,
+    pingIntervalMs: interval,
+    nextPingAt: iso(now + nextDelayMs),
+    state: tripped ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
+    tripReason: tripped ?? null,
+    dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
+    stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
+    lastPingOk: outcome.ok,
+    lastPingReason: outcome.reason ?? null,
+    lastHitRate: hasUsage ? hitRate : (record.lastHitRate ?? null),
+    consecutivePingErrors,
+    // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
+    pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !evictionRewarmed && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
+      && !summaries.some((summary) => isRunning(summary.status))
+      ? {
+        beforeFraction, dueAt: iso(now + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
+        accountHash: state.accountHash ?? null,
+        totalStepsAtPing: summaries.reduce((total, summary) => total + summary.stepCount, 0),
+        stepsAtPing: Object.fromEntries(summaries.map(({ cascadeId, stepCount }) => [cascadeId, stepCount])),
+      }
+      : null,
+  });
 
   if (audit) {
     appendAudit(auditEvent('ping', {
@@ -960,6 +1088,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       gapMs,
       quotaBefore: beforeFraction,
       tripped,
+      ...(evictionRewarmed ? { evictionRewarmed: true } : {}),
     }, { now }));
   }
 

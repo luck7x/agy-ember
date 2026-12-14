@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.2.0] — 2026-12-14
+
+Root-cause reliability & state-machine unification across four architectural failure modes measured in production traces:
+
+- **Decouple first-attach from `user_return`**: unattached conversations now always run `attachConversation()` (both in `tickConversation` and on `view` selection) anchored to their true trajectory timestamps before comparing `lastUserInputStepIndex`. Opening weeks-old historical chats can no longer trigger a fake `user_return`, open a fresh 45-min window, or fire cold pings.
+- **Unified `RUNNING` active-transition state machine (`applyConversationRunning`)**: any execution wakeup — including background-task / subagent callbacks where `lastUserInputStepIndex` does not change — immediately clears stale session-level soft trips (`cache_miss`, `marginal_cost`) and stale ping hit rates, eliminating split-brain UI where an actively running conversation displayed `已熔断 / 10% 命中`.
+- **True server completion clock anchor**: `settle` and `attachConversation` now read `metadata.finishedGeneratingAt ?? completedAt ?? createdAt` from trajectory steps instead of delayed client poll time (`Date.now()`), and `lastTouchOf()` prefers direct server-touch timestamps over `settledAt`.
+- **Stochastic implicit-cache model & eviction-resilient guard**:
+  - Sliding-window TTL learner requires ≥ 2 consecutive clean hits (with no recent miss) before nudging TTL upward (`+10 s`, Neon ceiling lowered to `190 s` / `161.5 s` max interval for safety margin below the ~180 s cliff), and steps down conservatively (`-12%`) on an isolated single cluster eviction instead of panic-collapsing the entire model family to `78%` of one noisy gap.
+  - On a proven-warm session, an isolated 1st `cache_miss` (which itself re-populates the server KV prefix) keeps warming once at the tightened interval; a 2nd consecutive miss — or a 1st miss on an unproven session — trips immediately.
+  - State v7 migration clamps oversized Neon buckets and recovers learners previously collapsed by a single eviction.
+
 ## [3.1.0] — 2026-12-13
 
 - **Per-window warm duration + global default**: each conversation can now override the global default warm duration (`record.customWarmMinutes`) directly from a compact one-row selector on the main card (`默认 / 15分 / 30分 / 45分 / 60分 / 90分`) or via an arbitrary minute input in Settings (`本窗独立时长`), without affecting other windows.

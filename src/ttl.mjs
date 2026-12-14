@@ -47,7 +47,9 @@ export const EXPLICIT_CACHE_MAX_TTL_MS = 3600000;
 
 const GEMINI_FAMILY_MAX_MS = {
   carbon: 150000,
-  neon: 210000,
+  // Measured 2026-12-14: Neon's implicit cache cliff sits near ~180 s (210 s * 0.85 = 178.5 s
+  // collided with it after jitter). Cap at 190 s (161.5 s max ping interval) for ~18.5 s margin.
+  neon: 190000,
   other: 300000,
 };
 
@@ -169,6 +171,8 @@ export function planWarm({
  * request can still show a few thousand tokens of shared system prompt (measured: 4.7%).
  * Both bounds are clamped to what the model can physically do (`maxTtlForModel`).
  */
+const LEARNER_HISTORY_LIMIT = 12;
+
 export function observePing(learner, {
   gapMs,
   usage,
@@ -180,11 +184,15 @@ export function observePing(learner, {
   const seed = Number.isFinite(learner?.ttlMs)
     ? learner.ttlMs
     : (Number.isFinite(currentTtlMs) && currentTtlMs > 0 ? currentTtlMs : max);
+  const priorHistory = Array.isArray(learner?.history)
+    ? learner.history.filter((entry) => entry && Number.isFinite(entry.gapMs) && typeof entry.warm === 'boolean')
+    : [];
   const state = {
     ttlMs: Math.min(Math.max(seed, 60000), max),
     warmGapMs: learner?.warmGapMs ?? null,
     coldGapMs: learner?.coldGapMs ?? null,
     samples: learner?.samples ?? 0,
+    history: priorHistory.slice(-LEARNER_HISTORY_LIMIT),
   };
   if (!Number.isFinite(gapMs) || gapMs <= 0) return state;
 
@@ -198,15 +206,34 @@ export function observePing(learner, {
   const warm = hitRate >= hitRateThreshold && cached > 0;
 
   state.samples += 1;
+  const prevHistory = state.history;
+  state.history = [...prevHistory, { gapMs: sampleGap, warm }].slice(-LEARNER_HISTORY_LIMIT);
+
   if (warm) {
-    // A real hit may nudge the estimate up, but only gently: +15 s per sample, never past the ceiling.
-    state.ttlMs = Math.min(max, state.ttlMs + 15000);
+    // Implicit caches are stochastic LRU pools: require >= 2 consecutive warm hits with no
+    // recent miss (last 4 samples) before nudging TTL up (+10 s), instead of blindly climbing
+    // into the cliff after every single hit.
+    const recent4 = state.history.slice(-4);
+    const consecutiveWarm = recent4.length >= 2 && recent4[recent4.length - 1].warm && recent4[recent4.length - 2].warm;
+    const recentMiss = recent4.some((entry) => !entry.warm);
+    if (consecutiveWarm && !recentMiss) {
+      state.ttlMs = Math.min(max, state.ttlMs + 10000);
+    }
     state.warmGapMs = state.warmGapMs === null ? sampleGap : Math.max(state.warmGapMs, sampleGap);
     if (state.coldGapMs !== null && state.coldGapMs <= state.warmGapMs) state.coldGapMs = null;
   } else {
-    // A miss is the best evidence we have: the cache dies somewhere below this gap. Pull the
-    // effective TTL to 78% of it immediately rather than waiting for a second sample.
-    if (gapMs <= max * 2) state.ttlMs = Math.max(60000, Math.min(state.ttlMs, Math.round(gapMs * 0.78)));
+    // Distinguish a one-off stochastic cluster eviction from a real TTL cliff:
+    // if >= 2 recent samples at similar or longer gaps (>= gapMs * 0.9) hit cleanly and the
+    // immediately preceding sample was warm, step down conservatively (-12%) instead of
+    // panic-collapsing the entire model family to 78% of one noisy gap.
+    const warmAtOrAbove = prevHistory.filter((entry) => entry.warm && entry.gapMs >= sampleGap * 0.9).length;
+    const prevWasWarm = prevHistory.length > 0 && prevHistory[prevHistory.length - 1].warm;
+    const isolatedEviction = warmAtOrAbove >= 2 && prevWasWarm && gapMs <= max * 2;
+    if (isolatedEviction) {
+      state.ttlMs = Math.max(60000, Math.round(state.ttlMs * 0.88));
+    } else if (gapMs <= max * 2) {
+      state.ttlMs = Math.max(60000, Math.min(state.ttlMs, Math.round(gapMs * 0.78)));
+    }
     state.coldGapMs = state.coldGapMs === null ? sampleGap : Math.min(state.coldGapMs, sampleGap);
     if (state.warmGapMs !== null && state.warmGapMs >= state.coldGapMs) state.warmGapMs = null;
   }

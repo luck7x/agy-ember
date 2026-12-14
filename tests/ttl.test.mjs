@@ -56,11 +56,11 @@ test('a partial system-prompt hit is not a warm sample', () => {
 });
 
 test('the model ceiling is 6 minutes for Gemini and 1 hour for explicit-cache models', () => {
-  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 210000);
+  assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 190000);
   assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M427', 'Gemini 4 Carbon (High)'), 150000);
   assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M534', ''), 300000, 'unknown Gemini model is capped too');
   assert.equal(maxTtlForModel('MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3600000);
-  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 210000);
+  assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)'), 190000);
   assert.equal(clampTtlToModel(3060000, 'MODEL_PLACEHOLDER_M402', 'Claude Opus 5.5 (High)'), 3060000, 'Claude keeps its long TTL');
 });
 

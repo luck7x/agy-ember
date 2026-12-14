@@ -266,6 +266,44 @@ export function lastUsage(steps) {
   return null;
 }
 
+/** True server completion timestamp for a step (falls back to createdAt when older builds omit it). */
+export function stepTimestamp(step) {
+  const meta = step?.metadata;
+  if (!meta || typeof meta !== 'object') return null;
+  return meta.finishedGeneratingAt ?? meta.completedAt ?? meta.createdAt ?? null;
+}
+
+/** Server completion timestamp of the newest step carrying modelUsage. */
+export function lastUsageTimestamp(steps) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (usageOfStep(steps[i])) {
+      const ts = stepTimestamp(steps[i]);
+      if (ts) return ts;
+    }
+  }
+  return null;
+}
+
+/** Server timestamp of the newest step in a page. */
+export function lastStepTimestamp(steps) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const ts = stepTimestamp(steps[i]);
+    if (ts) return ts;
+  }
+  return null;
+}
+
+/** Absolute index of the newest USER_INPUT step in a page, or null. */
+export function lastUserInputIndex(steps, fromIndex = 0) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i]?.type === STEP.USER_INPUT) return fromIndex + i;
+  }
+  return null;
+}
+
 export function hasCheckpoint(steps) {
   return (steps ?? []).some((step) => step?.type === STEP.CHECKPOINT);
 }

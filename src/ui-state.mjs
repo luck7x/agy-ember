@@ -368,10 +368,12 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   // Physical heat: the cache is warm only if the server was touched within its TTL (or the agent is
   // running right now). A 99% hit from four hours ago must never light the card up.
   const ttlMs = Number.isFinite(record?.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+  const responseMs = parseClock(record?.lastResponseAt) ?? 0;
+  const settledMs = parseClock(record?.settledAt) ?? 0;
   const touchMs = Math.max(
     parseClock(record?.lastValidPingAt) ?? 0,
-    parseClock(record?.settledAt) ?? 0,
-    parseClock(record?.lastResponseAt) ?? 0,
+    parseClock(record?.lastTouchAt) ?? 0,
+    responseMs > 0 ? responseMs : settledMs,
   );
   const sinceTouchMs = touchMs > 0 ? Math.max(0, now - touchMs) : null;
   const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';

@@ -58,7 +58,7 @@ test('the v3 defaults sit below the measured 153 s cliff', () => {
 
 test('each Gemini family has its own ceiling; Claude keeps the hour', () => {
   assert.equal(maxTtlForModel('M536', 'Gemini 4 Carbon (High)'), 150000);
-  assert.equal(maxTtlForModel('M532', 'Gemini 4 Neon (High)'), 210000);
+  assert.equal(maxTtlForModel('M532', 'Gemini 4 Neon (High)'), 190000);
   assert.equal(maxTtlForModel('M525', 'Gemini 4 Hydrogen (High)'), 300000);
   assert.equal(maxTtlForModel('M402', 'Claude Opus 5.5 (High)'), 3600000);
 });
@@ -82,16 +82,27 @@ test('a cold miss never goes below 60 s and never above the ceiling', () => {
   assert.equal(huge.ttlMs, 165000, 'an implausible gap does not move the estimate');
 });
 
-test('a warm hit only nudges the estimate by 15 s', () => {
-  const learner = observePing({ ttlMs: 165000 }, {
+test('warm hits require two consecutive clean hits before nudging TTL up by 10 s', () => {
+  const first = observePing({ ttlMs: 165000 }, {
     gapMs: 140000,
     usage: { inputTokens: '2000', cacheReadTokens: '248000' },
     hitRateThreshold: 0.5,
-    maxTtlMs: 210000,
+    maxTtlMs: 190000,
   });
-  assert.equal(learner.ttlMs, 180000);
-  const atCeiling = observePing({ ttlMs: 210000 }, { gapMs: 140000, usage: { inputTokens: '1', cacheReadTokens: '9999' }, maxTtlMs: 210000 });
-  assert.equal(atCeiling.ttlMs, 210000);
+  assert.equal(first.ttlMs, 165000, 'a single hit holds steady instead of rushing into the cliff');
+  const second = observePing(first, {
+    gapMs: 140000,
+    usage: { inputTokens: '2000', cacheReadTokens: '248000' },
+    hitRateThreshold: 0.5,
+    maxTtlMs: 190000,
+  });
+  assert.equal(second.ttlMs, 175000);
+  const atCeiling = observePing({ ttlMs: 190000, history: [{ gapMs: 160000, warm: true }] }, {
+    gapMs: 160000,
+    usage: { inputTokens: '1', cacheReadTokens: '9999' },
+    maxTtlMs: 190000,
+  });
+  assert.equal(atCeiling.ttlMs, 190000);
 });
 
 test('resolveTtlMs honours the learner, then the model ceiling', () => {
@@ -105,8 +116,8 @@ test('a v5 state resets the aggressive 360 s buckets', () => {
     version: 4,
     learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 360000, warmGapMs: 360000, coldGapMs: null, samples: 5, label: 'Gemini 4 Neon (High)' } },
   });
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 210000);
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 210000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 190000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.warmGapMs, 190000);
 });
 
 test('a v5 state turns an expired WARM zombie into HIBERNATING', () => {
@@ -505,7 +516,7 @@ test('v6 clears old marginal-cost trips without reviving expired windows or clea
     cold: { ...base, windowEndsAt: new Date(NOW - 1).toISOString() },
     guard: { ...base, tripReason: 'budget_floor' },
   } }, NOW);
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
   assert.equal(state.conversations.warm.state, 'WARM');
   assert.equal(state.conversations.cold.state, 'HIBERNATING');
   assert.equal(state.conversations.cold.tripReason, null);
@@ -798,7 +809,7 @@ test('missing usage telemetry on an ok ping never poisons TTL or stalls lastTouc
     version: 6,
     armed: true,
     accountHash: null,
-    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 210000, warmGapMs: 179000, coldGapMs: null, samples: 6, label: 'Gemini 4 Neon (High)' } },
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 190000, warmGapMs: 161500, coldGapMs: null, samples: 6, label: 'Gemini 4 Neon (High)' } },
     conversations: {},
   };
   const record = rec({
@@ -847,8 +858,8 @@ test('missing usage telemetry on an ok ping never poisons TTL or stalls lastTouc
     now: NOW, save: false, reload: false, audit: false,
   });
   assert.equal(result.reason, 'ping_ok');
-  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 210000, 'missing usage must not slash TTL');
-  assert.equal(record.ttlMs, 210000);
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, 190000, 'missing usage must not slash TTL');
+  assert.equal(record.ttlMs, 190000);
   assert.equal(record.lastHitRate, 0.988, 'preserve previous known hit rate');
   assert.equal(record.lastTouchAt, new Date(NOW).toISOString(), 'completed ping still advances lastTouchAt');
 });
@@ -903,4 +914,319 @@ test('per-window customWarmMinutes overrides global default independently per co
   assert.equal(state.conversations['cid-a'].customWarmMinutes, null);
   assert.equal(effectiveWarmMinutes(state.conversations['cid-a'], readConfig()), 30);
   assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 30 * 60000);
+});
+
+test('viewing an unattached old history conversation never triggers user_return or cold pings', async () => {
+  const twoWeeksAgo = new Date(NOW - 13 * 86400000).toISOString();
+  const state = {
+    version: 7,
+    armed: true,
+    accountHash: 'aaaaaaaaaaaa',
+    viewCascadeId: 'cid-ancient',
+    activeCascadeId: null,
+    config: normalizeConfig({ targetWarmMinutes: 45 }),
+    learners: {},
+    conversations: {},
+  };
+  let pingSent = 0;
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Hydrogen (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M525' }, quotaInfo: { remainingFraction: 0.95 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-ancient': {
+            summary: '13-day-old chat',
+            stepCount: 126,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 124,
+            lastUserInputTime: twoWeeksAgo,
+          },
+        },
+      };
+    },
+    async getCascadeTrajectory() {
+      return {
+        trajectory: {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: twoWeeksAgo }, userInput: { userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M525', toolConfig: {} } } } },
+            { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { finishedGeneratingAt: twoWeeksAgo, modelUsage: { model: 'MODEL_PLACEHOLDER_M525', inputTokens: '316476' } } },
+          ],
+          generatorMetadata: [],
+        },
+        numTotalSteps: 126,
+      };
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', metadata: { createdAt: twoWeeksAgo }, userInput: { userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M525', toolConfig: {} } } } },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { finishedGeneratingAt: twoWeeksAgo, modelUsage: { model: 'MODEL_PLACEHOLDER_M525', inputTokens: '316476' } } },
+        ],
+      };
+    },
+    async sendUserCascadeMessage() { pingSent += 1; },
+  };
+
+  const r1 = await tick({ ls, state, config: state.config, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(r1.reason, 'hibernating', 'ancient unattached conversation attaches straight into HIBERNATING');
+  assert.equal(state.conversations['cid-ancient'].state, SCHEDULER_STATE.HIBERNATING);
+  assert.equal(state.conversations['cid-ancient'].lastUserInputStepIndex, 124);
+  assert.equal(pingSent, 0);
+
+  // Subsequent ticks must still stay quiet.
+  const r2 = await tick({ ls, state, config: state.config, now: NOW + 5 * 60000, save: false, reload: false, audit: false });
+  assert.equal(r2.reason, 'hibernating');
+  assert.equal(pingSent, 0);
+});
+
+test('background-task wakeup into RUNNING clears stale cache_miss trip and hit rate immediately', async () => {
+  const state = {
+    version: 7,
+    armed: true,
+    accountHash: 'aaaaaaaaaaaa',
+    viewCascadeId: 'cid-bg',
+    activeCascadeId: 'cid-bg',
+    config: normalizeConfig({ targetWarmMinutes: 45 }),
+    learners: {},
+    conversations: {
+      'cid-bg': rec({
+        cascadeId: 'cid-bg',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.TRIPPED,
+        tripReason: 'cache_miss',
+        lastHitRate: 0.095,
+        stepCount: 674,
+        lastUserInputStepIndex: 639,
+        lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+        contextTokens: 175521,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.88 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-bg': {
+            summary: 'Background task woke up',
+            stepCount: 703,
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            lastUserInputStepIndex: 639, // unchanged: background task callback, not user input
+            lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { finishedGeneratingAt: new Date(NOW - 2000).toISOString(), modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '3000', cacheReadTokens: '281000' } } },
+        ],
+      };
+    },
+  };
+
+  const r = await tick({ ls, state, config: state.config, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(r.reason, 'conversation_busy');
+  const conv = state.conversations['cid-bg'];
+  assert.equal(conv.state, SCHEDULER_STATE.ACTIVE, 'stale cache_miss trip clears as soon as RUNNING resumes');
+  assert.equal(conv.tripReason, null);
+  assert.equal(conv.lastHitRate, null, 'stale 10% ping hit rate is cleared');
+  assert.equal(conv.contextTokens, 284000);
+});
+
+test('settle anchors cache clock on server finishedGeneratingAt rather than delayed poll time', async () => {
+  const finishedAt = NOW - 30000; // server finished 30 s before poll noticed IDLE
+  const state = {
+    version: 7,
+    armed: true,
+    accountHash: 'aaaaaaaaaaaa',
+    viewCascadeId: 'cid-ts',
+    activeCascadeId: 'cid-ts',
+    config: normalizeConfig({ targetWarmMinutes: 45 }),
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 165000, samples: 2, label: 'Gemini 4 Neon (High)', history: [] } },
+    conversations: {
+      'cid-ts': rec({
+        cascadeId: 'cid-ts',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        state: SCHEDULER_STATE.ACTIVE,
+        activityPending: true,
+        stepCount: 10,
+        lastUserInputStepIndex: 8,
+        lastUserInputTime: new Date(NOW - 60000).toISOString(),
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.9 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-ts': {
+            summary: 'Exact server clock',
+            stepCount: 12,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 8,
+            lastUserInputTime: new Date(NOW - 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            metadata: {
+              createdAt: new Date(NOW - 70000).toISOString(),
+              finishedGeneratingAt: new Date(finishedAt).toISOString(),
+              modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '4000', cacheReadTokens: '160000' },
+            },
+          },
+        ],
+      };
+    },
+  };
+
+  const r = await tick({ ls, state, config: state.config, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(r.reason, 'settled');
+  const conv = state.conversations['cid-ts'];
+  assert.equal(Date.parse(conv.lastResponseAt), finishedAt);
+  assert.equal(Date.parse(conv.lastTouchAt), finishedAt);
+  assert.equal(lastTouchOf(conv), finishedAt, 'lastTouchOf uses server completion time, not delayed settledAt');
+  const expectedInterval = Math.round(165000 * 0.85);
+  assert.equal(Date.parse(conv.nextPingAt), finishedAt + expectedInterval, 'first ping fires on true server cadence');
+  assert.equal(Date.parse(conv.windowEndsAt), NOW + 45 * 60000, 'user budget window still grants full 45 min');
+});
+
+test('stochastic single eviction re-warms a proven-warm session; second consecutive miss trips immediately', async () => {
+  const cfg = normalizeConfig({ targetWarmMinutes: 45, pingSettleTimeoutMs: 5000, pollIntervalMs: 1000 });
+  const state = {
+    version: 7,
+    armed: true,
+    accountHash: null,
+    viewCascadeId: 'cid-evict',
+    activeCascadeId: 'cid-evict',
+    config: cfg,
+    learners: {
+      MODEL_PLACEHOLDER_M532: {
+        ttlMs: 190000,
+        warmGapMs: 161500,
+        coldGapMs: null,
+        samples: 5,
+        label: 'Gemini 4 Neon (High)',
+        history: [
+          { gapMs: 161500, warm: true },
+          { gapMs: 161500, warm: true },
+          { gapMs: 161500, warm: true },
+        ],
+      },
+    },
+    conversations: {
+      'cid-evict': rec({
+        cascadeId: 'cid-evict',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+        settledAt: new Date(NOW - 5 * 60000).toISOString(),
+        lastValidPingAt: new Date(NOW - 120000).toISOString(),
+        lastTouchAt: new Date(NOW - 120000).toISOString(),
+        validPingsInWindow: 2,
+        consecutiveCacheMisses: 0,
+        turnHitRate: 0.98,
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 1000).toISOString(),
+        windowEndsAt: new Date(NOW + 35 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 34 * 60000).toISOString(),
+        contextTokens: 175000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.9 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-evict': {
+            summary: 'Proven warm session',
+            stepCount: 20,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 18,
+            lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async sendUserCascadeMessage() {},
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: { modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '158000', cacheReadTokens: '17000', outputTokens: '20' } },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  // First miss after proven warm hits: learner steps down conservatively (190s * 0.88 = 167.2s), not 120s * 0.78 = 93.6s,
+  // and the session stays WARM because the miss ping itself re-populated the prefix cache.
+  const first = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(first.reason, 'ping_ok');
+  const conv = state.conversations['cid-evict'];
+  assert.equal(conv.state, SCHEDULER_STATE.WARM);
+  assert.equal(conv.consecutiveCacheMisses, 1);
+  assert.equal(Date.parse(conv.lastTouchAt), NOW, 're-warmed cache updates lastTouchAt');
+  assert.equal(state.learners.MODEL_PLACEHOLDER_M532.ttlMs, Math.round(190000 * 0.88), 'isolated eviction steps down conservatively');
+
+  // Second consecutive miss: must trip immediately and contract TTL sharply.
+  const t2 = Date.parse(conv.nextPingAt) + 1000;
+  const second = await tick({ ls, state, config: cfg, now: t2, save: false, reload: false, audit: false });
+  assert.equal(second.reason, 'ping_tripped:cache_miss');
+  assert.equal(conv.state, SCHEDULER_STATE.TRIPPED);
+  assert.equal(conv.tripReason, 'cache_miss');
+  assert.equal(conv.consecutiveCacheMisses, 2);
+  assert.ok(state.learners.MODEL_PLACEHOLDER_M532.ttlMs < 130000, 'repeated miss pulls TTL down decisively');
 });

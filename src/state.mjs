@@ -13,7 +13,7 @@ import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { defaultTtlForModel, maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 6;
+export const STATE_VERSION = 7;
 
 function parseTime(value) {
   if (value === null || value === undefined) return null;
@@ -21,7 +21,7 @@ function parseTime(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null };
+export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null, history: [] };
 
 export function defaultState(now = Date.now()) {
   return {
@@ -117,6 +117,25 @@ export function normalizeState(raw, now = Date.now()) {
       if (record.state === 'HIBERNATING') record.nextPingAt = null;
     }
   }
+  // v7: stochastic implicit-cache learner + new Neon safe ceiling (190 s). Clamp oversized buckets
+  // and recover any Neon learner that was panic-collapsed below its safe starting plateau (165 s)
+  // by an isolated single-sample cluster eviction.
+  if ((raw.version ?? 1) < 7) {
+    for (const [key, bucket] of Object.entries(state.learners ?? {})) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      const label = bucket.label ?? '';
+      const max = maxTtlForModel(key, label);
+      const seed = defaultTtlForModel(key, state.config?.ttlFallbackMs ?? 240000, label);
+      if (Number.isFinite(bucket.ttlMs)) {
+        bucket.ttlMs = Math.min(bucket.ttlMs, max);
+        if (label.toLowerCase().includes('neon') && bucket.ttlMs < seed && !Array.isArray(bucket.history)) {
+          bucket.ttlMs = seed;
+          bucket.coldGapMs = null;
+        }
+      }
+      if (!Array.isArray(bucket.history)) bucket.history = [];
+    }
+  }
   return state;
 }
 
@@ -173,6 +192,8 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     ttlMs: null,
     nextPingAt: null,
     pings: 0,
+    validPingsInWindow: 0,
+    consecutiveCacheMisses: 0,
     lastPingAt: null,
     lastValidPingAt: null,
     lastHitRate: null,

@@ -57,7 +57,7 @@ async function runOnce() {
   const [
     { connect },
     stateModule,
-    { runDaemon, tick, runCompact, writeHandoff, refreshConversation, readQuota, reconcileAccount, quotaWithGroups },
+    { runDaemon, tick, runCompact, writeHandoff, attachConversation, isUnattached, refreshConversation, readQuota, reconcileAccount, quotaWithGroups },
     { mergeConfig, DEFAULTS, configFromEnv },
     { lockPath },
     apiModule,
@@ -198,7 +198,21 @@ async function runOnce() {
         }
         const record = stateModule.getConversation(state, cascadeId, Date.now());
         try {
-          await refreshConversation({ ls, record, now: Date.now() });
+          if (isUnattached(record) || record.lastUserInputStepIndex === null) {
+            const summary = listSummaries(await ls.getAllCascadeTrajectories()).find((entry) => entry.cascadeId === cascadeId) ?? null;
+            await attachConversation({
+              ls,
+              state,
+              cascadeId,
+              config: readConfig(),
+              quota: currentQuota(state),
+              summary,
+              lastActiveAt: summary?.lastUserInputTime ?? null,
+              now: Date.now(),
+            });
+          } else {
+            await refreshConversation({ ls, record, now: Date.now() });
+          }
         } catch (error) {
           write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);
         }
