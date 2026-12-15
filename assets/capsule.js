@@ -12,10 +12,14 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.4.0';
+  const VERSION = '3.4.1';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
+  const VIEW_MARGIN = 8;
+  const PANEL_GAP = 8;
+  const PANEL_MAX_HEIGHT = 620;
+  const PANEL_MIN_HEIGHT = 180;
 
   try { globalThis.__emberCapsule?.dispose?.(); } catch { /* previous instance is gone */ }
 
@@ -23,11 +27,11 @@
     :host {
       all: initial; position: fixed; z-index: 999999; right: 16px; bottom: 104px;
       font: 12px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-      color: #f6e7c8; -webkit-font-smoothing: antialiased; contain: layout style;
+      color: #f6e7c8; -webkit-font-smoothing: antialiased; contain: style;
     }
     :host([hidden]) { display: none; }
     * { box-sizing: border-box; min-width: 0; }
-    .wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: 100%; }
+    .wrap { display: inline-flex; flex-direction: column; align-items: flex-end; max-width: 100%; }
 
     /* ---------- pill ---------- */
     .cap {
@@ -69,6 +73,7 @@
 
     /* ---------- panel ---------- */
     .panel {
+      position: fixed; left: 8px; top: 8px;
       width: 352px; max-width: 352px; max-height: min(72vh, 620px);
       overflow-x: hidden; overflow-y: auto; border-radius: 16px; padding: 13px;
       background: linear-gradient(160deg, rgba(38,30,20,.97), rgba(16,14,11,.98));
@@ -231,6 +236,84 @@
 
   function write(key, value) {
     try { globalThis.localStorage?.setItem(key, JSON.stringify(value)); } catch { /* private mode */ }
+  }
+
+  function clamp(value, min, max) {
+    if (!Number.isFinite(value)) return min;
+    return Math.max(min, Math.min(max, value));
+  }
+
+  /**
+   * Normalize a saved pill position — either edge-anchored `{ h, x, v, y }` or legacy
+   * `{ left, top }` — into a strictly viewport-clamped coordinate pair and its nearest-edge anchor.
+   * Nearest-edge anchoring keeps the pill pinned to its corner across window resizes and lets text
+   * width changes expand inward instead of spilling off-screen.
+   */
+  function normalizeAnchor(saved, pillSize, viewport, margin = VIEW_MARGIN) {
+    const vw = Math.max(1, Number(viewport?.width) || 1280);
+    const vh = Math.max(1, Number(viewport?.height) || 720);
+    const pw = Math.max(1, Number(pillSize?.width) || 120);
+    const ph = Math.max(1, Number(pillSize?.height) || 32);
+    const maxLeft = Math.max(margin, vw - pw - margin);
+    const maxTop = Math.max(margin, vh - ph - margin);
+
+    let rawLeft;
+    let rawTop;
+    if (saved && (saved.h === 'left' || saved.h === 'right') && Number.isFinite(saved.x)
+      && (saved.v === 'top' || saved.v === 'bottom') && Number.isFinite(saved.y)) {
+      rawLeft = saved.h === 'right' ? (vw - pw - saved.x) : saved.x;
+      rawTop = saved.v === 'bottom' ? (vh - ph - saved.y) : saved.y;
+    } else if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+      rawLeft = saved.left;
+      rawTop = saved.top;
+    } else {
+      return null;
+    }
+
+    const left = Math.round(clamp(rawLeft, margin, maxLeft));
+    const top = Math.round(clamp(rawTop, margin, maxTop));
+    const h = (left + pw / 2) >= vw / 2 ? 'right' : 'left';
+    const v = (top + ph / 2) >= vh / 2 ? 'bottom' : 'top';
+    const x = Math.round(Math.max(margin, h === 'right' ? vw - (left + pw) : left));
+    const y = Math.round(Math.max(margin, v === 'bottom' ? vh - (top + ph) : top));
+    return { left, top, anchor: { h, x, v, y } };
+  }
+
+  /**
+   * Solve the popover panel's viewport box relative to the pill anchor.
+   * Guarantees 100% visibility inside `[margin, vw - margin] × [margin, vh - margin]`: opens above
+   * the pill by default, flips below when near the top edge, aligns horizontally with the pill's
+   * side of the viewport, and caps `maxHeight` on short viewports so it never covers the pill.
+   */
+  function solvePopoverLayout(pillRect, panelMetrics, viewport, { margin = VIEW_MARGIN, gap = PANEL_GAP } = {}) {
+    const vw = Math.max(1, Number(viewport?.width) || 1280);
+    const vh = Math.max(1, Number(viewport?.height) || 720);
+    const cssMaxH = Math.min(PANEL_MAX_HEIGHT, Math.floor(vh * 0.72));
+    const panelW = Math.max(1, Math.min(Math.max(1, vw - 2 * margin), Number(panelMetrics?.width) || 352));
+    const intrinsicH = Math.max(1, Number(panelMetrics?.intrinsicHeight) || Number(panelMetrics?.height) || 360);
+    const desiredH = Math.min(cssMaxH, intrinsicH);
+
+    const spaceAbove = Math.floor(pillRect.top - margin - gap);
+    const spaceBelow = Math.floor(vh - pillRect.bottom - margin - gap);
+    const placeAbove = spaceAbove >= desiredH || spaceAbove >= spaceBelow;
+    const chosenSpace = placeAbove ? spaceAbove : spaceBelow;
+
+    let maxHeight = cssMaxH;
+    if (chosenSpace < desiredH) {
+      maxHeight = chosenSpace >= PANEL_MIN_HEIGHT
+        ? chosenSpace
+        : Math.max(120, Math.min(cssMaxH, vh - 2 * margin));
+    }
+    const renderedH = Math.min(desiredH, maxHeight);
+
+    const rawTop = placeAbove ? (pillRect.top - gap - renderedH) : (pillRect.bottom + gap);
+    const top = Math.round(clamp(rawTop, margin, Math.max(margin, vh - renderedH - margin)));
+
+    const pillCenterX = pillRect.left + pillRect.width / 2;
+    const rawLeft = pillCenterX >= vw / 2 ? (pillRect.right - panelW) : pillRect.left;
+    const left = Math.round(clamp(rawLeft, margin, Math.max(margin, vw - panelW - margin)));
+
+    return { left, top, maxHeight: Math.max(120, Math.round(maxHeight)), placement: placeAbove ? 'top' : 'bottom' };
   }
 
   function detectTheme() {
@@ -710,22 +793,117 @@
     },
 
     restorePosition() {
-      const pos = read(LS.pos, null);
-      if (!pos || !Number.isFinite(pos.left) || !Number.isFinite(pos.top)) return;
-      this.host.style.left = `${pos.left}px`;
-      this.host.style.top = `${pos.top}px`;
-      this.host.style.right = 'auto';
-      this.host.style.bottom = 'auto';
+      this.pos = read(LS.pos, null);
+      this.clampHost();
+      if (this.open) this.layoutPanel();
+    },
+
+    applyAnchor(anchor) {
+      if (!this.host || !anchor) return;
+      if (anchor.h === 'right') {
+        this.host.style.right = `${anchor.x}px`;
+        this.host.style.left = 'auto';
+      } else {
+        this.host.style.left = `${anchor.x}px`;
+        this.host.style.right = 'auto';
+      }
+      if (anchor.v === 'bottom') {
+        this.host.style.bottom = `${anchor.y}px`;
+        this.host.style.top = 'auto';
+      } else {
+        this.host.style.top = `${anchor.y}px`;
+        this.host.style.bottom = 'auto';
+      }
+    },
+
+    clampHost() {
+      if (!this.host || this.host.hidden) return;
+      const vw = Math.max(1, globalThis.innerWidth || 1280);
+      const vh = Math.max(1, globalThis.innerHeight || 720);
+      const rect = this.host.getBoundingClientRect();
+      const pillSize = { width: rect.width || 120, height: rect.height || 32 };
+      if (this.pos) {
+        const norm = normalizeAnchor(this.pos, pillSize, { width: vw, height: vh });
+        if (!norm) return;
+        this.applyAnchor(norm.anchor);
+        return;
+      }
+      if (rect.width > 0 && rect.height > 0
+        && (rect.left < VIEW_MARGIN || rect.top < VIEW_MARGIN
+          || rect.right > vw - VIEW_MARGIN || rect.bottom > vh - VIEW_MARGIN)) {
+        const norm = normalizeAnchor({ left: rect.left, top: rect.top }, pillSize, { width: vw, height: vh });
+        if (norm) this.applyAnchor(norm.anchor);
+      }
+    },
+
+    layoutPanel() {
+      if (!this.open || !this.host || this.host.hidden || !this.refs?.panel || this.refs.panel.hidden) return;
+      const panel = this.refs.panel;
+      const vw = Math.max(1, globalThis.innerWidth || 1280);
+      const vh = Math.max(1, globalThis.innerHeight || 720);
+      const pillRect = this.host.getBoundingClientRect();
+      const borderY = Math.max(0, (panel.offsetHeight || 0) - (panel.clientHeight || 0));
+      const intrinsicHeight = Math.max(panel.offsetHeight || 0, (panel.scrollHeight || 0) + borderY);
+      const panelWidth = panel.offsetWidth || panel.getBoundingClientRect().width || 352;
+      const layout = solvePopoverLayout(
+        pillRect,
+        { width: panelWidth, height: panel.offsetHeight || intrinsicHeight, intrinsicHeight },
+        { width: vw, height: vh },
+      );
+      const nextMaxH = `${layout.maxHeight}px`;
+      const nextLeft = `${layout.left}px`;
+      const nextTop = `${layout.top}px`;
+      if (panel.style.maxHeight !== nextMaxH) panel.style.maxHeight = nextMaxH;
+      if (panel.style.left !== nextLeft) panel.style.left = nextLeft;
+      if (panel.style.top !== nextTop) panel.style.top = nextTop;
+    },
+
+    scheduleLayout() {
+      if (!this.open) return;
+      if (this.layoutRaf) return;
+      const raf = typeof globalThis.requestAnimationFrame === 'function'
+        ? globalThis.requestAnimationFrame
+        : (fn) => setTimeout(fn, 0);
+      this.layoutRaf = raf(() => {
+        this.layoutRaf = null;
+        try { this.clampHost(); this.layoutPanel(); } catch { /* ignore */ }
+      });
     },
 
     wire() {
-      const { cap, shadow } = this.refs;
+      const { cap, panel, shadow } = this.refs;
       let drag = null;
+
+      this.onResize = () => {
+        try {
+          this.clampHost();
+          if (this.open) this.layoutPanel();
+        } catch { /* ignore */ }
+      };
+      try { globalThis.addEventListener('resize', this.onResize, { passive: true }); } catch { /* ignore */ }
+      if (typeof globalThis.ResizeObserver === 'function') {
+        try {
+          this.resizeObserver = new globalThis.ResizeObserver(() => {
+            if (this.open) this.scheduleLayout();
+            else try { this.clampHost(); } catch { /* ignore */ }
+          });
+          this.resizeObserver.observe(panel);
+          this.resizeObserver.observe(cap);
+        } catch { /* ignore */ }
+      }
 
       const onDown = (event) => {
         if (event.button !== undefined && event.button !== 0) return;
         const rect = this.host.getBoundingClientRect();
-        drag = { startX: event.clientX, startY: event.clientY, left: rect.left, top: rect.top, moved: false };
+        drag = {
+          startX: event.clientX,
+          startY: event.clientY,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width || 120,
+          height: rect.height || 32,
+          moved: false,
+        };
         cap.setPointerCapture?.(event.pointerId);
         event.preventDefault();
       };
@@ -734,20 +912,37 @@
         const dx = event.clientX - drag.startX;
         const dy = event.clientY - drag.startY;
         if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
-        const left = Math.max(4, Math.min(globalThis.innerWidth - 60, drag.left + dx));
-        const top = Math.max(4, Math.min(globalThis.innerHeight - 40, drag.top + dy));
+        if (!drag.moved) return;
+        const vw = Math.max(1, globalThis.innerWidth || 1280);
+        const vh = Math.max(1, globalThis.innerHeight || 720);
+        const left = Math.round(clamp(drag.left + dx, VIEW_MARGIN, Math.max(VIEW_MARGIN, vw - drag.width - VIEW_MARGIN)));
+        const top = Math.round(clamp(drag.top + dy, VIEW_MARGIN, Math.max(VIEW_MARGIN, vh - drag.height - VIEW_MARGIN)));
         this.host.style.left = `${left}px`;
         this.host.style.top = `${top}px`;
         this.host.style.right = 'auto';
         this.host.style.bottom = 'auto';
+        if (this.open) this.layoutPanel();
       };
       const onUp = (event) => {
         if (!drag) return;
         const moved = drag.moved;
-        const rect = this.host.getBoundingClientRect();
         drag = null;
         cap.releasePointerCapture?.(event.pointerId);
-        if (moved) { write(LS.pos, { left: Math.round(rect.left), top: Math.round(rect.top) }); return; }
+        if (moved) {
+          const rect = this.host.getBoundingClientRect();
+          const norm = normalizeAnchor(
+            { left: rect.left, top: rect.top },
+            { width: rect.width || 120, height: rect.height || 32 },
+            { width: globalThis.innerWidth, height: globalThis.innerHeight },
+          );
+          if (norm) {
+            this.pos = norm.anchor;
+            this.applyAnchor(norm.anchor);
+            write(LS.pos, norm.anchor);
+          }
+          if (this.open) this.layoutPanel();
+          return;
+        }
         this.toggle();
       };
 
@@ -848,6 +1043,10 @@
       this.open = Boolean(open);
       write(LS.open, this.open);
       if (this.refs?.panel) this.refs.panel.hidden = !this.open;
+      if (this.open) {
+        this.clampHost();
+        this.layoutPanel();
+      }
     },
 
     setView(view) {
@@ -1069,15 +1268,31 @@
           }
         }
       }
+
+      this.clampHost();
+      if (this.open) this.layoutPanel();
     },
+
+    geometry: { normalizeAnchor, solvePopoverLayout },
 
     dispose() {
       clearInterval(this.quotaTicker);
       this.restoreFetch?.();
       try { clearInterval(this.ticker); } catch { /* ignore */ }
       try { clearInterval(this.locWatch); } catch { /* ignore */ }
+      try { if (this.onResize) globalThis.removeEventListener('resize', this.onResize); } catch { /* ignore */ }
+      try { this.resizeObserver?.disconnect(); } catch { /* ignore */ }
+      try {
+        if (this.layoutRaf) {
+          if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(this.layoutRaf);
+          else clearTimeout(this.layoutRaf);
+        }
+      } catch { /* ignore */ }
       this.ticker = null;
       this.locWatch = null;
+      this.onResize = null;
+      this.resizeObserver = null;
+      this.layoutRaf = null;
       try { this.host?.remove(); } catch { /* ignore */ }
       this.host = null;
       this.shadow = null;

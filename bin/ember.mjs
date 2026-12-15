@@ -401,7 +401,11 @@ async function cmdUi(flags) {
     const h = row.health ?? {};
     process.stdout.write(`  ${h.installed ? '✔' : '·'} ${row.target} ${row.title}\n`);
     process.stdout.write(`    installed=${h.installed} version=${h.version ?? '—'} bridge=${h.bridge} status=${h.status ?? '—'} theme=${h.theme ?? '—'}\n`);
-    if (h.rect) process.stdout.write(`    rect ${h.rect.x},${h.rect.y} ${h.rect.w}×${h.rect.h} · nodes ${h.nodes}\n`);
+    if (h.rect) {
+      const panelPart = h.panelRect ? ` · panel ${h.panelRect.x},${h.panelRect.y} ${h.panelRect.w}×${h.panelRect.h}` : '';
+      const viewPart = h.viewport ? ` · viewport ${h.viewport.w}×${h.viewport.h}` : '';
+      process.stdout.write(`    rect ${h.rect.x},${h.rect.y} ${h.rect.w}×${h.rect.h}${panelPart}${viewPart} · nodes ${h.nodes}\n`);
+    }
   }
   return 0;
 }

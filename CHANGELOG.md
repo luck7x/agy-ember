@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.4.1] — 2026-12-15
+
+Root-cause fix for the floating capsule & popover vanishing off-screen when dragged near the bottom-right corner and clicked:
+
+- **Decoupled pill anchor and popover surface (`assets/capsule.js`)**:
+  - `.panel` is now an out-of-flow `position: fixed` popover layered independently from `:host` (with `contain: style` on `:host`), so opening/closing the panel or switching between main and settings views never shifts the pill anchor or pushes the widget outside the viewport.
+- **Nearest-edge anchor persistence & true pill-dimension clamping (`normalizeAnchor`)**:
+  - Dragging now clamps against the pill's real rendered width/height (instead of hardcoded `60×40`), ignores sub-threshold pointer micro-jitter on clicks (`!drag.moved`), persists nearest-edge anchors (`{ h, x, v, y }`) so text width changes grow inward and window resizes keep corners pinned, and transparently migrates/clamps legacy `{ left, top }` coordinates already saved in `localStorage`.
+- **Viewport-clamped popover solver (`solvePopoverLayout`) + live resize tracking**:
+  - Automatically places the panel above the pill (flipping below near the top edge), aligns horizontally with the pill's side of the viewport, caps `maxHeight` on short viewports so it never covers the pill, and re-solves on `window.resize` and `ResizeObserver` changes (cleaned up on `dispose()`).
+- **Live geometry diagnostics (`src/capsule.mjs`, `bin/ember.mjs`)**:
+  - `ember ui --probe` now reports `panelRect` and `viewport` alongside the pill `rect`.
+
 ## [3.4.0] — 2026-12-15
 
 Root-cause resilience against transient network/upstream outages and truthful failure classification:

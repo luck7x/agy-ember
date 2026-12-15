@@ -62,6 +62,8 @@ export function buildProbeScript() {
     const cap=globalThis.__emberCapsule;
     const shadow=host&&host.shadowRoot;
     const rect=host?host.getBoundingClientRect():null;
+    const panel=shadow?shadow.querySelector('.panel'):null;
+    const panelRect=panel&&!panel.hidden?panel.getBoundingClientRect():null;
     return {
       installed: Boolean(host&&shadow),
       version: cap?cap.version:null,
@@ -73,6 +75,8 @@ export function buildProbeScript() {
       min: cap?Boolean(cap.min):null,
       theme: host?host.getAttribute('data-theme'):null,
       rect: rect?{x:Math.round(rect.x),y:Math.round(rect.y),w:Math.round(rect.width),h:Math.round(rect.height)}:null,
+      panelRect: panelRect?{x:Math.round(panelRect.x),y:Math.round(panelRect.y),w:Math.round(panelRect.width),h:Math.round(panelRect.height)}:null,
+      viewport: {w:Math.round(window.innerWidth||0),h:Math.round(window.innerHeight||0)},
       nodes: shadow?shadow.querySelectorAll('*').length:0,
     };
   }catch(e){return {error:String(e&&e.message||e)};}})()`;

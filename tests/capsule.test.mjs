@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import {
   APPLY_FN, BINDING_NAME, buildApplyScript, buildCapsuleScript, buildProbeScript, buildReloadScript,
@@ -12,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.4\.0'/);
+  assert.match(asset, /const VERSION = '3\.4\.1'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -155,7 +156,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.4.0');
+  assert.equal(capsuleVersion(), '3.4.1');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
@@ -163,4 +164,85 @@ test('version and build are readable from the asset', () => {
 test('the asset ships in the installed file list', () => {
   const root = path.join(import.meta.dirname, '..');
   assert.ok(fs.existsSync(path.join(root, 'assets', 'capsule.js')));
+});
+
+function loadCapsuleGeometry() {
+  const sandbox = {
+    globalThis: null,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    document: {
+      getElementById: () => null,
+      createElement: () => { throw new Error('headless mount skipped'); },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(asset, sandbox);
+  return sandbox.__emberCapsule.geometry;
+}
+
+test('popover panel is decoupled from host layout and does not create a fixed containing block on host', () => {
+  assert.match(asset, /contain:\s*style;/);
+  assert.equal(/contain:\s*layout\s+style/.test(asset), false, 'contain: layout would trap position: fixed panel inside host');
+  assert.match(asset, /\.panel\s*\{[\s\S]*?position:\s*fixed;/);
+  assert.match(asset, /if \(!drag\.moved\) return;/, 'click micro-jitter must not switch anchor mode');
+  assert.match(asset, /removeEventListener\('resize', this\.onResize\)/, 'dispose must remove resize listener');
+});
+
+test('normalizeAnchor migrates legacy bottom-right off-screen coordinates strictly inside the viewport', () => {
+  const { normalizeAnchor } = loadCapsuleGeometry();
+  // Exact real-world regression: pill dragged near bottom-right on 2560×1392 then reopened
+  const norm = normalizeAnchor({ left: 2364, top: 1341 }, { width: 180, height: 32 }, { width: 2560, height: 1392 });
+  assert.ok(norm);
+  assert.ok(norm.left >= 8 && norm.left + 180 <= 2560 - 8);
+  assert.ok(norm.top >= 8 && norm.top + 32 <= 1392 - 8);
+  assert.equal(norm.anchor.h, 'right');
+  assert.equal(norm.anchor.v, 'bottom');
+
+  // Extreme off-screen legacy coordinate after shrinking window to 1024×600
+  const shrunk = normalizeAnchor({ left: 2364, top: 1341 }, { width: 180, height: 32 }, { width: 1024, height: 600 });
+  assert.equal(shrunk.left, 1024 - 180 - 8);
+  assert.equal(shrunk.top, 600 - 32 - 8);
+  assert.deepEqual({ ...shrunk.anchor }, { h: 'right', x: 8, v: 'bottom', y: 8 });
+});
+
+test('solvePopoverLayout keeps the panel 100% inside the viewport from all four corners', () => {
+  const { solvePopoverLayout } = loadCapsuleGeometry();
+  const vp = { width: 1920, height: 1080 };
+  const panel = { width: 352, height: 420, intrinsicHeight: 420 };
+  const cases = [
+    { name: 'bottom-right', pill: { left: 1732, right: 1912, top: 1040, bottom: 1072, width: 180, height: 32 }, expectPlacement: 'top' },
+    { name: 'bottom-left', pill: { left: 8, right: 188, top: 1040, bottom: 1072, width: 180, height: 32 }, expectPlacement: 'top' },
+    { name: 'top-right', pill: { left: 1732, right: 1912, top: 8, bottom: 40, width: 180, height: 32 }, expectPlacement: 'bottom' },
+    { name: 'top-left', pill: { left: 8, right: 188, top: 8, bottom: 40, width: 180, height: 32 }, expectPlacement: 'bottom' },
+  ];
+
+  for (const c of cases) {
+    const out = solvePopoverLayout(c.pill, panel, vp);
+    assert.equal(out.placement, c.expectPlacement, c.name);
+    assert.ok(out.left >= 8, `${c.name}: left >= 8 (got ${out.left})`);
+    assert.ok(out.left + panel.width <= vp.width - 8, `${c.name}: right <= vw-8`);
+    assert.ok(out.top >= 8, `${c.name}: top >= 8 (got ${out.top})`);
+    assert.ok(out.top + panel.height <= vp.height - 8, `${c.name}: bottom <= vh-8`);
+    // Must not overlap the pill itself
+    if (c.expectPlacement === 'top') {
+      assert.ok(out.top + panel.height <= c.pill.top - 8, `${c.name}: sits cleanly above pill`);
+    } else {
+      assert.ok(out.top >= c.pill.bottom + 8, `${c.name}: sits cleanly below pill`);
+    }
+  }
+});
+
+test('solvePopoverLayout caps maxHeight on short viewports so the panel never overlaps the pill or clips', () => {
+  const { solvePopoverLayout } = loadCapsuleGeometry();
+  const vp = { width: 1280, height: 640 };
+  const pill = { left: 1092, right: 1272, top: 310, bottom: 342, width: 180, height: 32 };
+  const out = solvePopoverLayout(pill, { width: 352, height: 420, intrinsicHeight: 420 }, vp);
+  assert.equal(out.placement, 'top');
+  assert.ok(out.maxHeight <= 294, `maxHeight capped to spaceAbove (got ${out.maxHeight})`);
+  assert.ok(out.top >= 8);
+  assert.ok(out.top + out.maxHeight <= pill.top - 8);
 });
