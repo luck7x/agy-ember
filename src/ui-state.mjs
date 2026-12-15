@@ -140,13 +140,28 @@ export function windowProgress({ record, config, now }) {
   return Math.min(1, Math.max(0, elapsed / total));
 }
 
+export const HIBERNATE_REASON_TEXT = {
+  window_closed: '保温到期休眠',
+  cache_expired_idle: '缓存冷却休眠',
+  manual: '已手动休眠',
+  hibernate: '已手动休眠',
+};
+
 /**
  * How long the provider's cache for this conversation is still warm.
- * Anchored on the last model response, plus that model's learned/estimated TTL.
+ * Anchored on the newest server cache-touch timestamp (valid ping, response, or settle), plus
+ * that model's learned/estimated TTL.
  */
 export function warmthOf({ record, state, config, now }) {
-  const anchor = Date.parse(record?.lastResponseAt ?? record?.settledAt ?? record?.lastPingAt ?? '');
-  if (!Number.isFinite(anchor)) return { ms: null, warm: false, text: '—' };
+  const responseMs = parseClock(record?.lastResponseAt) ?? 0;
+  const settledMs = parseClock(record?.settledAt) ?? 0;
+  const anchor = Math.max(
+    parseClock(record?.lastValidPingAt) ?? 0,
+    parseClock(record?.lastTouchAt) ?? 0,
+    responseMs > 0 ? responseMs : settledMs,
+    parseClock(record?.lastPingAt) ?? 0,
+  );
+  if (!(anchor > 0)) return { ms: null, warm: false, text: '—' };
   const ttlMs = resolveTtlMs(
     state?.learners?.[record?.model] ?? null,
     record?.model,
@@ -196,6 +211,11 @@ export function summarizeAudit(event) {
   if (!event) return '';
   switch (event.type) {
     case 'ping': {
+      if (event.ok === false) {
+        if (event.reason === 'no_response') return '续命等待超时（模型响应慢）';
+        if (event.reason === 'user_interrupted') return '对话已恢复，取消本次续命';
+        return event.error ? `续命出错：${String(event.error).slice(0, 48)}` : '续命未完成';
+      }
       const cached = toNumber(event.usage?.cacheReadTokens) ?? 0;
       const fresh = toNumber(event.usage?.inputTokens);
       return `命中 ${formatPercent(event.hitRate, { asFraction: true })} · 缓存 ${formatTokens(cached)} / 新增 ${formatTokens(fresh)}`;
@@ -206,8 +226,11 @@ export function summarizeAudit(event) {
         : TRIP_REASON_TEXT[event.reason] ?? '已触发保护';
     case 'compact':
       return event.ok ? `已压缩 · ${event.handoffFiles ?? 0} 个文件锚点` : `压缩失败：${TRIP_REASON_TEXT[event.reason] ?? '未知原因'}`;
-    case 'hibernate':
-      return `已存断点 ${event.handoffFiles ?? 0} 个文件锚点`;
+    case 'hibernate': {
+      const prefix = HIBERNATE_REASON_TEXT[event.reason];
+      const anchorText = `已存断点 ${event.handoffFiles ?? 0} 个文件锚点`;
+      return prefix ? `${prefix} · ${anchorText}` : anchorText;
+    }
     default:
       return '';
   }
@@ -318,6 +341,8 @@ export function capsuleOf({ status, armed, enabled, view, pool, config }) {
   // Below the warming threshold: the only interesting number is how long the cache stays warm.
   if (view.warmthWarm) return { text: `${view.contextText} · 余温 ${view.warmthText}`, tone: 'hot', badge: others ? `+${others}` : null };
   if (others) return { text: `${view.contextText} · 🔥后台${others}`, tone: 'cold', badge: null };
+  if (view.paused) return { text: `${view.contextText} · 已暂停`, tone: 'cold', badge: null };
+  if (view.remainingValue === '已休眠') return { text: `${view.contextText} · 已休眠`, tone: 'cold', badge: null };
   return { text: `${view.contextText} · 免保`, tone: 'cold', badge: null };
 }
 
@@ -395,6 +420,27 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     : null;
   const effectiveWarm = effectiveWarmMinutes(record, config);
 
+  const hibernatedAboveGate = Boolean(record)
+    && record.state === 'HIBERNATING'
+    && aboveGate
+    && record.compactedRecently !== true;
+  const timedOutHibernate = hibernatedAboveGate
+    && record.hibernateReason === 'cache_expired_idle'
+    && record.lastPingOk === false
+    && record.lastPingReason === 'no_response';
+  const hibernateLabel = timedOutHibernate
+    ? '续命超时休眠'
+    : (record?.compactAt ? '已趁热压缩' : (HIBERNATE_REASON_TEXT[record?.hibernateReason] ?? '已休眠存断点'));
+  const remainingValue = warming
+    ? formatCountdown(remainingMs)
+    : running
+      ? '对话中'
+      : record?.paused === true || record?.state === 'TRIPPED'
+        ? '已暂停'
+        : hibernatedAboveGate
+          ? '已休眠'
+          : '免保';
+
   const view = record
     ? {
       cascadeId: record.cascadeId,
@@ -412,7 +458,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
           ? '已压缩 · 免保活'
           : warming
             ? '已达标 · 保活中'
-            : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
+            : record.paused === true || record.state === 'TRIPPED'
+              ? (aboveGate ? '已达标 · 已暂停' : '已暂停')
+              : hibernatedAboveGate
+                ? '已达标 · 已休眠'
+                : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
       compactedRecently: record.compactedRecently === true,
       contextSource: record.contextSource ?? null,
       warming,
@@ -424,6 +474,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       paused: record.paused === true,
       manualWarm: record.manualWarm === true,
       state: record.state ?? null,
+      hibernateReason: record.hibernateReason ?? null,
       hitRate,
       hitSource,
       hitText: physicallyHot && hitRate !== null ? formatPercent(hitRate, { asFraction: true }) : '—',
@@ -449,10 +500,29 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       remainingMs,
       customWarmMinutes,
       effectiveWarmMinutes: effectiveWarm,
-      remainingText: warming ? formatCountdown(remainingMs) : '无需保活',
+      remainingValue,
+      remainingText: warming
+        ? formatCountdown(remainingMs)
+        : running
+          ? (aboveGate ? '回复后自动保活' : '低于门槛')
+          : record.paused === true
+            ? '已手动暂停'
+            : record.state === 'TRIPPED'
+              ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护')
+              : hibernatedAboveGate
+                ? hibernateLabel
+                : '无需保活',
       warmText: warming
         ? `${formatCountdown(remainingMs)} / ${effectiveWarm}分${customWarmMinutes !== null ? '·自定' : ''}`
-        : (customWarmMinutes !== null ? `本窗 ${customWarmMinutes}分` : '无需保活'),
+        : running
+          ? (aboveGate ? '回复后自动保活' : '低于门槛')
+          : record.paused === true
+            ? '已手动暂停'
+            : record.state === 'TRIPPED'
+              ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护')
+              : hibernatedAboveGate
+                ? hibernateLabel
+                : (customWarmMinutes !== null ? `本窗 ${customWarmMinutes}分` : '无需保活'),
       progress: warming ? windowProgress({ record, config, now }) : 0,
       tripReason: record.tripReason ?? null,
       tripText: record.tripReason ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护') : null,
@@ -460,7 +530,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
         ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
         : record.contextOverCacheLimit === true
           ? { kind: 'context', text: '上下文已超后端缓存上限（~330K），建议 /compact' }
-          : null,
+          : timedOutHibernate
+            ? { kind: 'hibernate', text: '上次续命等待超时，缓存已冷却休眠（发消息或点下方强制保活）' }
+            : hibernatedAboveGate && record.hibernateReason === 'cache_expired_idle'
+              ? { kind: 'hibernate', text: '空闲超缓存寿命已自动休眠（发消息或点下方强制保活）' }
+              : null,
       handoffText: record.handoffFiles ? `已存断点：${record.handoffFiles} 个文件锚点` : '暂无冬眠断点',
     }
     : null;

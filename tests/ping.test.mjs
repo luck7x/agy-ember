@@ -145,3 +145,97 @@ test('a streaming PLANNER_RESPONSE waits for modelUsage before reverting', async
   assert.equal(polls, 2, 'must wait for modelUsage instead of reverting on the bare streaming step');
   assert.equal(result.usage.cacheReadTokens, '167490');
 });
+
+test('a slow RUNNING generation is not aborted at the base timeout and returns completedAt', async () => {
+  let t = 1_700_000_000_000;
+  const stepClock = () => { t += 10_000; return t; };
+  const finishedIso = new Date(t + 90_000).toISOString();
+  let polls = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      polls += 1;
+      // Arrives at ~80 s (well past the 60 s base timeout, simulating high-load Neon TTFT).
+      if (polls < 8) return { steps: [{ type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } }] };
+      return {
+        steps: [{
+          type: STEP.PLANNER_RESPONSE,
+          metadata: {
+            finishedGeneratingAt: finishedIso,
+            modelUsage: { inputTokens: '2109', cacheReadTokens: '117185', outputTokens: '21' },
+          },
+        }],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-1': { stepCount: 5, status: polls < 8 ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE' },
+        },
+      };
+    },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1',
+    config: normalizeConfig({ pingSettleTimeoutMs: 60000, pollIntervalMs: 5000 }),
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: stepClock, sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, true, 'must wait out an actively RUNNING slow TTFT response instead of killing it at 60 s');
+  assert.equal(result.usage.cacheReadTokens, '117185');
+  assert.equal(result.completedAt, finishedIso);
+  assert.equal(ls.reverted.length, 1);
+});
+
+test('an IDLE trajectory with no response fails fast instead of waiting 120 s', async () => {
+  let t = 0;
+  const stepClock = () => { t += 5000; return t; };
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() { return { steps: [] }; },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-1': { stepCount: 5, status: 'CASCADE_RUN_STATUS_IDLE' } } };
+    },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1',
+    config: normalizeConfig({ pingSettleTimeoutMs: 120000, pollIntervalMs: 5000 }),
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: stepClock, sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'no_response');
+  assert.ok(t < 45000, `expected fail-fast well below 120 s, elapsed=${t}`);
+});
+
+test('user message arriving mid-ping aborts cleanly without reverting the user turn', async () => {
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: 'real user message' }] } },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': { stepCount: 7 } } }; },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(result.reverted, false);
+  assert.equal(ls.reverted.length, 0, 'must never revert when the user spoke mid-ping');
+});

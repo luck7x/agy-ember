@@ -14,8 +14,30 @@
  * so we retry twice, then record `dirtyTail` and move on.
  */
 
-import { lastUsage, errorStep, STEP } from './trajectory.mjs';
+import {
+  errorStep, isRunning, lastStepTimestamp, lastUsage, lastUsageTimestamp, RUN_STATUS, STEP,
+} from './trajectory.mjs';
 import { pollUntil, sleep } from './util.mjs';
+
+function userStepText(step) {
+  const items = step?.userInput?.items;
+  if (!Array.isArray(items)) return '';
+  return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
+}
+
+/**
+ * True when the user sent a real message after `stepCountBefore` while our ping was in flight.
+ * Reverting in that situation would delete the user's own message.
+ */
+function isUserInterrupted(steps, pingText) {
+  const inputs = (steps ?? []).filter((step) => step?.type === STEP.USER_INPUT);
+  if (inputs.length > 1) return true;
+  if (inputs.length === 1) {
+    const text = userStepText(inputs[0]);
+    if (text && text !== String(pingText ?? '').trim()) return true;
+  }
+  return false;
+}
 
 export function pingItems(config) {
   return [{ text: config.pingText }];
@@ -63,29 +85,90 @@ export async function pingConversation({
 
   let firstAnsweredAt = null;
   const usageGraceMs = 5000;
-  const settled = await pollUntil(async () => {
+  const baseTimeoutMs = Math.max(1000, config.pingSettleTimeoutMs);
+  // While the LS explicitly reports CASCADE_RUN_STATUS_RUNNING (high server TTFT, e.g. 60-100 s),
+  // never kill an active generation mid-flight — allow up to 180 s before giving up.
+  const runningCeilingMs = Math.max(baseTimeoutMs, 180000);
+  // If the LS explicitly reports IDLE twice in a row after a short startup grace with no response,
+  // fail fast so the scheduler can retry while the cache still has hot headroom.
+  const idleGraceMs = Math.min(15000, Math.max(4000, Math.round(baseTimeoutMs / 4)));
+  const pollIntervalMs = Math.min(4000, Math.max(1000, Math.round(config.pollIntervalMs / 2)));
+
+  const start = now();
+  let consecutiveIdle = 0;
+  let lastStatus = null;
+  let settled = { ok: false, value: null, interrupted: false };
+
+  while (true) {
+    const current = now();
+    const elapsed = current - start;
     const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
     const steps = tail?.steps ?? [];
-    if (!steps.length) return null;
-    const failed = errorStep(steps);
-    if (failed) return { steps, failed };
-    if (lastUsage(steps)) return { steps, failed: null };
-    // PLANNER_RESPONSE can appear while streaming before metadata.modelUsage is attached; reverting
-    // immediately destroys the step before telemetry lands and turns a 99%-hit ping into usage=null.
-    if (!steps.some((step) => step.type === STEP.PLANNER_RESPONSE)) return null;
-    const t = now();
-    if (firstAnsweredAt === null) firstAnsweredAt = t;
-    return t - firstAnsweredAt >= usageGraceMs ? { steps, failed: null } : null;
-  }, {
-    timeoutMs: config.pingSettleTimeoutMs,
-    intervalMs: Math.min(4000, Math.max(1000, Math.round(config.pollIntervalMs / 2))),
-    now,
-    sleepImpl,
-  });
+    if (steps.length) {
+      if (isUserInterrupted(steps, config.pingText)) {
+        settled = { ok: false, value: { steps, failed: null }, interrupted: true };
+        break;
+      }
+      const failed = errorStep(steps);
+      if (failed) {
+        settled = { ok: true, value: { steps, failed }, interrupted: false };
+        break;
+      }
+      if (lastUsage(steps)) {
+        settled = { ok: true, value: { steps, failed: null }, interrupted: false };
+        break;
+      }
+      // PLANNER_RESPONSE can appear while streaming before metadata.modelUsage is attached; reverting
+      // immediately destroys the step before telemetry lands and turns a 99%-hit ping into usage=null.
+      if (steps.some((step) => step.type === STEP.PLANNER_RESPONSE)) {
+        if (firstAnsweredAt === null) firstAnsweredAt = current;
+        if (current - firstAnsweredAt >= usageGraceMs) {
+          settled = { ok: true, value: { steps, failed: null }, interrupted: false };
+          break;
+        }
+      }
+    }
+
+    if (elapsed >= idleGraceMs && typeof ls.getAllCascadeTrajectories === 'function') {
+      try {
+        const all = await ls.getAllCascadeTrajectories();
+        lastStatus = all?.trajectorySummaries?.[cascadeId]?.status ?? null;
+      } catch {
+        lastStatus = null;
+      }
+      if (lastStatus === RUN_STATUS.IDLE && firstAnsweredAt === null) {
+        consecutiveIdle += 1;
+        if (consecutiveIdle >= 2) break;
+      } else {
+        consecutiveIdle = 0;
+      }
+    }
+
+    const effectiveLimit = isRunning(lastStatus) ? runningCeilingMs : baseTimeoutMs;
+    if (elapsed >= effectiveLimit) break;
+    await sleepImpl(pollIntervalMs);
+  }
 
   const steps = settled.value?.steps ?? [];
   const usage = lastUsage(steps);
   const failed = settled.value?.failed ?? null;
+  const completedAt = lastUsageTimestamp(steps) ?? lastStepTimestamp(steps) ?? null;
+
+  // Never revert if the user sent a real message while our ping was running.
+  if (settled.interrupted) {
+    return {
+      ok: false,
+      reason: 'user_interrupted',
+      error: null,
+      usage: null,
+      completedAt: null,
+      reverted: false,
+      dirtyTail: 0,
+      stepCountBefore,
+      stepCountAfter: stepCountBefore + steps.length,
+      gapMs,
+    };
+  }
 
   const revert = await revertTail({ ls, cascadeId, cascadeConfig, targetStepIndex, stepCountBefore, config, now, sleepImpl, log });
 
@@ -95,6 +178,7 @@ export async function pingConversation({
       reason: 'send_error',
       error: failed.shortError,
       usage,
+      completedAt,
       reverted: revert.reverted,
       dirtyTail: revert.dirtyTail,
       stepCountBefore,
@@ -108,6 +192,7 @@ export async function pingConversation({
       ok: false,
       reason: 'no_response',
       usage,
+      completedAt: null,
       reverted: revert.reverted,
       dirtyTail: revert.dirtyTail,
       stepCountBefore,
@@ -119,6 +204,7 @@ export async function pingConversation({
   return {
     ok: true,
     usage,
+    completedAt,
     error: null,
     reverted: revert.reverted,
     dirtyTail: revert.dirtyTail,

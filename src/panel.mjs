@@ -190,7 +190,7 @@ const SCRIPT = `
     $('#m-cache').textContent = v.cacheText || '—';
     $('#m-cache').className = 'v ' + (v.cacheTone === 'hot' ? 'hot' : 'cold');
     $('#s-cache').textContent = v.cacheSub || '';
-    $('#m-remaining').textContent = v.warming ? (v.remainingText || '--:--') : '免保';
+    $('#m-remaining').textContent = v.warming ? (v.remainingText || '--:--') : (v.remainingValue || '免保');
     $('#s-remaining').textContent = v.warmText || '';
     $('#bar').style.width = Math.round((v.progress || 0) * 100) + '%';
     const winWarm = $('#win-warm');

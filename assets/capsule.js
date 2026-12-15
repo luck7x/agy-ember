@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.2.0';
+  const VERSION = '3.3.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -961,7 +961,7 @@
         r.mCache.className = `v ${v?.cacheTone === 'hot' ? 'hot' : 'cold'}`;
       }
       if (r.sCache) r.sCache.textContent = v?.cacheSub ?? '';
-      if (r.mRemaining) r.mRemaining.textContent = v ? (v.warming ? v.remainingText : '免保') : '—';
+      if (r.mRemaining) r.mRemaining.textContent = v ? (v.warming ? v.remainingText : (v.remainingValue ?? '免保')) : '—';
       if (r.sRemaining) r.sRemaining.textContent = v?.warmText ?? '';
       if (r.bar) r.bar.style.width = `${Math.round((v?.progress ?? 0) * 100)}%`;
       if (r.winWarm) r.winWarm.hidden = !v?.cascadeId;

@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.3.0] — 2026-12-15
+
+Root-cause fix for high-TTFT server congestion aborts, post-I/O clock skew, and misleading UI labels:
+
+- **Execution-state-aware ping lifecycle (`src/ping.mjs`, `src/config.mjs`)**:
+  - Raised default `pingSettleTimeoutMs` from `60 s` to `120 s` (with state v8 migration for existing installs) after empirical traces showed Neon High TTFT spiking to `55–96 s` under peak server load.
+  - While the Language Server reports `CASCADE_RUN_STATUS_RUNNING`, `pingConversation()` no longer aborts and reverts an active in-flight generation at the base timeout (extends up to a `180 s` hard ceiling).
+  - Conversely, if the Language Server reports `CASCADE_RUN_STATUS_IDLE` twice consecutively after startup grace with no response, `pingConversation()` fails fast (~15 s) while hot headroom remains for fast retry.
+  - Added user-interruption detection (`user_interrupted`): if the user sends a message while a ping is in flight, Ember yields immediately without calling `RevertToCascadeStep`.
+  - Extracts `completedAt` (`finishedGeneratingAt ?? completedAt ?? createdAt`) directly from the ping's `PLANNER_RESPONSE` step.
+- **True post-I/O wall clock & server completion anchor (`src/scheduler.mjs`)**:
+  - `tick()` and `tickConversation()` now preserve a live clock function across long async I/O and across conversations in the pool instead of freezing one pre-ping `now`.
+  - `runPing()` anchors `lastValidPingAt`, `lastTouchAt`, and `nextPingAt` on the server's actual completion timestamp (`outcome.completedAt ?? doneNow`), and computes `remainingHotMs` and `pendingQuotaCheck.dueAt` against true post-ping `doneNow` (fixing the bug where a 50–65 s ping under-reported cache heat by ~1 minute and triggered false `cache_expired_idle` hibernation on the next tick).
+- **Truthful UI state for hibernated/paused/running conversations (`src/ui-state.mjs`, `assets/capsule.js`, `src/panel.mjs`)**:
+  - Replaced hardcoded `'免保'` / `'无需保活'` fallbacks on non-warming conversations with explicit `remainingValue` and reason text (`已休眠 / 续命超时休眠 / 缓存冷却休眠 / 保温到期休眠 / 已暂停 / 对话中`), aligned `warmthOf()` with `lastTouchOf()`, added an actionable `notice` banner on abnormal hibernation, and improved `summarizeAudit()` for failed pings and hibernate reasons.
+
 ## [3.2.0] — 2026-12-14
 
 Root-cause reliability & state-machine unification across four architectural failure modes measured in production traces:

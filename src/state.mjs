@@ -13,7 +13,7 @@ import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { defaultTtlForModel, maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 7;
+export const STATE_VERSION = 8;
 
 function parseTime(value) {
   if (value === null || value === undefined) return null;
@@ -135,6 +135,11 @@ export function normalizeState(raw, now = Date.now()) {
       }
       if (!Array.isArray(bucket.history)) bucket.history = [];
     }
+  }
+  // v8: raise legacy 60 s ping settle timeout to 120 s so high-load TTFT spikes (60–96 s)
+  // do not abort live in-flight pings and cascade into cache_expired_idle.
+  if ((raw.version ?? 1) < 8 && state.config.pingSettleTimeoutMs === 60000) {
+    state.config.pingSettleTimeoutMs = base.config.pingSettleTimeoutMs;
   }
   return state;
 }

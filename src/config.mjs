@@ -37,7 +37,7 @@ export const DEFAULTS = {
 
   // --- plumbing -----------------------------------------------------------
   pollIntervalMs: 5000,
-  pingSettleTimeoutMs: 60000,
+  pingSettleTimeoutMs: 120000,
   compactTimeoutMs: 180000,
   revertRetries: 2,
   handoffBudget: 300,

@@ -663,15 +663,17 @@ export async function tick({
   audit = true,
   reload = true,
 } = {}) {
-  // Callers hand us either a timestamp or a clock. Accept both: the daemon passes its clock so a
-  // test can freeze time, the CLI passes nothing.
-  if (typeof now === 'function') now = now();
+  // Callers hand us either a timestamp or a clock. Preserve the clock function so long async
+  // operations (e.g. a 60–90 s ping under server congestion) and later conversations in the pool
+  // read the real current time instead of a minute-old tick start timestamp.
+  const clock = typeof now === 'function' ? now : () => now;
+  const tickNow = clock();
 
   // state.json is the source of truth, not this process's memory: `ember warm` arms a sidecar
   // that is already running, and `ember off` disarms it, without a restart.
   if (reload) {
     try {
-      const fresh = loadState(undefined, now);
+      const fresh = loadState(undefined, tickNow);
       for (const key of Object.keys(state)) delete state[key];
       Object.assign(state, fresh);
     } catch (error) {
@@ -686,7 +688,7 @@ export async function tick({
   }
 
   const rawQuota = await readQuota(ls);
-  reconcileAccount({ state, quota: rawQuota, now, audit, log });
+  reconcileAccount({ state, quota: rawQuota, now: tickNow, audit, log });
   const quota = quotaWithGroups(rawQuota, state);
 
   const all = await ls.getAllCascadeTrajectories();
@@ -702,11 +704,11 @@ export async function tick({
       record.pendingQuotaCheck = null;
     }
   }
-  const pool = selectPool(state, summaries, config, now);
+  const pool = selectPool(state, summaries, config, tickNow);
   const results = [];
   for (const summary of pool) {
     try {
-      results.push(await tickConversation({ ls, state, config, quota, summary, summaries, now, log, audit }));
+      results.push(await tickConversation({ ls, state, config, quota, summary, summaries, now: clock, log, audit }));
     } catch (error) {
       log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
       results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
@@ -726,9 +728,11 @@ export async function tick({
 }
 
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
-export async function tickConversation({ ls, state, config, quota, summary, summaries = [summary], now = Date.now(), log = () => {}, audit = true } = {}) {
+export async function tickConversation({ ls, state, config, quota, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true } = {}) {
+  const clock = typeof now === 'function' ? now : () => now;
+  const nowMs = clock();
   const active = summary;
-  let record = getConversation(state, active.cascadeId, now);
+  let record = getConversation(state, active.cascadeId, nowMs);
   record.status = active.status;
   record.title = active.title || record.title;
 
@@ -745,7 +749,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
         quota,
         summary: active,
         lastActiveAt: active.lastUserInputTime,
-        now,
+        now: nowMs,
       });
       if (audit) {
         appendAudit(auditEvent('attach', {
@@ -754,7 +758,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
           contextTokens: record.contextTokens,
           contextSource: record.contextSource ?? null,
           stepCount: record.stepCount,
-        }, { now }));
+        }, { now: nowMs }));
       }
     } catch (error) {
       log('warn', 'attach failed', { cascadeId: active.cascadeId, message: error?.message });
@@ -778,8 +782,8 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
   }
 
   if (userReturned) {
-    applyUserReturn({ state, record, summary: active, config, now });
-    if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now }));
+    applyUserReturn({ state, record, summary: active, config, now: nowMs });
+    if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now: nowMs }));
     return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
   }
 
@@ -787,11 +791,11 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
   // refreshing the cache itself. Transition through the unified running state so stale soft trips
   // and expired hit rates clear immediately rather than staying frozen on screen until settle.
   if (isRunning(active.status)) {
-    applyConversationRunning({ state, record, summary: active, now });
+    applyConversationRunning({ state, record, summary: active, now: nowMs });
     const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
     if (record.contextTokens === null || grew) {
       try {
-        await refreshConversation({ ls, record, now });
+        await refreshConversation({ ls, record, now: clock() });
       } catch (error) {
         log('debug', 'running tail refresh failed', { cascadeId: active.cascadeId, message: error?.message });
       }
@@ -803,11 +807,12 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
   if (record.activityPending === true || grew) {
     let refreshed = null;
     try {
-      refreshed = await refreshConversation({ ls, record, now });
+      refreshed = await refreshConversation({ ls, record, now: nowMs });
     } catch (error) {
       log('warn', 'tail refresh failed; falling back to a full attach', { message: error?.message });
     }
     if (refreshed) {
+      const settleNow = clock();
       clearPendingQuotaChecks(state);
       // The agent has settled: anchor the cache clock on the server's real completion timestamp
       // (`finishedGeneratingAt` / `completedAt`), not the delayed poll-discovery time.
@@ -823,10 +828,10 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
         record.contextOverCacheLimit = true;
       }
       const serverDoneAt = parseTime(lastUsageTimestamp(refreshed.steps)) ?? parseTime(lastStepTimestamp(refreshed.steps));
-      const responseAt = (serverDoneAt !== null && serverDoneAt <= now && (now - serverDoneAt) < 10 * 60000)
+      const responseAt = (serverDoneAt !== null && serverDoneAt <= settleNow && (settleNow - serverDoneAt) < 10 * 60000)
         ? serverDoneAt
-        : now;
-      record.settledAt = iso(now);
+        : settleNow;
+      record.settledAt = iso(settleNow);
       record.lastResponseAt = iso(responseAt);
       record.lastTouchAt = iso(responseAt);
       record.turnHitRate = cacheHitRate(usage) ?? record.turnHitRate ?? null;
@@ -843,7 +848,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
         record.tripReason = null;
       }
 
-      startWindow({ record, config, learner: learnerFor(state, record.model), now, cacheAnchorMs: responseAt });
+      startWindow({ record, config, learner: learnerFor(state, record.model), now: settleNow, cacheAnchorMs: responseAt });
       Object.assign(record, {
         activityPending: false,
         state: record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
@@ -857,7 +862,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
           contextTokens: record.contextTokens,
           contextSource: record.contextSource ?? null,
           userTurnCached: Boolean(cached),
-        }, { now }));
+        }, { now: settleNow }));
       }
       return { action: 'idle', reason: 'settled', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
@@ -873,7 +878,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
         quota,
         summary: active,
         lastActiveAt: active.lastUserInputTime,
-        now,
+        now: nowMs,
       });
       if (audit) {
         appendAudit(auditEvent('attach', {
@@ -882,7 +887,7 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
           contextTokens: record.contextTokens,
           contextSource: record.contextSource ?? null,
           stepCount: record.stepCount,
-        }, { now }));
+        }, { now: nowMs }));
       }
     } catch (error) {
       log('warn', 'attach failed', { cascadeId: active.cascadeId, message: error?.message });
@@ -902,22 +907,23 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
     && Number.isFinite(quotaPercent) && quotaPercent >= config.minQuotaPercent) {
     record.state = SCHEDULER_STATE.WARM;
     record.tripReason = null;
-    if (audit) appendAudit(auditEvent('recover', { cascadeId: active.cascadeId, reason: 'budget_recovered', budgetPercent: quotaPercent }, { now }));
+    if (audit) appendAudit(auditEvent('recover', { cascadeId: active.cascadeId, reason: 'budget_recovered', budgetPercent: quotaPercent }, { now: nowMs }));
   }
 
   // Settle the previous ping before deciding whether we can send another paid action.
   try {
-    await processPendingQuotaCheck({ ls, state, record, config, summaries, now, audit, log });
+    await processPendingQuotaCheck({ ls, state, record, config, summaries, now: nowMs, audit, log });
   } catch (error) {
     log('warn', 'quota check failed', { cascadeId: active.cascadeId, message: error?.message });
   }
-  const decision = decide({ record, config, nowMs: now, quotaPercent });
+  const decideNow = clock();
+  const decision = decide({ record, config, nowMs: decideNow, quotaPercent });
   log('debug', 'decision', { cascadeId: active.cascadeId, ...decision });
 
   switch (decision.action) {
     case 'trip': {
       Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: decision.reason });
-      if (audit) appendAudit(auditEvent('trip', { cascadeId: active.cascadeId, reason: decision.reason, quotaPercent }, { now }));
+      if (audit) appendAudit(auditEvent('trip', { cascadeId: active.cascadeId, reason: decision.reason, quotaPercent }, { now: decideNow }));
       return { ...decision, waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
     case 'ping': {
@@ -925,22 +931,22 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
       // is guaranteed to be a full-price 300K read. Hibernate with a breakpoint instead.
       const touch = lastTouchOf(record);
       const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
-      const sinceTouch = touch > 0 ? now - touch : 0;
+      const sinceTouch = touch > 0 ? decideNow - touch : 0;
       if (touch > 0 && sinceTouch > ttl * 1.1) {
         log('info', 'cache expired before the ping; sleeping instead', { cascadeId: active.cascadeId, sinceTouch, ttl });
         return {
-          ...(await runHibernate({ ls, state, record, config, now, log, audit, reason: 'cache_expired_idle' })),
+          ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: 'cache_expired_idle' })),
           cascadeId: active.cascadeId,
           waitMs: config.pollIntervalMs,
         };
       }
-      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, log, audit })), cascadeId: active.cascadeId };
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
     }
     case 'compact': {
-      return { ...(await runCompact({ ls, state, record, config, now, log, audit })), cascadeId: active.cascadeId };
+      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
-      return { ...(await runHibernate({ ls, state, record, config, now, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
+      return { ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
     }
     default:
       return { ...decision, waitMs: decision.waitMs ?? config.pollIntervalMs, cascadeId: active.cascadeId };
@@ -957,12 +963,13 @@ export function pingAnchorGapMs(record, now = Date.now()) {
   return anchor > 0 ? Math.max(0, now - anchor) : 0;
 }
 
-async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, log, audit }) {
+async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit }) {
   const overlapping = Object.values(state.conversations).some((entry) => entry.pendingQuotaCheck);
   clearPendingQuotaChecks(state);
   const modelBefore = modelQuota(quota, record.model);
   const beforeFraction = modelBefore?.rawFraction ?? modelBefore?.remainingFraction ?? null;
-  const gapMs = pingAnchorGapMs(record, now);
+  const startNow = now;
+  const gapMs = pingAnchorGapMs(record, startNow);
 
   const outcome = await pingConversation({
     ls,
@@ -978,6 +985,39 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     now: Date.now,
     log: (level, message, extra) => log(level, message, extra),
   });
+
+  // Always read the true post-I/O clock after pingConversation returns (which may take 60-100 s
+  // under server congestion). Using pre-ping `now` would anchor `lastTouchAt` a minute too early
+  // and schedule fast retries in the past.
+  const doneNow = clock();
+  const durationMs = Math.max(0, doneNow - startNow);
+
+  if (outcome.reason === 'user_interrupted') {
+    applyConversationRunning({ state, record, summary: { status: record.status }, now: doneNow });
+    if (audit) {
+      appendAudit(auditEvent('ping', {
+        cascadeId: record.cascadeId,
+        ok: false,
+        reason: 'user_interrupted',
+        error: null,
+        reverted: false,
+        dirtyTail: 0,
+        usage: null,
+        hitRate: record.lastHitRate ?? null,
+        gapMs,
+        durationMs,
+        quotaBefore: beforeFraction,
+        tripped: null,
+      }, { now: doneNow }));
+    }
+    return {
+      action: 'ping',
+      reason: 'ping_interrupted',
+      waitMs: config.pollIntervalMs,
+      usage: null,
+      tripped: null,
+    };
+  }
 
   const hitRate = cacheShare(outcome.usage);
   const hasUsage = outcome.ok && outcome.usage !== null && outcome.usage !== undefined && Number.isFinite(hitRate);
@@ -1002,9 +1042,9 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const transientError = !outcome.ok && (outcome.reason === 'send_error' || outcome.reason === 'no_response');
   const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
   const touch = lastTouchOf(record);
-  const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttlMs * 1.1) - now) : 0;
-  // A single upstream SSE EOF must not sleep a full ping interval and let a hot cache die into
-  // `cache_expired_idle`. Retry quickly (3-8 s) up to twice while the cache still has hot headroom.
+  const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttlMs * 1.1) - doneNow) : 0;
+  // A single upstream SSE EOF or fast-failed drop must not sleep a full ping interval and let a
+  // hot cache die into `cache_expired_idle`. Retry quickly (3-8 s) up to twice while headroom lasts.
   const canFastRetry = transientError && consecutivePingErrors <= 2 && remainingHotMs > 4000;
   const nextDelayMs = canFastRetry
     ? Math.min(8000, Math.max(3000, Math.floor(remainingHotMs / 2)))
@@ -1037,20 +1077,25 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   }
 
   // A completed ping touches the server cache on a hit, on missing-telemetry completion, or when an
-  // isolated eviction ping just re-warmed a proven-warm session.
+  // isolated eviction ping just re-warmed a proven-warm session. Anchor on the server's actual
+  // completion timestamp (`finishedGeneratingAt` / `completedAt`), falling back to `doneNow`.
   const touched = validHit || (outcome.ok && !hasUsage) || evictionRewarmed;
+  const serverDoneAt = parseTime(outcome.completedAt);
+  const touchAt = (serverDoneAt !== null && serverDoneAt <= doneNow + 5000 && (doneNow - serverDoneAt) < 10 * 60000)
+    ? serverDoneAt
+    : doneNow;
 
   Object.assign(record, {
     pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
     validPingsInWindow,
     consecutiveCacheMisses,
-    lastPingAt: iso(now),
-    lastValidPingAt: validHit || (outcome.ok && !hasUsage) ? iso(now) : record.lastValidPingAt ?? null,
-    lastTouchAt: touched ? iso(now) : record.lastTouchAt ?? null,
+    lastPingAt: iso(doneNow),
+    lastValidPingAt: validHit || (outcome.ok && !hasUsage) ? iso(touchAt) : record.lastValidPingAt ?? null,
+    lastTouchAt: touched ? iso(touchAt) : record.lastTouchAt ?? null,
     lastGapMs: gapMs,
     ttlMs,
     pingIntervalMs: interval,
-    nextPingAt: iso(now + nextDelayMs),
+    nextPingAt: iso((touched ? touchAt : doneNow) + nextDelayMs),
     state: tripped ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
     tripReason: tripped ?? null,
     dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
@@ -1063,7 +1108,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !evictionRewarmed && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
       && !summaries.some((summary) => isRunning(summary.status))
       ? {
-        beforeFraction, dueAt: iso(now + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
+        beforeFraction, dueAt: iso(doneNow + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
         accountHash: state.accountHash ?? null,
         totalStepsAtPing: summaries.reduce((total, summary) => total + summary.stepCount, 0),
         stepsAtPing: Object.fromEntries(summaries.map(({ cascadeId, stepCount }) => [cascadeId, stepCount])),
@@ -1086,10 +1131,11 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       } : null,
       hitRate: record.lastHitRate,
       gapMs,
+      durationMs,
       quotaBefore: beforeFraction,
       tripped,
       ...(evictionRewarmed ? { evictionRewarmed: true } : {}),
-    }, { now }));
+    }, { now: doneNow }));
   }
 
   if (!outcome.ok) log('warn', 'ping did not complete', { reason: outcome.reason, error: outcome.error });
@@ -1166,7 +1212,7 @@ export async function processPendingQuotaCheck({ ls, state, record, config, summ
   return { stage: 'settled', verdict };
 }
 
-export async function runCompact({ ls, state, record, config, now = Date.now(), log = () => {}, audit = true }) {
+export async function runCompact({ ls, state, record, config, now = Date.now(), clock = () => now, log = () => {}, audit = true }) {
   clearPendingQuotaChecks(state);
   Object.assign(record, { state: SCHEDULER_STATE.PREHEAT_COMPACT });
 
@@ -1191,9 +1237,10 @@ export async function runCompact({ ls, state, record, config, now = Date.now(), 
     log: (level, message, extra) => log(level, message, extra),
   });
 
+  const doneNow = clock();
   if (outcome.ok) {
     try {
-      await refreshConversation({ ls, record, now, tailOnly: true });
+      await refreshConversation({ ls, record, now: doneNow, tailOnly: true });
     } catch (error) {
       log('warn', 'post-compact refresh failed', { message: error?.message });
       record.contextTokens = null;
@@ -1204,7 +1251,7 @@ export async function runCompact({ ls, state, record, config, now = Date.now(), 
   Object.assign(record, {
     state: SCHEDULER_STATE.HIBERNATING,
     nextPingAt: null,
-    compactAt: outcome.ok ? iso(now) : record.compactAt ?? null,
+    compactAt: outcome.ok ? iso(doneNow) : record.compactAt ?? null,
     compactReason: outcome.reason ?? null,
     handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
   });
@@ -1216,7 +1263,7 @@ export async function runCompact({ ls, state, record, config, now = Date.now(), 
       reason: outcome.reason ?? null,
       checkpoint: outcome.checkpoint ?? false,
       handoffFiles: record.handoffFiles,
-    }, { now }));
+    }, { now: doneNow }));
   }
 
   return {
@@ -1227,7 +1274,7 @@ export async function runCompact({ ls, state, record, config, now = Date.now(), 
   };
 }
 
-async function runHibernate({ ls, state, record, config, now, log, audit, reason }) {
+async function runHibernate({ ls, state, record, config, now, clock = () => now, log, audit, reason }) {
   const lastWrite = Number.isFinite(Date.parse(record.handoffAt ?? '')) ? Date.parse(record.handoffAt) : null;
   if (record.state === SCHEDULER_STATE.HIBERNATING && record.hibernateReason === reason
     && lastWrite !== null && now - lastWrite < 10 * 60000) {
@@ -1239,14 +1286,15 @@ async function runHibernate({ ls, state, record, config, now, log, audit, reason
   } catch (error) {
     log('warn', 'handoff failed', { message: error?.message });
   }
+  const doneNow = clock();
   Object.assign(record, {
     state: SCHEDULER_STATE.HIBERNATING,
     hibernateReason: reason,
-    handoffAt: new Date(now).toISOString(),
+    handoffAt: new Date(doneNow).toISOString(),
     handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
   });
   if (audit) {
-    appendAudit(auditEvent('hibernate', { cascadeId: record.cascadeId, reason, handoffFiles: record.handoffFiles }, { now }));
+    appendAudit(auditEvent('hibernate', { cascadeId: record.cascadeId, reason, handoffFiles: record.handoffFiles }, { now: doneNow }));
   }
   return { action: 'hibernate', reason, waitMs: config.pollIntervalMs };
 }
@@ -1296,7 +1344,7 @@ export async function runDaemon({
     while (!shouldStop()) {
       let waitMs = config.pollIntervalMs;
       try {
-        const result = await runTick({ ls, state, config, now: typeof now === 'function' ? now() : now, log });
+        const result = await runTick({ ls, state, config, now, log });
         waitMs = result.waitMs ?? config.pollIntervalMs;
         backoffMs = 5000;
         if (result.reason === 'not_armed') {

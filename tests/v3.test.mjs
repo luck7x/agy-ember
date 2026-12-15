@@ -516,7 +516,7 @@ test('v6 clears old marginal-cost trips without reviving expired windows or clea
     cold: { ...base, windowEndsAt: new Date(NOW - 1).toISOString() },
     guard: { ...base, tripReason: 'budget_floor' },
   } }, NOW);
-  assert.equal(state.version, 7);
+  assert.equal(state.version, 8);
   assert.equal(state.conversations.warm.state, 'WARM');
   assert.equal(state.conversations.cold.state, 'HIBERNATING');
   assert.equal(state.conversations.cold.tripReason, null);
@@ -1229,4 +1229,138 @@ test('stochastic single eviction re-warms a proven-warm session; second consecut
   assert.equal(conv.tripReason, 'cache_miss');
   assert.equal(conv.consecutiveCacheMisses, 2);
   assert.ok(state.learners.MODEL_PLACEHOLDER_M532.ttlMs < 130000, 'repeated miss pulls TTL down decisively');
+});
+
+test('runPing anchors lastTouchAt and nextPingAt on post-I/O server completion instead of pre-ping now', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4, pingSettleTimeoutMs: 120000 });
+  const prevTouch = NOW - 160000;
+  let currentClock = NOW;
+  const serverFinish = NOW + 68000;
+  const state = {
+    version: 8,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {
+      MODEL_PLACEHOLDER_M532: { ttlMs: 190000, warmGapMs: 161500, coldGapMs: null, samples: 5, label: 'Gemini 4 Neon (High)', history: [] },
+    },
+    conversations: {
+      'cid-slow-ping': rec({
+        cascadeId: 'cid-slow-ping',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 5 * 60000).toISOString(),
+        settledAt: new Date(prevTouch).toISOString(),
+        lastResponseAt: new Date(prevTouch).toISOString(),
+        lastValidPingAt: null,
+        lastTouchAt: new Date(prevTouch).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 1000).toISOString(),
+        windowEndsAt: new Date(NOW + 40 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 39 * 60000).toISOString(),
+        contextTokens: 118890,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.9 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-slow-ping': {
+            summary: 'Slow TTFT ping',
+            stepCount: 20,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 18,
+            lastUserInputTime: new Date(NOW - 5 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async sendUserCascadeMessage() {
+      // Simulate 70 s of wall-clock latency inside pingConversation.
+      currentClock = NOW + 70000;
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: {
+            finishedGeneratingAt: new Date(serverFinish).toISOString(),
+            modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '2109', cacheReadTokens: '117185', outputTokens: '21' },
+          },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  const result = await tick({ ls, state, config: cfg, now: () => currentClock, save: false, reload: false, audit: false });
+  assert.equal(result.reason, 'ping_ok');
+  const conv = state.conversations['cid-slow-ping'];
+  assert.equal(conv.lastGapMs, 160000, 'TTL learner observes pre-ping idle gap');
+  assert.equal(Date.parse(conv.lastValidPingAt), serverFinish, 'lastValidPingAt anchored on server finishedGeneratingAt');
+  assert.equal(Date.parse(conv.lastTouchAt), serverFinish, 'lastTouchAt anchored on server finishedGeneratingAt');
+  assert.equal(Date.parse(conv.lastPingAt), NOW + 70000, 'lastPingAt uses post-I/O wall clock');
+  assert.equal(Date.parse(conv.nextPingAt), serverFinish + conv.pingIntervalMs, 'nextPingAt counts from server completion, not pre-ping start');
+});
+
+test('v8 migration upgrades legacy 60 s pingSettleTimeoutMs to 120 s while keeping custom overrides', () => {
+  const migrated = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 60000 } }, NOW);
+  assert.equal(migrated.version, 8);
+  assert.equal(migrated.config.pingSettleTimeoutMs, 120000);
+
+  const custom = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 95000 } }, NOW);
+  assert.equal(custom.config.pingSettleTimeoutMs, 95000);
+});
+
+test('UI labels above-gate hibernated sessions truthfully instead of saying 免保 / 无需保活', () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000 });
+  const ui = buildUiState({
+    state: {
+      armed: true,
+      viewCascadeId: 'cid-hib',
+      learners: {},
+      conversations: {
+        'cid-hib': rec({
+          cascadeId: 'cid-hib',
+          title: 'Master Thesis Proposal Literature Review',
+          contextTokens: 118890,
+          state: SCHEDULER_STATE.HIBERNATING,
+          hibernateReason: 'cache_expired_idle',
+          lastPingOk: false,
+          lastPingReason: 'no_response',
+          lastHitRate: 0.982,
+          lastTouchAt: new Date(NOW - 5 * 60000).toISOString(),
+          lastValidPingAt: new Date(NOW - 5 * 60000).toISOString(),
+          lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
+          settledAt: new Date(NOW - 8 * 60000).toISOString(),
+          windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+        }),
+      },
+    },
+    config: cfg,
+    audit: [],
+    now: NOW,
+  });
+
+  assert.equal(ui.view.warming, false);
+  assert.equal(ui.view.contextLabel, '已达标 · 已休眠');
+  assert.equal(ui.view.remainingValue, '已休眠');
+  assert.equal(ui.view.warmText, '续命超时休眠');
+  assert.equal(ui.capsule.text, '119K · 已休眠');
+  assert.ok(ui.view.notice?.text?.includes('续命等待超时'));
 });
