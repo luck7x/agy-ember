@@ -11,7 +11,8 @@ import { budgetPercent, mergeQuotaGroups, parseUserStatus } from '../src/quota.m
 import { compactItems, compactRequest } from '../src/compact.mjs';
 import { pingRequest } from '../src/ping.mjs';
 import {
-  SCHEDULER_STATE, attachConversation, decide, detectAccountSwitch, lastTouchOf, processPendingQuotaCheck,
+  SCHEDULER_STATE, attachConversation, classifyPingFailure, decide, detectAccountSwitch,
+  hibernateReasonAfterExpiry, lastTouchOf, probeQuota, processPendingQuotaCheck,
   quotaWithGroups, readQuota, refreshConversation, runCompact, tick,
 } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, normalizeState } from '../src/state.mjs';
@@ -1363,4 +1364,307 @@ test('UI labels above-gate hibernated sessions truthfully instead of saying 免�
   assert.equal(ui.view.warmText, '续命超时休眠');
   assert.equal(ui.capsule.text, '119K · 已休眠');
   assert.ok(ui.view.notice?.text?.includes('续命等待超时'));
+});
+
+test('upstream offline defers pings with zero trajectory mutations and recovers seamlessly when network returns', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4 });
+  const prevTouch = NOW - 162000;
+  const state = {
+    version: 8,
+    armed: true,
+    accountHash: null,
+    viewCascadeId: 'cid-net',
+    config: cfg,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 190000, warmGapMs: 161500, coldGapMs: null, samples: 8, label: 'Gemini 4 Neon (High)', history: [] } },
+    conversations: {
+      'cid-net': rec({
+        cascadeId: 'cid-net',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+        settledAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastValidPingAt: new Date(prevTouch).toISOString(),
+        lastTouchAt: new Date(prevTouch).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 500).toISOString(),
+        windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 29 * 60000).toISOString(),
+        contextTokens: 173461,
+        lastHitRate: 0.988,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+
+  let offline = true;
+  let sendCount = 0;
+  const ls = {
+    async getUserStatus() {
+      if (offline) throw new Error('GetUserStatus: Post loadCodeAssist: EOF');
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.84 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-net': {
+            summary: 'Offline recovery test',
+            stepCount: 20,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 18,
+            lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { sendCount += 1; },
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: {
+            finishedGeneratingAt: new Date(NOW + 30000).toISOString(),
+            modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '2049', cacheReadTokens: '171930', outputTokens: '20' },
+          },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  // During a 30 s network outage inside the hot window (162 s -> 192 s <= 209 s): zero trajectory mutations!
+  const r1 = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(r1.reason, 'upstream_offline');
+  assert.equal(sendCount, 0, 'never call SendUserCascadeMessage while GetUserStatus proves upstream offline');
+  const conv = state.conversations['cid-net'];
+  assert.equal(conv.state, SCHEDULER_STATE.WARM);
+  assert.equal(conv.lastPingErrorKind, 'network');
+
+  const uiOffline = buildUiState({ state, config: cfg, now: NOW + 5000 });
+  assert.equal(uiOffline.view.notice?.kind, 'network');
+  assert.ok(uiOffline.view.notice?.text?.includes('网络/上游暂时不可达'));
+
+  // 30 s later network returns while cache is still hot (192 s <= 209 s): recovers cleanly with 1 ping!
+  offline = false;
+  const r2 = await tick({ ls, state, config: cfg, now: NOW + 30000, save: false, reload: false, audit: false });
+  assert.equal(r2.reason, 'ping_ok');
+  assert.equal(sendCount, 1);
+  assert.equal(conv.state, SCHEDULER_STATE.WARM);
+  assert.equal(conv.lastPingOk, true);
+  assert.equal(conv.lastPingErrorKind, null);
+  assert.ok(conv.lastHitRate > 0.98);
+});
+
+test('repeated loadCodeAssist EOF retries across the entire hot window instead of suicide-sleeping 161.5 s, and hibernates truthfully as network_offline', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4, pollIntervalMs: 1000 });
+  const prevTouch = NOW - 161500; // ttl = 190 s, hot deadline = prevTouch + 209 s = NOW + 47.5 s
+  let clock = NOW;
+  const state = {
+    version: 8,
+    armed: true,
+    accountHash: null,
+    viewCascadeId: 'cid-eof-long',
+    config: cfg,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 190000, warmGapMs: 161500, coldGapMs: null, samples: 8, label: 'Gemini 4 Neon (High)', history: [] } },
+    conversations: {
+      'cid-eof-long': rec({
+        cascadeId: 'cid-eof-long',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+        settledAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastValidPingAt: new Date(prevTouch).toISOString(),
+        lastTouchAt: new Date(prevTouch).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 100).toISOString(),
+        windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 29 * 60000).toISOString(),
+        contextTokens: 173461,
+        lastHitRate: 0.988,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+
+  let attempts = 0;
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-eof-long': {
+            summary: 'Prolonged EOF outage',
+            stepCount: 20,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputStepIndex: 18,
+            lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async getCascadeTrajectory() { return { trajectory: { steps: [] } }; },
+    async sendUserCascadeMessage() { attempts += 1; clock += 2500; },
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+          errorMessage: { error: { shortError: 'API error (attempt 1): failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF' } },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  const conv = state.conversations['cid-eof-long'];
+  // Attempt 1..3: previously attempt 3 jumped +161.5 s into the future while 17 s remained!
+  for (let i = 1; i <= 3; i += 1) {
+    const res = await tick({ ls, state, config: cfg, now: () => clock, save: false, reload: false, audit: false });
+    assert.equal(res.reason, 'ping_failed:send_error');
+    const delay = Date.parse(conv.nextPingAt) - clock;
+    assert.ok(delay <= 10000, `attempt ${i} must retry inside hot window (<=10 s), got ${delay} ms`);
+    clock = Date.parse(conv.nextPingAt) + 100;
+  }
+  // Attempt 4 must still fire inside the remaining hot window instead of sleeping 161.5 s!
+  const r4 = await tick({ ls, state, config: cfg, now: () => clock, save: false, reload: false, audit: false });
+  assert.equal(r4.reason, 'ping_failed:send_error');
+  assert.equal(attempts, 4);
+
+  // Advance past the hot deadline: must hibernate truthfully as `network_offline`, NEVER `cache_expired_idle`.
+  clock = prevTouch + Math.round(190000 * 1.1) + 1000;
+  const rHib = await tick({ ls, state, config: cfg, now: () => clock, save: false, reload: false, audit: false });
+  assert.equal(rHib.action, 'hibernate');
+  assert.equal(rHib.reason, 'network_offline');
+  assert.equal(conv.state, SCHEDULER_STATE.HIBERNATING);
+  assert.equal(conv.hibernateReason, 'network_offline');
+
+  const ui = buildUiState({ state, config: cfg, now: clock + 1000 });
+  assert.equal(ui.view.warmText, '断网冷却休眠');
+  assert.ok(ui.view.notice?.text?.includes('断网/上游不可达'));
+  assert.equal(
+    summarizeAudit({ type: 'ping', ok: false, reason: 'send_error', errorKind: 'network', error: 'loadCodeAssist: EOF' }),
+    '续命中断（网络或上游不可达）',
+  );
+});
+
+test('RESOURCE_EXHAUSTED (429) ping error trips budget_floor immediately instead of retrying into idle hibernation', async () => {
+  assert.equal(classifyPingFailure({ ok: false, reason: 'send_error', error: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached.' }), 'quota_exhausted');
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4 });
+  const state = {
+    version: 8,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {},
+    conversations: {
+      'cid-429': rec({
+        cascadeId: 'cid-429',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 5 * 60000).toISOString(),
+        settledAt: new Date(NOW - 120000).toISOString(),
+        lastResponseAt: new Date(NOW - 120000).toISOString(),
+        lastValidPingAt: new Date(NOW - 120000).toISOString(),
+        lastTouchAt: new Date(NOW - 120000).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 500).toISOString(),
+        windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+        contextTokens: 175000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-429': { stepCount: 20, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 18, lastUserInputTime: new Date(NOW - 5 * 60000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() {},
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+          errorMessage: { error: { shortError: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached.' } },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  const res = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(res.reason, 'ping_tripped:budget_floor');
+  assert.equal(state.conversations['cid-429'].state, SCHEDULER_STATE.TRIPPED);
+  assert.equal(state.conversations['cid-429'].tripReason, 'budget_floor');
+});
+
+test('upstream offline defers hot compaction instead of failing it prematurely', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, hotCompactEnabled: true, hotCompactMinTokens: 160000 });
+  const prevTouch = NOW - 100000;
+  const state = {
+    version: 8,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {},
+    conversations: {
+      'cid-compact-off': rec({
+        cascadeId: 'cid-compact-off',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 40 * 60000).toISOString(),
+        settledAt: new Date(NOW - 40 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 40 * 60000).toISOString(),
+        lastValidPingAt: new Date(prevTouch).toISOString(),
+        lastTouchAt: new Date(prevTouch).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW + 60000).toISOString(),
+        windowEndsAt: new Date(NOW + 90000).toISOString(), // inside last hot slot (<= 161.5s * 1.15)
+        expiringAt: new Date(NOW + 30000).toISOString(),
+        contextTokens: 200000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+  let compactSent = 0;
+  const ls = {
+    async getUserStatus() { throw new Error('network down'); },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-compact-off': { stepCount: 20, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 18, lastUserInputTime: new Date(NOW - 40 * 60000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { compactSent += 1; },
+  };
+
+  const res = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(res.reason, 'upstream_offline');
+  assert.equal(compactSent, 0);
+  assert.equal(state.conversations['cid-compact-off'].state, SCHEDULER_STATE.WARM);
+  assert.equal(hibernateReasonAfterExpiry(state.conversations['cid-compact-off'], { upstreamOffline: false }), 'network_offline');
+  assert.deepEqual(await probeQuota(ls), { quota: null, upstreamOffline: true, upstreamError: 'network down' });
 });

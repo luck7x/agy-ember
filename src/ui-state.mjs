@@ -143,6 +143,9 @@ export function windowProgress({ record, config, now }) {
 export const HIBERNATE_REASON_TEXT = {
   window_closed: '保温到期休眠',
   cache_expired_idle: '缓存冷却休眠',
+  network_offline: '断网冷却休眠',
+  ping_timeout: '续命超时休眠',
+  ping_error: '续命异常休眠',
   manual: '已手动休眠',
   hibernate: '已手动休眠',
 };
@@ -150,16 +153,17 @@ export const HIBERNATE_REASON_TEXT = {
 /**
  * How long the provider's cache for this conversation is still warm.
  * Anchored on the newest server cache-touch timestamp (valid ping, response, or settle), plus
- * that model's learned/estimated TTL.
+ * that model's learned/estimated TTL. Failed pings never advance the anchor.
  */
 export function warmthOf({ record, state, config, now }) {
   const responseMs = parseClock(record?.lastResponseAt) ?? 0;
   const settledMs = parseClock(record?.settledAt) ?? 0;
+  const validPingFallback = record?.lastPingOk === false ? 0 : (parseClock(record?.lastPingAt) ?? 0);
   const anchor = Math.max(
     parseClock(record?.lastValidPingAt) ?? 0,
     parseClock(record?.lastTouchAt) ?? 0,
     responseMs > 0 ? responseMs : settledMs,
-    parseClock(record?.lastPingAt) ?? 0,
+    validPingFallback,
   );
   if (!(anchor > 0)) return { ms: null, warm: false, text: '—' };
   const ttlMs = resolveTtlMs(
@@ -214,6 +218,9 @@ export function summarizeAudit(event) {
       if (event.ok === false) {
         if (event.reason === 'no_response') return '续命等待超时（模型响应慢）';
         if (event.reason === 'user_interrupted') return '对话已恢复，取消本次续命';
+        if (event.errorKind === 'network' || event.reason === 'network_offline' || /\bEOF\b|loadCodeAssist/i.test(String(event.error ?? ''))) {
+          return '续命中断（网络或上游不可达）';
+        }
         return event.error ? `续命出错：${String(event.error).slice(0, 48)}` : '续命未完成';
       }
       const cached = toNumber(event.usage?.cacheReadTokens) ?? 0;
@@ -424,13 +431,38 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     && record.state === 'HIBERNATING'
     && aboveGate
     && record.compactedRecently !== true;
-  const timedOutHibernate = hibernatedAboveGate
-    && record.hibernateReason === 'cache_expired_idle'
-    && record.lastPingOk === false
-    && record.lastPingReason === 'no_response';
-  const hibernateLabel = timedOutHibernate
-    ? '续命超时休眠'
-    : (record?.compactAt ? '已趁热压缩' : (HIBERNATE_REASON_TEXT[record?.hibernateReason] ?? '已休眠存断点'));
+  const pingFailedInStretch = record?.lastPingOk === false
+    && Number.isFinite(lastPingAt)
+    && lastPingAt >= touchMs;
+  const networkDegraded = warming
+    && pingFailedInStretch
+    && (record?.lastPingErrorKind === 'network' || record?.lastPingReason === 'network_offline');
+  const effectiveHibernateReason = hibernatedAboveGate
+    ? (record.hibernateReason === 'network_offline'
+      || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false
+        && (record.lastPingErrorKind === 'network' || record.lastPingReason === 'network_offline'
+          || /\bEOF\b|loadCodeAssist|ECONNRESET|ETIMEDOUT/i.test(String(record.lastPingError ?? ''))))
+      ? 'network_offline'
+      : (record.hibernateReason === 'ping_timeout'
+        || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false && record.lastPingReason === 'no_response')
+        ? 'ping_timeout'
+        : (record.hibernateReason === 'ping_error'
+          || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false && record.lastPingReason === 'send_error')
+          ? 'ping_error'
+          : record.hibernateReason)))
+    : record?.hibernateReason;
+  const hibernateLabel = record?.compactAt
+    ? '已趁热压缩'
+    : (HIBERNATE_REASON_TEXT[effectiveHibernateReason] ?? '已休眠存断点');
+  const hibernateNotice = effectiveHibernateReason === 'network_offline'
+    ? '断网/上游不可达导致续命中断，缓存已冷却休眠（恢复网络后发消息或点下方强制保活）'
+    : effectiveHibernateReason === 'ping_timeout'
+      ? '上次续命等待超时，缓存已冷却休眠（发消息或点下方强制保活）'
+      : effectiveHibernateReason === 'ping_error'
+        ? '上次续命调用报错，缓存已冷却休眠（发消息或点下方强制保活）'
+        : effectiveHibernateReason === 'cache_expired_idle'
+          ? '空闲超缓存寿命已自动休眠（发消息或点下方强制保活）'
+          : null;
   const remainingValue = warming
     ? formatCountdown(remainingMs)
     : running
@@ -530,10 +562,10 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
         ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
         : record.contextOverCacheLimit === true
           ? { kind: 'context', text: '上下文已超后端缓存上限（~330K），建议 /compact' }
-          : timedOutHibernate
-            ? { kind: 'hibernate', text: '上次续命等待超时，缓存已冷却休眠（发消息或点下方强制保活）' }
-            : hibernatedAboveGate && record.hibernateReason === 'cache_expired_idle'
-              ? { kind: 'hibernate', text: '空闲超缓存寿命已自动休眠（发消息或点下方强制保活）' }
+          : networkDegraded
+            ? { kind: 'network', text: '网络/上游暂时不可达，正在等待恢复并自动续命' }
+            : hibernatedAboveGate && hibernateNotice
+              ? { kind: 'hibernate', text: hibernateNotice }
               : null,
       handoffText: record.handoffFiles ? `已存断点：${record.handoffFiles} 个文件锚点` : '暂无冬眠断点',
     }

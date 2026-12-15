@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.4.0] — 2026-12-15
+
+Root-cause resilience against transient network/upstream outages and truthful failure classification:
+
+- **Zero-mutation upstream connectivity gate (`probeQuota` in `src/scheduler.mjs`)**:
+  - When `GetUserStatus` rejects (e.g. brief local network drop, proxy restart, or `loadCodeAssist: EOF`), Ember now detects `upstreamOffline` before touching any conversation trajectory — deferring both `ping` and `compact` with zero `SendUserCascadeMessage` / `RevertToCascadeStep` mutations while polling read-only until connectivity returns inside the hot cache window.
+- **Error-taxonomy-driven retry budget (`classifyPingFailure` in `src/scheduler.mjs`)**:
+  - Replaced the arbitrary 2-retry cap that previously fell back to a 161.5 s sleep while hot headroom still remained (causing a 30-second outage to kill the cache into `cache_expired_idle`).
+  - Transient `network` / `timeout` errors now retry with bounded 3–10 s backoff across the entire remaining hot cache window (`remainingHotMs > 4 s`), and transition promptly when the hot window actually expires instead of pretending to stay `WARM` for minutes.
+  - `RESOURCE_EXHAUSTED` / HTTP `429` errors now trip `budget_floor` immediately instead of retrying or misreporting as idle expiration.
+- **Truthful root-cause hibernation & live offline notice (`src/scheduler.mjs`, `src/ui-state.mjs`)**:
+  - Separated `network_offline` (`断网冷却休眠`), `ping_timeout` (`续命超时休眠`), `ping_error` (`续命异常休眠`), and genuine `cache_expired_idle` (`缓存冷却休眠`) in scheduler hibernation, audit summaries, and UI notices.
+  - Shows a live notice (`网络/上游暂时不可达，正在等待恢复并自动续命`) while waiting out a brief outage, and prevents failed pings from advancing `warmthOf()`.
+
 ## [3.3.0] — 2026-12-15
 
 Root-cause fix for high-TTFT server congestion aborts, post-I/O clock skew, and misleading UI labels:

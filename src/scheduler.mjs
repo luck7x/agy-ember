@@ -286,6 +286,10 @@ export function applyConversationRunning({ state, record, summary, now = Date.no
     contextOverCacheLimit: false,
     compactAt: null,
     lastHitRate: null,
+    lastPingOk: null,
+    lastPingReason: null,
+    lastPingErrorKind: null,
+    lastPingError: null,
     consecutiveCacheMisses: 0,
     consecutivePingErrors: 0,
     lastSeenAt: iso(now),
@@ -590,15 +594,75 @@ export async function writeHandoff({ ls, state, cascadeId, config, now = Date.no
   return { index, message: record.handoffMessage };
 }
 
-export async function readQuota(ls) {
+/**
+ * Read user quota while also detecting whether the Language Server could reach Google's upstream
+ * API. When `GetUserStatus` rejects (e.g. local network drop, proxy restart, `loadCodeAssist: EOF`),
+ * we know upstream is offline BEFORE mutating any trajectory with `SendUserCascadeMessage`.
+ */
+export async function probeQuota(ls) {
+  if (typeof ls?.getUserStatus !== 'function') {
+    return { quota: null, upstreamOffline: false, upstreamError: null };
+  }
   const [status, summary] = await Promise.allSettled([
     Promise.resolve().then(() => ls.getUserStatus()),
     Promise.resolve().then(() => ls.getUserQuotaSummary?.()),
   ]);
-  if (status.status !== 'fulfilled') return null;
-  const quota = parseUserStatus(status.value);
-  const response = summary.value;
-  return mergeQuotaGroups(quota, response?.response?.groups ?? response?.data?.groups ?? response?.groups);
+  if (status.status !== 'fulfilled') {
+    const err = status.reason;
+    const message = err?.message ?? String(err ?? 'GetUserStatus failed');
+    return { quota: null, upstreamOffline: true, upstreamError: message };
+  }
+  const parsed = parseUserStatus(status.value);
+  const response = summary.status === 'fulfilled' ? summary.value : null;
+  const quota = mergeQuotaGroups(parsed, response?.response?.groups ?? response?.data?.groups ?? response?.groups);
+  return { quota, upstreamOffline: false, upstreamError: null };
+}
+
+export async function readQuota(ls) {
+  return (await probeQuota(ls)).quota;
+}
+
+/**
+ * Classify a failed ping into an actionable failure category rather than treating all errors alike.
+ * @returns {'user_interrupted'|'quota_exhausted'|'permanent'|'network'|'timeout'|'transient'|null}
+ */
+export function classifyPingFailure(outcome) {
+  if (!outcome || outcome.ok) return null;
+  if (outcome.reason === 'user_interrupted') return 'user_interrupted';
+  if (outcome.reason === 'no_response') return 'timeout';
+  const err = String(outcome.error ?? '');
+  if (/RESOURCE_EXHAUSTED|\b429\b|quota\s+reached/i.test(err)) return 'quota_exhausted';
+  if (/UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT|\b400\b|\b401\b|\b403\b|plan model not specified/i.test(err)) {
+    return 'permanent';
+  }
+  if (/\bEOF\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|connection refused|dial tcp|no such host|TLS|loadCodeAssist|context deadline exceeded|request failed|fetch failed|UNAVAILABLE|\b502\b|\b503\b|\b504\b/i.test(err)) {
+    return 'network';
+  }
+  return 'transient';
+}
+
+/**
+ * Determine the truthful hibernation cause when the Zero Cold-Ping Gate fires (`sinceTouch > ttl*1.1`).
+ * Only attributes the expiry to a network/ping failure when upstream is offline right now OR the
+ * failure actually occurred after the last valid cache touch (inside this idle stretch).
+ */
+export function hibernateReasonAfterExpiry(record, { upstreamOffline = false } = {}) {
+  if (upstreamOffline) return 'network_offline';
+  if (record?.lastPingOk === false) {
+    const touchMs = lastTouchOf(record);
+    const failMs = parseTime(record.lastPingAt) ?? 0;
+    if (failMs >= touchMs) {
+      const kind = record.lastPingErrorKind ?? classifyPingFailure({
+        ok: false,
+        reason: record.lastPingReason,
+        error: record.lastPingError,
+      });
+      if (kind === 'network' || record.lastPingReason === 'network_offline') return 'network_offline';
+      if (kind === 'timeout' || record.lastPingReason === 'no_response') return 'ping_timeout';
+      return 'ping_error';
+    }
+  }
+  return 'cache_expired_idle';
 }
 
 /** One scheduling pass. Returns the decision plus a suggested wait. */
@@ -687,7 +751,7 @@ export async function tick({
     return { action: 'idle', reason: 'not_armed', waitMs: Math.max(config.pollIntervalMs, 15000) };
   }
 
-  const rawQuota = await readQuota(ls);
+  const { quota: rawQuota, upstreamOffline, upstreamError } = await probeQuota(ls);
   reconcileAccount({ state, quota: rawQuota, now: tickNow, audit, log });
   const quota = quotaWithGroups(rawQuota, state);
 
@@ -708,7 +772,7 @@ export async function tick({
   const results = [];
   for (const summary of pool) {
     try {
-      results.push(await tickConversation({ ls, state, config, quota, summary, summaries, now: clock, log, audit }));
+      results.push(await tickConversation({ ls, state, config, quota, upstreamOffline, upstreamError, summary, summaries, now: clock, log, audit }));
     } catch (error) {
       log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
       results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
@@ -728,7 +792,7 @@ export async function tick({
 }
 
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
-export async function tickConversation({ ls, state, config, quota, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true } = {}) {
+export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true } = {}) {
   const clock = typeof now === 'function' ? now : () => now;
   const nowMs = clock();
   const active = summary;
@@ -837,6 +901,10 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
       record.turnHitRate = cacheHitRate(usage) ?? record.turnHitRate ?? null;
       // A new window means the previous window's ping no longer describes this conversation.
       record.lastHitRate = null;
+      record.lastPingOk = null;
+      record.lastPingReason = null;
+      record.lastPingErrorKind = null;
+      record.lastPingError = null;
       record.settledAfterAccountSwitch = false;
       record.validPingsInWindow = 0;
       record.consecutiveCacheMisses = 0;
@@ -927,22 +995,67 @@ export async function tickConversation({ ls, state, config, quota, summary, summ
       return { ...decision, waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
     }
     case 'ping': {
-      // Zero Cold-Ping Gate: if the cache is physically dead (sleep, restart, a long pause), the ping
-      // is guaranteed to be a full-price 300K read. Hibernate with a breakpoint instead.
+      // Zero Cold-Ping Gate: if the cache is physically dead (sleep, restart, outage, long pause),
+      // the ping is guaranteed to be a full-price cold read. Hibernate with the truthful cause instead.
       const touch = lastTouchOf(record);
       const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
       const sinceTouch = touch > 0 ? decideNow - touch : 0;
+      const hotDeadlineMs = touch > 0 ? touch + Math.round(ttl * 1.1) : 0;
+      const remainingHotMs = touch > 0 ? Math.max(0, hotDeadlineMs - decideNow) : 0;
       if (touch > 0 && sinceTouch > ttl * 1.1) {
-        log('info', 'cache expired before the ping; sleeping instead', { cascadeId: active.cascadeId, sinceTouch, ttl });
+        const reason = hibernateReasonAfterExpiry(record, { upstreamOffline });
+        log('info', 'cache expired before the ping; sleeping instead', { cascadeId: active.cascadeId, sinceTouch, ttl, reason });
         return {
-          ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: 'cache_expired_idle' })),
+          ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason })),
           cascadeId: active.cascadeId,
           waitMs: config.pollIntervalMs,
         };
       }
+      // Zero-Mutation Upstream Connectivity Gate: if GetUserStatus already failed this tick, never
+      // mutate the trajectory with a doomed SendUserCascadeMessage + revert. Wait on read-only polls
+      // while hot headroom lasts; resume immediately when connectivity returns.
+      if (upstreamOffline) {
+        Object.assign(record, {
+          lastPingOk: false,
+          lastPingReason: 'network_offline',
+          lastPingErrorKind: 'network',
+          lastPingError: upstreamError ?? 'upstream unreachable',
+          lastPingAt: iso(decideNow),
+        });
+        const waitMs = remainingHotMs > 0
+          ? Math.min(config.pollIntervalMs, Math.max(2000, Math.floor(remainingHotMs / 2)))
+          : config.pollIntervalMs;
+        log('warn', 'upstream offline; deferring ping without mutating trajectory', { cascadeId: active.cascadeId, remainingHotMs });
+        return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
+      }
       return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
     }
     case 'compact': {
+      if (upstreamOffline) {
+        const touch = lastTouchOf(record);
+        const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+        const sinceTouch = touch > 0 ? decideNow - touch : 0;
+        const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttl * 1.1) - decideNow) : 0;
+        if (touch > 0 && sinceTouch > ttl * 1.1) {
+          return {
+            ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: 'network_offline' })),
+            cascadeId: active.cascadeId,
+            waitMs: config.pollIntervalMs,
+          };
+        }
+        Object.assign(record, {
+          lastPingOk: false,
+          lastPingReason: 'network_offline',
+          lastPingErrorKind: 'network',
+          lastPingError: upstreamError ?? 'upstream unreachable',
+          lastPingAt: iso(decideNow),
+        });
+        const waitMs = remainingHotMs > 0
+          ? Math.min(config.pollIntervalMs, Math.max(2000, Math.floor(remainingHotMs / 2)))
+          : config.pollIntervalMs;
+        log('warn', 'upstream offline; deferring hot compaction', { cascadeId: active.cascadeId, remainingHotMs });
+        return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
+      }
       return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
@@ -1039,20 +1152,28 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const consecutiveCacheMisses = validHit
     ? 0
     : (hasUsage ? (record.consecutiveCacheMisses ?? 0) + 1 : (record.consecutiveCacheMisses ?? 0));
-  const transientError = !outcome.ok && (outcome.reason === 'send_error' || outcome.reason === 'no_response');
+  const errorKind = classifyPingFailure(outcome);
+  const retryableError = errorKind === 'network' || errorKind === 'timeout' || errorKind === 'transient';
   const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
   const touch = lastTouchOf(record);
-  const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttlMs * 1.1) - doneNow) : 0;
-  // A single upstream SSE EOF or fast-failed drop must not sleep a full ping interval and let a
-  // hot cache die into `cache_expired_idle`. Retry quickly (3-8 s) up to twice while headroom lasts.
-  const canFastRetry = transientError && consecutivePingErrors <= 2 && remainingHotMs > 4000;
-  const nextDelayMs = canFastRetry
-    ? Math.min(8000, Math.max(3000, Math.floor(remainingHotMs / 2)))
-    : interval;
+  const hotDeadlineMs = touch > 0 ? touch + Math.round(ttlMs * 1.1) : 0;
+  const remainingHotMs = touch > 0 ? Math.max(0, hotDeadlineMs - doneNow) : 0;
+  // Time-bounded retry across the remaining hot cache window: never cut off arbitrarily at 2
+  // attempts and sleep a full ping interval (161.5 s) while hot headroom still remains, and never
+  // pretend to stay WARM for minutes after the hot window has actually expired during an outage.
+  const canFastRetry = retryableError && consecutivePingErrors <= 8 && remainingHotMs > 4000;
+  const maxRetryDelay = consecutivePingErrors <= 1 ? 8000 : 10000;
+  const nextDelayMs = outcome.ok
+    ? interval
+    : canFastRetry
+      ? Math.min(maxRetryDelay, Math.max(3000, Math.floor(remainingHotMs / 2)))
+      : (touch > 0 ? Math.max(1000, remainingHotMs + 500) : interval);
 
   let tripped = null;
   let evictionRewarmed = false;
-  if (outcome.ok) {
+  if (errorKind === 'quota_exhausted') {
+    tripped = 'budget_floor';
+  } else if (outcome.ok) {
     const verdict = evaluateGuard({
       budgetPercent: quotaPercent,
       minQuotaPercent: config.minQuotaPercent,
@@ -1101,7 +1222,9 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
     stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
     lastPingOk: outcome.ok,
-    lastPingReason: outcome.reason ?? null,
+    lastPingReason: outcome.ok ? null : (outcome.reason ?? null),
+    lastPingErrorKind: outcome.ok ? null : errorKind,
+    lastPingError: outcome.ok ? null : (outcome.error ?? null),
     lastHitRate: hasUsage ? hitRate : (record.lastHitRate ?? null),
     consecutivePingErrors,
     // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
@@ -1122,6 +1245,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       ok: outcome.ok,
       reason: outcome.reason ?? null,
       error: outcome.error ?? null,
+      ...(errorKind ? { errorKind } : {}),
       reverted: outcome.reverted ?? null,
       dirtyTail: outcome.dirtyTail ?? null,
       usage: outcome.usage ? {
@@ -1138,10 +1262,12 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     }, { now: doneNow }));
   }
 
-  if (!outcome.ok) log('warn', 'ping did not complete', { reason: outcome.reason, error: outcome.error });
+  if (!outcome.ok) log('warn', 'ping did not complete', { reason: outcome.reason, errorKind, error: outcome.error });
   return {
     action: 'ping',
-    reason: outcome.ok ? (tripped ? `ping_tripped:${tripped}` : 'ping_ok') : `ping_failed:${outcome.reason}`,
+    reason: outcome.ok
+      ? (tripped ? `ping_tripped:${tripped}` : 'ping_ok')
+      : (tripped ? `ping_tripped:${tripped}` : `ping_failed:${outcome.reason}`),
     waitMs: tripped ? config.pollIntervalMs : nextDelayMs,
     usage: outcome.usage ?? null,
     tripped,
