@@ -13,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.5\.0'/);
+  assert.match(asset, /const VERSION = '3\.5\.1'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -156,7 +156,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.5.0');
+  assert.equal(capsuleVersion(), '3.5.1');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
@@ -189,6 +189,8 @@ test('popover panel is decoupled from host layout and does not create a fixed co
   assert.equal(/contain:\s*layout\s+style/.test(asset), false, 'contain: layout would trap position: fixed panel inside host');
   assert.match(asset, /\.panel\s*\{[\s\S]*?position:\s*fixed;/);
   assert.match(asset, /if \(!drag\.moved\) return;/, 'click micro-jitter must not switch anchor mode');
+  assert.match(asset, /try \{ cap\.releasePointerCapture\?\.\(event\.pointerId\); \} catch/, 'pointer capture failure must never block toggle');
+  assert.match(asset, /cap\.addEventListener\('click'/, 'native click fallback ensures expand works even if pointerup is dropped');
   assert.match(asset, /removeEventListener\('resize', this\.onResize\)/, 'dispose must remove resize listener');
 });
 

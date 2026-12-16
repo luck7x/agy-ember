@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.5.1] — 2026-12-17
+
+Reliability hardening for capsule click-to-expand interaction (`assets/capsule.js`):
+
+- Wrapped `setPointerCapture` / `releasePointerCapture` in `try/catch` so pointer-capture loss in Electron/touchpad/focus transitions can never throw and abort `toggle()`.
+- Raised drag threshold from 4 px Manhattan (~2.8 px) to 6 px Euclidean (`Math.hypot(dx, dy) > 6`) and removed `pointerdown` `preventDefault()` so natural clicks never get swallowed as micro-drags.
+- Added a deduplicated native `click` fallback listener on `.cap` so the card expands reliably even if `pointercancel` interrupts `pointerup`.
+
 ## [3.5.0] — 2026-12-17
 
 Root-cause architectural fixes for stale `cascadeConfig` prefix drift, multi-conversation ping races, and multi-replica TTL collapse:

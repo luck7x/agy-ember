@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.5.0';
+  const VERSION = '3.5.1';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -892,10 +892,12 @@
         } catch { /* ignore */ }
       }
 
+      let suppressClickUntil = 0;
       const onDown = (event) => {
         if (event.button !== undefined && event.button !== 0) return;
         const rect = this.host.getBoundingClientRect();
         drag = {
+          pointerId: event.pointerId,
           startX: event.clientX,
           startY: event.clientY,
           left: rect.left,
@@ -904,14 +906,13 @@
           height: rect.height || 32,
           moved: false,
         };
-        cap.setPointerCapture?.(event.pointerId);
-        event.preventDefault();
+        try { cap.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
       };
       const onMove = (event) => {
         if (!drag) return;
         const dx = event.clientX - drag.startX;
         const dy = event.clientY - drag.startY;
-        if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+        if (Math.hypot(dx, dy) > 6) drag.moved = true;
         if (!drag.moved) return;
         const vw = Math.max(1, globalThis.innerWidth || 1280);
         const vh = Math.max(1, globalThis.innerHeight || 720);
@@ -927,7 +928,8 @@
         if (!drag) return;
         const moved = drag.moved;
         drag = null;
-        cap.releasePointerCapture?.(event.pointerId);
+        try { cap.releasePointerCapture?.(event.pointerId); } catch { /* ignore */ }
+        suppressClickUntil = Date.now() + 400;
         if (moved) {
           const rect = this.host.getBoundingClientRect();
           const norm = normalizeAnchor(
@@ -950,6 +952,13 @@
       cap.addEventListener('pointermove', onMove);
       cap.addEventListener('pointerup', onUp);
       cap.addEventListener('pointercancel', () => { drag = null; });
+      // Native click fallback: if Electron/OS/touch/pen drops pointerup or fires pointercancel,
+      // a standard click still expands or collapses the card reliably (deduplicated against onUp).
+      cap.addEventListener('click', (event) => {
+        if (Date.now() < suppressClickUntil) return;
+        if (event.button !== undefined && event.button !== 0) return;
+        this.toggle();
+      });
       cap.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.toggle(); }
       });
