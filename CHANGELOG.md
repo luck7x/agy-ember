@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.5.0] — 2026-12-17
+
+Root-cause architectural fixes for stale `cascadeConfig` prefix drift, multi-conversation ping races, and multi-replica TTL collapse:
+
+- **Live `FULL` `userConfig` synchronization (`src/trajectory.mjs`, `src/scheduler.mjs`)**:
+  - `PROD_UI` step tails strip `userInput.userConfig`, which previously froze `record.cascadeConfig` forever at the first rich config ever captured — causing 0% cache hits whenever plugins, prompt sections (`promptSectionCustomizationConfig`), client updates, or account switches changed the user's real request config.
+  - `refreshConversation()`, `attachConversation()`, and `runPing()` now pull the latest real user's `userInput.userConfig` via a cheap tail-only `FULL` RPC (`GetCascadeTrajectorySteps(..., { verbosity: 3 })`, ~5 KB), explicitly ignoring Ember's own ping messages and refreshing automatically on every new user turn or account switch.
+- **Zero-race pre-mutation live guard (`verifyLiveIdleBeforeMutation` in `src/scheduler.mjs`)**:
+  - Before `runPing()` or `runCompact()` calls `SendUserCascadeMessage`, Ember now re-checks live LS `status`, `stepCount`, and `lastUserInputStepIndex`. If an earlier conversation in the pool took 10–30 s to ping while the user started typing in the next conversation, Ember aborts before mutating the trajectory — eliminating stray `"Reply OK only."` injections into actively running conversations.
+- **Multi-replica stochastic TTL floor & recovery (`src/ttl.mjs`, `src/state.mjs` v9)**:
+  - Empirical traces proved Google Gemini's implicit cache is a multi-replica stochastic pool where short-gap (10–87 s) cold-replica misses occur even while the warm replica stays hot for 3–5+ min.
+  - Added physically grounded per-family TTL floors (`minTtlForModel`: Neon `120 s` / Carbon `90 s` / Claude `180 s`), gentle damping for sub-floor routing misses instead of `gapMs * 0.78` collapse, faster recovery (`+15 s`) back to the model baseline after 2 consecutive clean hits, and State v9 migration to rescue trapped `60 s` buckets and refresh stale `cascadeConfig`s.
+
 ## [3.4.2] — 2026-12-16
 
 Root-cause fix for `state.json` being silently wiped to unarmed defaults (`armed: false`, default thresholds, empty TTL learners) on Windows client updates/restarts:

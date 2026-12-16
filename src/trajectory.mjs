@@ -108,9 +108,21 @@ export function modelOf(trajectory) {
  * change the request shape and risk the prefix. So whatever the trajectory gives us is deep-copied
  * verbatim; the caller decides whether a fallback is allowed (see refreshConversation).
  */
-export function cascadeConfigFor(trajectory, { model = null } = {}) {
+function userInputText(step) {
+  const items = step?.userInput?.items;
+  if (!Array.isArray(items)) return '';
+  return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
+}
+
+function isIgnoredUserStep(step, ignoreText) {
+  if (!ignoreText) return false;
+  return userInputText(step) === String(ignoreText).trim();
+}
+
+export function cascadeConfigFor(trajectory, { model = null, ignoreText = null } = {}) {
   const steps = stepsOf(trajectory);
   for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (isIgnoredUserStep(steps[i], ignoreText)) continue;
     const config = steps[i]?.userInput?.userConfig;
     if (config && typeof config === 'object' && Object.keys(config).length) {
       return JSON.parse(JSON.stringify(config));
@@ -134,8 +146,9 @@ export function plannerConfigFromTrajectory(trajectory) {
 }
 
 /** True when a step actually carries a user-supplied config (not our fallback shape). */
-export function hasUserConfig(steps) {
+export function hasUserConfig(steps, { ignoreText = null } = {}) {
   return (steps ?? []).some((step) => {
+    if (isIgnoredUserStep(step, ignoreText)) return false;
     const config = step?.userInput?.userConfig;
     return Boolean(config && typeof config === 'object' && Object.keys(config).length);
   });

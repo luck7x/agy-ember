@@ -17,7 +17,7 @@ import {
 } from '../src/scheduler.mjs';
 import { arm, defaultState, getConversation, normalizeState } from '../src/state.mjs';
 import {
-  GEMINI_MAX_TTL_MS, defaultTtlForModel, maxTtlForModel, observePing, resolveTtlMs,
+  GEMINI_MAX_TTL_MS, defaultTtlForModel, maxTtlForModel, minTtlForModel, observePing, resolveTtlMs,
 } from '../src/ttl.mjs';
 import { buildUiState, summarizeAudit } from '../src/ui-state.mjs';
 
@@ -517,7 +517,7 @@ test('v6 clears old marginal-cost trips without reviving expired windows or clea
     cold: { ...base, windowEndsAt: new Date(NOW - 1).toISOString() },
     guard: { ...base, tripReason: 'budget_floor' },
   } }, NOW);
-  assert.equal(state.version, 8);
+  assert.equal(state.version, 9);
   assert.equal(state.conversations.warm.state, 'WARM');
   assert.equal(state.conversations.cold.state, 'HIBERNATING');
   assert.equal(state.conversations.cold.tripReason, null);
@@ -1321,7 +1321,7 @@ test('runPing anchors lastTouchAt and nextPingAt on post-I/O server completion i
 
 test('v8 migration upgrades legacy 60 s pingSettleTimeoutMs to 120 s while keeping custom overrides', () => {
   const migrated = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 60000 } }, NOW);
-  assert.equal(migrated.version, 8);
+  assert.equal(migrated.version, 9);
   assert.equal(migrated.config.pingSettleTimeoutMs, 120000);
 
   const custom = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 95000 } }, NOW);
@@ -1667,4 +1667,189 @@ test('upstream offline defers hot compaction instead of failing it prematurely',
   assert.equal(state.conversations['cid-compact-off'].state, SCHEDULER_STATE.WARM);
   assert.equal(hibernateReasonAfterExpiry(state.conversations['cid-compact-off'], { upstreamOffline: false }), 'network_offline');
   assert.deepEqual(await probeQuota(ls), { quota: null, upstreamOffline: true, upstreamError: 'network down' });
+});
+
+test('refreshConversation syncs live FULL userConfig when plugins/updates change prompt sections and ignores Ember ping steps', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000 });
+  const staleCfg = { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } };
+  const freshCfg = {
+    plannerConfig: {
+      planModel: 'MODEL_PLACEHOLDER_M532',
+      toolConfig: {},
+      promptSectionCustomizationConfig: { appendPromptSections: [{ title: 'powertools_stage_updates', content: 'live' }] },
+    },
+  };
+  const record = rec({
+    cascadeId: 'cid-drift',
+    stepCount: 1445,
+    lastUserInputStepIndex: 1443,
+    cascadeConfig: staleCfg,
+    cascadeConfigStepIndex: 1351,
+  });
+
+  const ls = {
+    async getTrajectorySteps(cid, offset, opts = {}) {
+      if (opts.verbosity === 3) {
+        return {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: 'real user message' }], userConfig: freshCfg } },
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: cfg.pingText }], userConfig: staleCfg } },
+          ],
+        };
+      }
+      // PROD_UI strips userInput.userConfig
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: 'real user message' }] } },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '3000', cacheReadTokens: '218000' } } },
+        ],
+      };
+    },
+  };
+
+  await refreshConversation({ ls, record, config: cfg, now: NOW });
+  assert.deepEqual(record.cascadeConfig, freshCfg, 'updated from real user FULL step, skipping Ember ping step');
+  assert.equal(record.cascadeConfigStale, false);
+  assert.equal(record.cascadeConfigStepIndex, 1443);
+});
+
+test('pre-flight live guard aborts runPing before SendUserCascadeMessage when the user started typing during an earlier pool ping', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000 });
+  const prevTouch = NOW - 150000;
+  const state = {
+    version: 9,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {},
+    conversations: {
+      'cid-race': rec({
+        cascadeId: 'cid-race',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 1443,
+        lastUserInputStepIndex: 1411,
+        lastUserInputTime: new Date(prevTouch).toISOString(),
+        settledAt: new Date(prevTouch).toISOString(),
+        lastResponseAt: new Date(prevTouch).toISOString(),
+        lastValidPingAt: new Date(prevTouch).toISOString(),
+        lastTouchAt: new Date(prevTouch).toISOString(),
+        ttlMs: 165000,
+        pingIntervalMs: 140250,
+        nextPingAt: new Date(NOW - 1000).toISOString(),
+        windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 28 * 60000).toISOString(),
+        contextTokens: 221000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+
+  let allCalls = 0;
+  let sentPings = 0;
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{
+              label: 'Gemini 4 Neon (High)',
+              modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' },
+              quotaInfo: { remainingFraction: 0.5 },
+            }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      allCalls += 1;
+      // 1st call (tick start): appears IDLE at old stepCount.
+      // 2nd call (pre-flight right before send): user just sent a new message and conversation is RUNNING!
+      return {
+        trajectorySummaries: {
+          'cid-race': allCalls === 1
+            ? { stepCount: 1443, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 1411, lastUserInputTime: new Date(prevTouch).toISOString() }
+            : { stepCount: 1445, status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 1443, lastUserInputTime: new Date(NOW).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { sentPings += 1; },
+  };
+
+  const res = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(sentPings, 0, 'must never inject Reply OK only into a conversation where user already started a turn');
+  assert.equal(res.reason, 'pre_flight_user_returned');
+  assert.equal(state.conversations['cid-race'].state, SCHEDULER_STATE.ACTIVE);
+  assert.equal(state.conversations['cid-race'].lastUserInputStepIndex, 1443);
+});
+
+test('multi-replica short-gap routing misses never crush Neon TTL below its 120 s floor and recover quickly on 2 clean hits', () => {
+  const minNeon = minTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)');
+  const maxNeon = maxTtlForModel('MODEL_PLACEHOLDER_M532', 'Gemini 4 Neon (High)');
+  const defNeon = defaultTtlForModel('MODEL_PLACEHOLDER_M532', 240000, 'Gemini 4 Neon (High)');
+  assert.equal(minNeon, 120000);
+
+  let learner = { ttlMs: 140000, samples: 10, history: [{ gapMs: 76000, warm: true }] };
+  for (let i = 0; i < 4; i += 1) {
+    learner = observePing(learner, {
+      gapMs: 76700,
+      usage: { inputTokens: '138000', cacheReadTokens: null },
+      minTtlMs: minNeon,
+      maxTtlMs: maxNeon,
+      defaultTtlMs: defNeon,
+    });
+  }
+  assert.equal(learner.ttlMs, 120000, 'repeated short-gap cold-replica misses stay at 120 s floor instead of collapsing to 60 s');
+
+  // Two consecutive warm hits recover by +15 s toward the 165 s baseline even with recent misses in history.
+  learner = observePing(learner, {
+    gapMs: 102000,
+    usage: { inputTokens: '2500', cacheReadTokens: '135000' },
+    minTtlMs: minNeon,
+    maxTtlMs: maxNeon,
+    defaultTtlMs: defNeon,
+  });
+  learner = observePing(learner, {
+    gapMs: 102000,
+    usage: { inputTokens: '2500', cacheReadTokens: '135000' },
+    minTtlMs: minNeon,
+    maxTtlMs: maxNeon,
+    defaultTtlMs: defNeon,
+  });
+  assert.equal(learner.ttlMs, 135000, 'recovers +15 s toward baseline after 2 clean hits');
+});
+
+test('v9 migration rescues Neon learner trapped at 60 s and marks saved cascadeConfigs stale for live refresh', () => {
+  const migrated = normalizeState({
+    version: 8,
+    armed: true,
+    learners: {
+      MODEL_PLACEHOLDER_M532: {
+        ttlMs: 60000,
+        warmGapMs: 51064,
+        coldGapMs: 76667,
+        samples: 409,
+        label: 'Gemini 4 Neon (High)',
+        history: [{ gapMs: 76667, warm: false }],
+      },
+    },
+    conversations: {
+      'cid-trapped': {
+        cascadeId: 'cid-trapped',
+        model: 'MODEL_PLACEHOLDER_M532',
+        modelLabel: 'Gemini 4 Neon (High)',
+        state: 'WARM',
+        ttlMs: 60000,
+        pingIntervalMs: 51000,
+      },
+    },
+  }, NOW);
+
+  assert.equal(migrated.version, 9);
+  assert.equal(migrated.learners.MODEL_PLACEHOLDER_M532.ttlMs, 165000);
+  assert.equal(migrated.learners.MODEL_PLACEHOLDER_M532.coldGapMs, null);
+  assert.equal(migrated.conversations['cid-trapped'].ttlMs, 165000);
+  assert.equal(migrated.conversations['cid-trapped'].pingIntervalMs, Math.round(165000 * 0.85));
+  assert.equal(migrated.conversations['cid-trapped'].cascadeConfigStale, true);
 });

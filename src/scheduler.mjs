@@ -32,7 +32,7 @@ import {
   lastUsageTimestamp, lastUserInputIndex, listSummaries, measureContext, modelOf, numSteps,
   plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
-import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
+import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, minTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
 /** Above this the server stops serving the prefix from cache, even for the user's own turns. */
@@ -191,25 +191,45 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   const checkpointIdx = lastCheckpointIndex(steps, fromIndex);
   const measured = measureContext({ steps, fromIndex, checkpointIdx });
 
-  // Secondary fallback for the request template: a FULL trajectory sometimes exposes the planner
-  // config the renderer actually used. Cheap to try once, and never fatal.
-  let cascadeConfig = cascadeConfigFor(hasUserConfig(steps) ? { steps } : trajectory, { model });
-  if (!hasUserConfig(steps)) {
-    try {
-      const full = await ls.getCascadeTrajectory(cascadeId, { verbosity: 3 });
-      const richer = plannerConfigFromTrajectory(full?.trajectory ?? {});
-      if (richer) {
-        cascadeConfig = { ...(cascadeConfig ?? {}), plannerConfig: { ...(cascadeConfig?.plannerConfig ?? {}), ...richer } };
+  const existing = state.conversations?.[cascadeId] ?? null;
+  const userIdx = summary?.lastUserInputStepIndex ?? lastUserInputIndex(steps, fromIndex) ?? existing?.lastUserInputStepIndex ?? null;
+  const ignoreText = config?.pingText ?? 'Reply OK only. Do not call any tools.';
+
+  // Extract the renderer's exact `userInput.userConfig` (preferring a cheap tail-only FULL RPC
+  // so prompt sections, tool config, and thinking tier match byte-for-byte).
+  let cascadeConfig = cascadeConfigFor(
+    hasUserConfig(steps, { ignoreText }) ? { steps } : trajectory,
+    { model, ignoreText },
+  );
+  let configSynced = isRichPlannerConfig(cascadeConfig);
+  if (!configSynced) {
+    const liveConfig = await fetchLiveUserConfig({
+      ls,
+      cascadeId,
+      userInputStepIndex: userIdx,
+      model,
+      pingText: ignoreText,
+    });
+    if (liveConfig) {
+      cascadeConfig = liveConfig;
+      configSynced = true;
+    } else {
+      try {
+        const full = await ls.getCascadeTrajectory(cascadeId, { verbosity: 3 });
+        const richer = plannerConfigFromTrajectory(full?.trajectory ?? {});
+        if (richer) {
+          cascadeConfig = { ...(cascadeConfig ?? {}), plannerConfig: { ...(cascadeConfig?.plannerConfig ?? {}), ...richer } };
+          configSynced = isRichPlannerConfig(cascadeConfig);
+        }
+      } catch {
+        // verbosity FULL is a bonus, not a requirement.
       }
-    } catch {
-      // verbosity FULL is a bonus, not a requirement.
     }
   }
 
   // Anchor the budget window on the conversation's *real* last activity, not on "now". A history
   // conversation from yesterday would otherwise get a fresh 45-minute window and be pinged for
   // nothing; if its window is already over it goes straight to sleep.
-  const existing = state.conversations?.[cascadeId] ?? null;
   const forced = existing?.manualWarm === true;
   const running = isRunning(summary?.status);
   // Prefer the real server completion timestamp from the newest usage/step in the tail.
@@ -226,7 +246,6 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     expiringRatio: config.expiringRatio,
     nowMs: anchor,
   });
-  const userIdx = summary?.lastUserInputStepIndex ?? lastUserInputIndex(steps, fromIndex) ?? existing?.lastUserInputStepIndex ?? null;
   const userTime = summary?.lastUserInputTime ?? existing?.lastUserInputTime ?? null;
   const record = updateConversation(state, cascadeId, {
     title: summary?.title || existing?.title || '',
@@ -236,6 +255,8 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     model,
     modelLabel,
     cascadeConfig,
+    cascadeConfigStale: !configSynced,
+    cascadeConfigStepIndex: configSynced ? userIdx : null,
     contextTokens: measured.tokens ?? contextTokens(trajectory),
     contextSource: measured.source ?? 'generator',
     compactedRecently: measured.compactedRecently === true,
@@ -361,6 +382,34 @@ export function annotateQuota(record, quota) {
 }
 
 /**
+ * Fetch the real user's latest `userInput.userConfig` using a cheap tail-only `FULL` RPC (~5 KB
+ * instead of the 1.6 MB full trajectory), ignoring Ember's own ping messages so a reverted or
+ * interrupted ping can never overwrite the real user's prompt-section / tool configuration.
+ */
+async function fetchLiveUserConfig({ ls, cascadeId, userInputStepIndex, model = null, pingText = null }) {
+  const ignoreText = pingText ?? 'Reply OK only. Do not call any tools.';
+  if (Number.isInteger(userInputStepIndex) && userInputStepIndex >= 0 && typeof ls?.getTrajectorySteps === 'function') {
+    try {
+      const fullTail = await ls.getTrajectorySteps(cascadeId, userInputStepIndex, { verbosity: 3 });
+      const rich = cascadeConfigFor({ steps: fullTail?.steps ?? [] }, { model, ignoreText });
+      if (isRichPlannerConfig(rich) && (!model || rich.plannerConfig.planModel === model)) {
+        return rich;
+      }
+    } catch { /* fall through to full trajectory fallback */ }
+  }
+  if (typeof ls?.getCascadeTrajectory === 'function') {
+    try {
+      const full = await ls.getCascadeTrajectory(cascadeId, { verbosity: 3 });
+      const rich = cascadeConfigFor(full?.trajectory, { model, ignoreText });
+      if (isRichPlannerConfig(rich) && (!model || rich.plannerConfig.planModel === model)) {
+        return rich;
+      }
+    } catch { /* keep existing config */ }
+  }
+  return null;
+}
+
+/**
  * Cheap refresh after the conversation moved on: tail steps for the model, the user's config and the
  * real context size.
  *
@@ -371,7 +420,7 @@ export function annotateQuota(record, quota) {
  * still reports the pre-compaction size (measured: 458K for a conversation that was just squashed to
  * ~27K).
  */
-export async function refreshConversation({ ls, record, now = Date.now(), tailOnly = false }) {
+export async function refreshConversation({ ls, record, config = {}, now = Date.now(), tailOnly = false }) {
   let stepCount = record.stepCount ?? 0;
   const unknownCount = stepCount === 0;
   if (unknownCount) {
@@ -393,30 +442,44 @@ export async function refreshConversation({ ls, record, now = Date.now(), tailOn
   const steps = tail?.steps ?? [];
   if (!steps.length) throw new Error('empty trajectory tail');
 
+  const ignoreText = config?.pingText ?? 'Reply OK only. Do not call any tools.';
   const model = modelOf({ steps }) ?? record.model ?? null;
   const modelChanged = Boolean(model && record.model && model !== record.model);
   if (modelChanged && record.requestTemplate?.cascadeConfig?.plannerConfig?.planModel !== model) {
     record.requestTemplate = null;
   }
 
+  const foundUserIdx = lastUserInputIndex(steps, offset);
+  const userIdx = record.lastUserInputStepIndex ?? foundUserIdx;
+  const userTurnAdvanced = Number.isInteger(userIdx) && userIdx !== record.cascadeConfigStepIndex;
+
   let cascadeConfig;
-  if (hasUserConfig(steps)) {
-    cascadeConfig = cascadeConfigFor({ steps });
+  let configSynced = false;
+  if (hasUserConfig(steps, { ignoreText })) {
+    cascadeConfig = cascadeConfigFor({ steps }, { model, ignoreText });
+    configSynced = isRichPlannerConfig(cascadeConfig);
   } else if (!modelChanged && record.cascadeConfig) {
     cascadeConfig = record.cascadeConfig;
   } else {
     cascadeConfig = model ? { plannerConfig: { planModel: model } } : record.cascadeConfig ?? null;
   }
 
-  // v3: the plain step tail does not carry `userInput.userConfig` — only a FULL trajectory does. A
-  // ping with the `{planModel}` stand-in is a *different request* and the server has no cache entry
-  // for it (measured: 155,224 input tokens, 0 cached). Fetch the real config once and keep it.
-  if (!isRichPlannerConfig(cascadeConfig)) {
-    try {
-      const full = await ls.getCascadeTrajectory(record.cascadeId, { verbosity: 3 });
-      const rich = cascadeConfigFor(full?.trajectory);
-      if (isRichPlannerConfig(rich) && rich.plannerConfig.planModel === model) cascadeConfig = rich;
-    } catch { /* keep the available config */ }
+  // v3.5: PROD_UI step tails strip `userInput.userConfig`. Re-fetch the live `FULL` userConfig
+  // whenever we lack a rich config, whenever plugins/accounts marked it stale, OR whenever a new
+  // real user turn landed — otherwise a stale config from before a plugin/client update keeps a
+  // different system prompt prefix and guarantees 0% cache hits on every ping.
+  if (!configSynced && (!isRichPlannerConfig(cascadeConfig) || record.cascadeConfigStale === true || userTurnAdvanced)) {
+    const liveConfig = await fetchLiveUserConfig({
+      ls,
+      cascadeId: record.cascadeId,
+      userInputStepIndex: userIdx,
+      model,
+      pingText: ignoreText,
+    });
+    if (liveConfig) {
+      cascadeConfig = liveConfig;
+      configSynced = true;
+    }
   }
 
   const foundCheckpoint = lastCheckpointIndex(steps, offset);
@@ -442,15 +505,15 @@ export async function refreshConversation({ ls, record, now = Date.now(), tailOn
     }
   }
 
-  const foundUserIdx = lastUserInputIndex(steps, offset);
   Object.assign(record, {
     model,
     cascadeConfig,
+    ...(configSynced ? { cascadeConfigStale: false, cascadeConfigStepIndex: userIdx ?? record.cascadeConfigStepIndex ?? null } : {}),
     contextTokens: context ?? record.contextTokens ?? null,
     contextSource: source ?? record.contextSource ?? null,
     compactedRecently: measured.compactedRecently === true,
     lastCheckpointIdx: effectiveCheckpoint,
-    lastUserInputStepIndex: record.lastUserInputStepIndex ?? foundUserIdx,
+    lastUserInputStepIndex: userIdx,
     generatorCount,
     stepCount: offset + steps.length,
     lastSeenAt: iso(now),
@@ -462,21 +525,24 @@ export async function refreshConversation({ ls, record, now = Date.now(), tailOn
 /** Fold one ping observation into the right per-model bucket. */
 export function recordPingObservation(state, model, { gapMs, usage, config, label = null }) {
   const current = learnerFor(state, model);
+  const minTtl = minTtlForModel(model, label ?? '');
   const maxTtl = maxTtlForModel(model, label ?? '');
+  const fallbackTtl = defaultTtlForModel(model, config.ttlFallbackMs, label ?? '');
   const learner = observePing(current, {
     gapMs,
     usage,
     hitRateThreshold: config.hitRateThreshold ?? 0.5,
+    minTtlMs: minTtl,
     maxTtlMs: maxTtl,
+    defaultTtlMs: fallbackTtl,
   });
-  const fallbackTtl = defaultTtlForModel(model, config.ttlFallbackMs, label ?? '');
   let ttlMs = learnerTtlMs(learner, fallbackTtl);
-  // A cold miss may only ever *lower* the estimate, and nothing may exceed the model's ceiling.
+  // A cold miss may only ever *lower* the estimate, and nothing may leave [minTtl, maxTtl].
   const cached = Number(usage?.cacheReadTokens ?? 0);
   const hitRate = cacheHitRate(usage);
   const warmEnough = Number.isFinite(hitRate) && hitRate >= (config.hitRateThreshold ?? 0.5);
   if (!(cached > 0) || !warmEnough) ttlMs = Math.min(ttlMs, fallbackTtl);
-  ttlMs = Math.min(ttlMs, maxTtl);
+  ttlMs = Math.min(Math.max(ttlMs, minTtl), maxTtl);
   setLearner(state, model, { ...learner, label: label ?? current.label ?? null });
   return { learner, ttlMs, pingIntervalMs: pingIntervalMs(ttlMs, config.pingIntervalRatio) };
 }
@@ -546,6 +612,8 @@ export function reconcileAccount({ state, quota, now = Date.now(), audit = true,
     const cleared = clearAccountTrips(state, now);
     let waiting = 0;
     for (const record of Object.values(state.conversations ?? {})) {
+      record.requestTemplate = null;
+      record.cascadeConfigStale = true;
       if (record.state === SCHEDULER_STATE.TRIPPED) continue;
       record.awaitingAccountWarm = true;
       waiting += 1;
@@ -859,7 +927,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
     const grew = Number.isFinite(active.stepCount) && active.stepCount > (record.stepCount ?? 0);
     if (record.contextTokens === null || grew) {
       try {
-        await refreshConversation({ ls, record, now: clock() });
+        await refreshConversation({ ls, record, config, now: clock() });
       } catch (error) {
         log('debug', 'running tail refresh failed', { cascadeId: active.cascadeId, message: error?.message });
       }
@@ -871,7 +939,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
   if (record.activityPending === true || grew) {
     let refreshed = null;
     try {
-      refreshed = await refreshConversation({ ls, record, now: nowMs });
+      refreshed = await refreshConversation({ ls, record, config, now: nowMs });
     } catch (error) {
       log('warn', 'tail refresh failed; falling back to a full attach', { message: error?.message });
     }
@@ -1076,12 +1144,77 @@ export function pingAnchorGapMs(record, now = Date.now()) {
   return anchor > 0 ? Math.max(0, now - anchor) : 0;
 }
 
+/**
+ * Zero-race pre-flight guard before mutating a trajectory (`SendUserCascadeMessage`).
+ *
+ * In a multi-conversation pool, an earlier conversation's ping can take 10–30 s; by the time the
+ * loop reaches the next conversation, the tick-start snapshot may already be stale and the user may
+ * have started typing. Re-check live LS status & stepCount right before sending so we NEVER inject
+ * `"Reply OK only"` into an actively running conversation.
+ */
+async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, log, audit }) {
+  if (typeof ls?.getAllCascadeTrajectories !== 'function') return { ok: true };
+  let live;
+  try {
+    const all = await ls.getAllCascadeTrajectories();
+    live = listSummaries(all).find((entry) => entry.cascadeId === record.cascadeId) ?? null;
+  } catch {
+    return { ok: true };
+  }
+  if (!live) return { ok: true };
+
+  const userMoved = live.lastUserInputStepIndex !== null
+    && live.lastUserInputStepIndex !== undefined
+    && record.lastUserInputStepIndex !== null
+    && record.lastUserInputStepIndex !== undefined
+    && live.lastUserInputStepIndex !== record.lastUserInputStepIndex;
+  if (userMoved) {
+    applyUserReturn({ state, record, summary: live, config, now });
+    if (audit) appendAudit(auditEvent('user_return', { cascadeId: record.cascadeId, stepCount: live.stepCount }, { now }));
+    log('info', 'aborted mutation before send: user started a new turn', { cascadeId: record.cascadeId, stepCount: live.stepCount });
+    return { ok: false, result: { action: 'idle', reason: 'pre_flight_user_returned', waitMs: config.pollIntervalMs } };
+  }
+  if (isRunning(live.status)) {
+    applyConversationRunning({ state, record, summary: live, now });
+    log('info', 'aborted mutation before send: conversation is running', { cascadeId: record.cascadeId });
+    return { ok: false, result: { action: 'idle', reason: 'pre_flight_running', waitMs: config.pollIntervalMs } };
+  }
+  if (Number.isFinite(live.stepCount) && Number.isFinite(record.stepCount) && live.stepCount > record.stepCount) {
+    record.activityPending = true;
+    record.stepCount = live.stepCount;
+    log('info', 'aborted mutation before send: step count advanced', { cascadeId: record.cascadeId, stepCount: live.stepCount });
+    return { ok: false, result: { action: 'idle', reason: 'pre_flight_step_changed', waitMs: config.pollIntervalMs } };
+  }
+  return { ok: true };
+}
+
 async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit }) {
+  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
+  if (!liveGuard.ok) return liveGuard.result;
+
+  // If the stored cascadeConfig was flagged stale (e.g. after client/plugin update or account
+  // switch), sync the live FULL userConfig before firing a ping so we never send a mismatched
+  // system-prompt prefix.
+  if (record.cascadeConfigStale === true) {
+    const liveConfig = await fetchLiveUserConfig({
+      ls,
+      cascadeId: record.cascadeId,
+      userInputStepIndex: record.lastUserInputStepIndex,
+      model: record.model,
+      pingText: config?.pingText,
+    });
+    if (liveConfig) {
+      record.cascadeConfig = liveConfig;
+      record.cascadeConfigStale = false;
+      record.cascadeConfigStepIndex = record.lastUserInputStepIndex ?? record.cascadeConfigStepIndex ?? null;
+    }
+  }
+
   const overlapping = Object.values(state.conversations).some((entry) => entry.pendingQuotaCheck);
   clearPendingQuotaChecks(state);
   const modelBefore = modelQuota(quota, record.model);
   const beforeFraction = modelBefore?.rawFraction ?? modelBefore?.remainingFraction ?? null;
-  const startNow = now;
+  const startNow = clock();
   const gapMs = pingAnchorGapMs(record, startNow);
 
   const outcome = await pingConversation({
@@ -1339,6 +1472,8 @@ export async function processPendingQuotaCheck({ ls, state, record, config, summ
 }
 
 export async function runCompact({ ls, state, record, config, now = Date.now(), clock = () => now, log = () => {}, audit = true }) {
+  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
+  if (!liveGuard.ok) return liveGuard.result;
   clearPendingQuotaChecks(state);
   Object.assign(record, { state: SCHEDULER_STATE.PREHEAT_COMPACT });
 

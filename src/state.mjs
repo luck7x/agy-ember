@@ -10,10 +10,10 @@
  */
 
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
-import { defaultTtlForModel, maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
+import { defaultTtlForModel, maxTtlForModel, minTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJsonFile, writeJsonAtomic, statePath } from './paths.mjs';
 
-export const STATE_VERSION = 8;
+export const STATE_VERSION = 9;
 
 function parseTime(value) {
   if (value === null || value === undefined) return null;
@@ -140,6 +140,34 @@ export function normalizeState(raw, now = Date.now()) {
   // do not abort live in-flight pings and cascade into cache_expired_idle.
   if ((raw.version ?? 1) < 8 && state.config.pingSettleTimeoutMs === 60000) {
     state.config.pingSettleTimeoutMs = base.config.pingSettleTimeoutMs;
+  }
+  // v9: recover multi-replica-crushed learner buckets trapped below the realistic per-model floor
+  // (e.g. Neon stuck at 60 s / 51 s ping interval), and mark saved cascadeConfigs stale so the next
+  // refresh pulls the live FULL userConfig after client/plugin updates.
+  if ((raw.version ?? 1) < 9) {
+    const ratio = state.config?.pingIntervalRatio ?? 0.85;
+    const fallbackTtl = state.config?.ttlFallbackMs ?? 240000;
+    for (const [key, bucket] of Object.entries(state.learners ?? {})) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      const label = bucket.label ?? '';
+      const min = minTtlForModel(key, label);
+      const seed = defaultTtlForModel(key, fallbackTtl, label);
+      if (Number.isFinite(bucket.ttlMs) && bucket.ttlMs < min) {
+        bucket.ttlMs = seed;
+        if (Number.isFinite(bucket.coldGapMs) && bucket.coldGapMs < min) bucket.coldGapMs = null;
+        bucket.history = [];
+      }
+    }
+    for (const record of Object.values(state.conversations ?? {})) {
+      if (!record || typeof record !== 'object') continue;
+      record.cascadeConfigStale = true;
+      if (record.state === 'WARM' && record.model) {
+        const bucket = state.learners?.[modelKey(record.model)] ?? null;
+        const ttl = resolveTtlMs(bucket, record.model, fallbackTtl, record.modelLabel ?? '');
+        record.ttlMs = ttl;
+        record.pingIntervalMs = pingIntervalMs(ttl, ratio);
+      }
+    }
   }
   return state;
 }

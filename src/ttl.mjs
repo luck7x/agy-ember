@@ -53,10 +53,32 @@ const GEMINI_FAMILY_MAX_MS = {
   other: 300000,
 };
 
+/**
+ * Physically grounded per-family TTL floors.
+ *
+ * Measured 2026-12-17: Google Gemini's implicit KV cache is a multi-replica stochastic pool where
+ * even 10–80 s gaps can land on a cold replica while the warm replica stays hot for 3–5+ min.
+ * Collapsing Neon down to 60 s (51 s ping interval) triples ping cost and cold-replica exposure
+ * without preventing routing misses. Keep each family above its realistic single-replica floor.
+ */
+const GEMINI_FAMILY_MIN_MS = {
+  carbon: 90000,
+  neon: 120000,
+  other: 120000,
+};
+
+const EXPLICIT_CACHE_MIN_TTL_MS = 180000;
+
 function geminiFamily(haystack) {
   if (haystack.includes('carbon')) return 'carbon';
   if (haystack.includes('neon')) return 'neon';
   return 'other';
+}
+
+export function minTtlForModel(model, modelLabel = '') {
+  const haystack = `${modelKey(model)} ${String(modelLabel ?? '')}`.toLowerCase();
+  if (/(claude|opus|sonnet|haiku|anthropic)/.test(haystack)) return EXPLICIT_CACHE_MIN_TTL_MS;
+  return GEMINI_FAMILY_MIN_MS[geminiFamily(haystack)];
 }
 
 export function maxTtlForModel(model, modelLabel = '') {
@@ -65,11 +87,12 @@ export function maxTtlForModel(model, modelLabel = '') {
   return GEMINI_FAMILY_MAX_MS[geminiFamily(haystack)];
 }
 
-/** Never let a TTL exceed what the provider can physically do. */
+/** Never let a TTL drop below the realistic floor or exceed what the provider can physically do. */
 export function clampTtlToModel(ttlMs, model, modelLabel = '', fallbackMs = GEMINI_MAX_TTL_MS) {
+  const min = minTtlForModel(model, modelLabel);
   const max = maxTtlForModel(model, modelLabel);
   const value = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : fallbackMs;
-  return Math.min(Math.max(value, 60000), max);
+  return Math.min(Math.max(value, min), max);
 }
 
 export function modelKey(model) {
@@ -177,10 +200,13 @@ export function observePing(learner, {
   gapMs,
   usage,
   hitRateThreshold = 0.5,
+  minTtlMs = 60000,
   maxTtlMs = GEMINI_MAX_TTL_MS,
+  defaultTtlMs = null,
   currentTtlMs = null,
 } = {}) {
   const max = Number.isFinite(maxTtlMs) && maxTtlMs > 0 ? maxTtlMs : GEMINI_MAX_TTL_MS;
+  const min = Math.min(max, Number.isFinite(minTtlMs) && minTtlMs > 0 ? minTtlMs : 60000);
   const seed = Number.isFinite(learner?.ttlMs)
     ? learner.ttlMs
     : (Number.isFinite(currentTtlMs) && currentTtlMs > 0 ? currentTtlMs : max);
@@ -188,7 +214,7 @@ export function observePing(learner, {
     ? learner.history.filter((entry) => entry && Number.isFinite(entry.gapMs) && typeof entry.warm === 'boolean')
     : [];
   const state = {
-    ttlMs: Math.min(Math.max(seed, 60000), max),
+    ttlMs: Math.min(Math.max(seed, min), max),
     warmGapMs: learner?.warmGapMs ?? null,
     coldGapMs: learner?.coldGapMs ?? null,
     samples: learner?.samples ?? 0,
@@ -210,29 +236,40 @@ export function observePing(learner, {
   state.history = [...prevHistory, { gapMs: sampleGap, warm }].slice(-LEARNER_HISTORY_LIMIT);
 
   if (warm) {
-    // Implicit caches are stochastic LRU pools: require >= 2 consecutive warm hits with no
-    // recent miss (last 4 samples) before nudging TTL up (+10 s), instead of blindly climbing
-    // into the cliff after every single hit.
+    // Implicit caches are stochastic multi-replica LRU pools:
+    // - Below the model's normal starting plateau (`defaultTtlMs`), two consecutive warm hits
+    //   recover by +15 s even if an isolated replica-routing miss occurred 3–4 samples earlier, so
+    //   a transient routing storm cannot permanently trap the family at its floor.
+    // - Above the starting plateau, require >= 2 consecutive warm hits with no miss in the last 4
+    //   samples before nudging +10 s toward the ceiling.
     const recent4 = state.history.slice(-4);
     const consecutiveWarm = recent4.length >= 2 && recent4[recent4.length - 1].warm && recent4[recent4.length - 2].warm;
     const recentMiss = recent4.some((entry) => !entry.warm);
-    if (consecutiveWarm && !recentMiss) {
+    const baseline = Number.isFinite(defaultTtlMs) && defaultTtlMs > 0 ? Math.min(max, defaultTtlMs) : null;
+    if (consecutiveWarm && baseline !== null && state.ttlMs < baseline) {
+      state.ttlMs = Math.min(baseline, state.ttlMs + 15000);
+    } else if (consecutiveWarm && !recentMiss) {
       state.ttlMs = Math.min(max, state.ttlMs + 10000);
     }
     state.warmGapMs = state.warmGapMs === null ? sampleGap : Math.max(state.warmGapMs, sampleGap);
     if (state.coldGapMs !== null && state.coldGapMs <= state.warmGapMs) state.coldGapMs = null;
   } else {
-    // Distinguish a one-off stochastic cluster eviction from a real TTL cliff:
-    // if >= 2 recent samples at similar or longer gaps (>= gapMs * 0.9) hit cleanly and the
-    // immediately preceding sample was warm, step down conservatively (-12%) instead of
-    // panic-collapsing the entire model family to 78% of one noisy gap.
+    // Distinguish a stochastic multi-replica routing miss from a real TTL cliff:
+    // 1. A miss at or below the model's physical minimum TTL (`gapMs <= min`) is a cold-replica
+    //    routing miss, not proof that TTL shrank below `gapMs` — step down gently (-8%) toward
+    //    `min` instead of crashing via `gapMs * 0.78`.
+    // 2. If >= 2 recent samples at similar or longer gaps (>= gapMs * 0.9) hit cleanly and the
+    //    immediately preceding sample was warm, treat as isolated eviction (-12%).
+    // 3. Otherwise pull toward `gapMs * 0.78`, strictly floored at `min`.
     const warmAtOrAbove = prevHistory.filter((entry) => entry.warm && entry.gapMs >= sampleGap * 0.9).length;
     const prevWasWarm = prevHistory.length > 0 && prevHistory[prevHistory.length - 1].warm;
     const isolatedEviction = warmAtOrAbove >= 2 && prevWasWarm && gapMs <= max * 2;
     if (isolatedEviction) {
-      state.ttlMs = Math.max(60000, Math.round(state.ttlMs * 0.88));
+      state.ttlMs = Math.max(min, Math.round(state.ttlMs * 0.88));
+    } else if (min > 60000 && gapMs < min) {
+      state.ttlMs = Math.max(min, Math.round(state.ttlMs * 0.92));
     } else if (gapMs <= max * 2) {
-      state.ttlMs = Math.max(60000, Math.min(state.ttlMs, Math.round(gapMs * 0.78)));
+      state.ttlMs = Math.max(min, Math.min(state.ttlMs, Math.round(gapMs * 0.78)));
     }
     state.coldGapMs = state.coldGapMs === null ? sampleGap : Math.min(state.coldGapMs, sampleGap);
     if (state.warmGapMs !== null && state.warmGapMs >= state.coldGapMs) state.warmGapMs = null;
