@@ -47,7 +47,7 @@ function main() {
   const cascadeId = payload?.conversationId;
   if (!cascadeId) return emit({});
 
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: true });
   const config = mergeConfig(state.config, {});
   const record = state.conversations?.[cascadeId];
   if (!record) return emit({});

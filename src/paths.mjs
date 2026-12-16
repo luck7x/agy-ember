@@ -78,24 +78,139 @@ export function ensureDir(dir) {
   return dir;
 }
 
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SLEEP_BUFFER = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+let writeSeq = 0;
+
+function sleepSync(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  if (SLEEP_BUFFER) {
+    try {
+      Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  const until = Date.now() + ms;
+  while (Date.now() < until) { /* bounded fallback */ }
+}
+
+/**
+ * Rename `src` onto `dest` with bounded retries for transient Windows NTFS sharing locks
+ * (`EPERM` / `EBUSY` / `EACCES` from concurrent readers, hooks, or AV scanners).
+ */
+function renameWithRetry(src, dest, delays = [5, 10, 20, 40, 60, 100, 150, 200]) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!TRANSIENT_FS_CODES.has(error?.code) || attempt === delays.length) throw error;
+      sleepSync(delays[attempt]);
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Discriminated JSON reader that distinguishes genuine `ENOENT` from transient Windows locks
+ * (`EPERM`/`EBUSY`/`EACCES`) and corrupt bytes, retrying brief replace windows before giving up.
+ *
+ * @returns {{status: 'ok', data: any} | {status: 'missing'} | {status: 'corrupt', error: Error} | {status: 'error', error: Error}}
+ */
+export function readJsonFile(file, { retryDelays = [5, 15, 30, 60, 100] } = {}) {
+  let enoentCount = 0;
+  let lastError = null;
+  let lastKind = 'error';
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      if (!raw.trim()) {
+        const emptyErr = new SyntaxError('Empty JSON file');
+        lastError = emptyErr;
+        lastKind = 'corrupt';
+        if (attempt < retryDelays.length) {
+          sleepSync(retryDelays[attempt]);
+          continue;
+        }
+        return { status: 'corrupt', error: emptyErr };
+      }
+      return { status: 'ok', data: JSON.parse(raw) };
+    } catch (error) {
+      lastError = error;
+      if (error?.code === 'ENOENT') {
+        enoentCount += 1;
+        // Confirm ENOENT across a tiny gap so a Windows mid-replace window isn't mistaken for missing.
+        if (enoentCount <= 2 && attempt < retryDelays.length) {
+          sleepSync(retryDelays[attempt]);
+          continue;
+        }
+        return { status: 'missing' };
+      }
+      if (TRANSIENT_FS_CODES.has(error?.code)) {
+        lastKind = 'error';
+        if (attempt < retryDelays.length) {
+          sleepSync(retryDelays[attempt]);
+          continue;
+        }
+        return { status: 'error', error };
+      }
+      if (error instanceof SyntaxError) {
+        lastKind = 'corrupt';
+        if (attempt < Math.min(2, retryDelays.length)) {
+          sleepSync(retryDelays[attempt]);
+          continue;
+        }
+        return { status: 'corrupt', error };
+      }
+      return { status: 'error', error };
+    }
+  }
+  return { status: lastKind, error: lastError ?? new Error('read failed') };
+}
+
 export function readJson(file, fallback = null) {
+  const result = readJsonFile(file);
+  return result.status === 'ok' ? result.data : fallback;
+}
+
+/**
+ * Snapshot a verified existing JSON file to `${file}.bak` before overwriting it.
+ * Best-effort: never blocks the primary write and never overwrites a good `.bak` with corrupt bytes.
+ */
+function snapshotBackup(file) {
+  const current = readJsonFile(file, { retryDelays: [5, 15] });
+  if (current.status !== 'ok' || !current.data || typeof current.data !== 'object') return;
+  const bak = `${file}.bak`;
+  const bakTmp = `${bak}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(bakTmp, `${JSON.stringify(current.data, null, 2)}\n`, 'utf8');
+    renameWithRetry(bakTmp, bak, [5, 15, 30]);
   } catch {
-    return fallback;
+    try { fs.rmSync(bakTmp, { force: true }); } catch { /* ignore */ }
   }
 }
 
 /**
- * Write JSON atomically: a full write to a sibling temp file, then a rename.
- * A crash mid-write can therefore never leave a truncated state.json behind.
+ * Write JSON atomically: write to a unique sibling temp file, optionally snapshot the previous
+ * verified file to `${file}.bak`, then rename with Windows lock retry and clean up on failure.
  */
-export function writeJsonAtomic(file, value) {
+export function writeJsonAtomic(file, value, { backup = false } = {}) {
   ensureDir(path.dirname(file));
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmp, file);
-  return file;
+  if (backup) snapshotBackup(file);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    renameWithRetry(tmp, file);
+    return file;
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
 }
 
 export function appendLine(file, line) {

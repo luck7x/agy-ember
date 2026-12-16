@@ -11,7 +11,7 @@
 
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { defaultTtlForModel, maxTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
-import { readJson, writeJsonAtomic, statePath } from './paths.mjs';
+import { readJsonFile, writeJsonAtomic, statePath } from './paths.mjs';
 
 export const STATE_VERSION = 8;
 
@@ -162,13 +162,51 @@ export function listLearners(state) {
   return Object.entries(state.learners ?? {}).map(([model, learner]) => ({ model, ...EMPTY_LEARNER, ...learner }));
 }
 
-export function loadState(file = statePath(), now = Date.now()) {
-  return normalizeState(readJson(file, null), now);
+export class StateReadError extends Error {
+  constructor(message, { file, cause, status } = {}) {
+    super(message);
+    this.name = 'StateReadError';
+    this.file = file;
+    this.status = status;
+    if (cause) this.cause = cause;
+  }
+}
+
+/**
+ * Load persisted state with automatic last-known-good `.bak` recovery.
+ *
+ * When `strict: true` (required for every write path), an unreadable or corrupt `state.json`
+ * without a valid `.bak` THROWS `StateReadError` instead of fabricating `defaultState()` — so a
+ * transient Windows file lock or crash can never wipe `armed: true`, user config, or TTL learners.
+ */
+export function loadState(file = statePath(), now = Date.now(), { strict = false } = {}) {
+  const primary = readJsonFile(file);
+  if (primary.status === 'ok' && primary.data && typeof primary.data === 'object') {
+    return normalizeState(primary.data, now);
+  }
+
+  // Primary is missing, locked, or corrupt — attempt automatic recovery from `${file}.bak`.
+  const backup = readJsonFile(`${file}.bak`);
+  if (backup.status === 'ok' && backup.data && typeof backup.data === 'object') {
+    return normalizeState(backup.data, now);
+  }
+
+  if (primary.status === 'missing') {
+    return defaultState(now);
+  }
+
+  if (strict) {
+    throw new StateReadError(
+      `refusing to reset state from ${primary.status} file ${file}: ${primary.error?.message ?? 'unreadable'}`,
+      { file, cause: primary.error, status: primary.status },
+    );
+  }
+  return defaultState(now);
 }
 
 export function saveState(state, file = statePath(), now = Date.now()) {
   state.updatedAt = new Date(now).toISOString();
-  writeJsonAtomic(file, state);
+  writeJsonAtomic(file, state, { backup: true });
   return state;
 }
 

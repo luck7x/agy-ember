@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.4.2] — 2026-12-16
+
+Root-cause fix for `state.json` being silently wiped to unarmed defaults (`armed: false`, default thresholds, empty TTL learners) on Windows client updates/restarts:
+
+- **Windows-resilient atomic JSON I/O + verified `.bak` snapshots (`src/paths.mjs`)**:
+  - `writeJsonAtomic()` now uses unique per-write temp filenames, retries `fs.renameSync` with bounded backoff on transient Windows sharing locks (`EPERM`, `EBUSY`, `EACCES`), cleans up temp files on failure so orphaned `.tmp` files never accumulate, and maintains a verified last-known-good `${file}.bak` snapshot before overwriting an existing valid file.
+  - Added discriminated `readJsonFile()` with brief retry across Windows mid-replace and lock windows, separating genuine `ENOENT` from transient I/O locks and corrupt bytes.
+- **Fail-safe state loading & automatic `.bak` self-healing (`src/state.mjs`, `src/scheduler.mjs`, `sidecars/ember/main.mjs`, `hooks/pre-invocation.mjs`, `bin/ember.mjs`)**:
+  - `loadState()` automatically recovers from `${file}.bak` whenever `state.json` is missing, transiently locked, or corrupted.
+  - All write paths (`tick()`, sidecar handlers, `PreInvocation` hook, CLI mutators) now load with `{ strict: true }`, throwing `StateReadError` instead of fabricating a blank `armed: false` `defaultState()` and overwriting the user's real state on disk.
+  - Sidecar `readStateSafe()` caches the last known-good state snapshot for read-only UI polls (`getUiState`, `refreshQuota`), reducing concurrent disk reads and preventing UI flicker during writes.
+
 ## [3.4.1] — 2026-12-15
 
 Root-cause fix for the floating capsule & popover vanishing off-screen when dragged near the bottom-right corner and clicked:

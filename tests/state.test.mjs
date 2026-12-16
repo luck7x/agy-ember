@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  arm, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
+  StateReadError, arm, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
   pruneState, recordInjection, saveState, setConfig, setLearner, updateConversation, wasInjected,
 } from '../src/state.mjs';
 
@@ -193,4 +193,52 @@ test('learners survive a save/load cycle', () => {
 
   const reloaded = loadState(file);
   assert.equal(learnerFor(reloaded, 'MODEL_PLACEHOLDER_CARBON').warmGapMs, 100000);
+});
+
+test('saveState maintains a verified .bak snapshot and loadState self-heals from .bak when state.json is corrupt or missing', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+
+  // First save writes the primary file cleanly.
+  const s1 = defaultState();
+  arm(s1);
+  setConfig(s1, { warmMinTokens: 100000, hotCompactMinTokens: 160000, minQuotaPercent: 4 });
+  setLearner(s1, 'MODEL_PLACEHOLDER_M532', { warmGapMs: 160000, coldGapMs: null, samples: 20 });
+  saveState(s1, file);
+
+  // Second save snapshots s1 to state.json.bak before replacing state.json.
+  const s2 = loadState(file);
+  getConversation(s2, 'cid-live');
+  saveState(s2, file);
+  assert.ok(fs.existsSync(`${file}.bak`), 'second save creates verified .bak snapshot');
+
+  // Corrupt primary state.json — both normal and strict loadState recover armed: true + config + learners from .bak.
+  fs.writeFileSync(file, '{ truncated');
+  const recoveredCorrupt = loadState(file, Date.now(), { strict: true });
+  assert.equal(isArmed(recoveredCorrupt), true);
+  assert.equal(recoveredCorrupt.config.minQuotaPercent, 4);
+  assert.equal(recoveredCorrupt.config.warmMinTokens, 100000);
+  assert.equal(learnerFor(recoveredCorrupt, 'MODEL_PLACEHOLDER_M532').samples, 20);
+
+  // Even if primary state.json vanishes transiently, .bak prevents resetting to unarmed defaults.
+  fs.rmSync(file, { force: true });
+  const recoveredMissing = loadState(file, Date.now(), { strict: true });
+  assert.equal(isArmed(recoveredMissing), true);
+  assert.equal(recoveredMissing.config.minQuotaPercent, 4);
+});
+
+test('strict loadState throws StateReadError on corrupt state without .bak instead of wiping to unarmed defaults', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{ broken json');
+
+  assert.throws(
+    () => loadState(file, Date.now(), { strict: true }),
+    (err) => err instanceof StateReadError && err.status === 'corrupt',
+  );
+
+  // A genuine first install (missing primary and missing .bak) still initializes defaults cleanly.
+  const fresh = loadState(path.join(dir, 'nonexistent.json'), Date.now(), { strict: true });
+  assert.equal(isArmed(fresh), false);
+  assert.equal(fresh.version, 8);
 });

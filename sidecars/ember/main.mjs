@@ -85,9 +85,30 @@ async function runOnce() {
   const ls = connect();
   write(`language server ${ls.describe?.() ?? ls.address}`);
 
-  const readState = () => stateModule.loadState();
-  const readConfig = () => mergeConfig(mergeConfig(DEFAULTS, readState().config), configFromEnv());
-  const persist = (state) => stateModule.saveState(state);
+  let lastGoodState = null;
+  const configOf = (state) => mergeConfig(mergeConfig(DEFAULTS, state?.config), configFromEnv());
+  const readState = () => {
+    const state = stateModule.loadState(undefined, Date.now(), { strict: true });
+    lastGoodState = state;
+    return state;
+  };
+  const readStateSafe = () => {
+    try {
+      return readState();
+    } catch (error) {
+      if (lastGoodState) {
+        write(`warn state read failed, reusing last good snapshot: ${error?.message ?? error}`);
+        return lastGoodState;
+      }
+      throw error;
+    }
+  };
+  const readConfig = () => configOf(readStateSafe());
+  const persist = (state) => {
+    stateModule.saveState(state);
+    lastGoodState = state;
+    return state;
+  };
   const log = (level, message, extra) => write(`${level} ${message}${extra ? ` ${safe(extra)}` : ''}`);
 
   // API actions and scheduler writes share one queue, so an awaited LS call cannot save a stale
@@ -102,7 +123,7 @@ async function runOnce() {
   let latestQuota = null;
   let sampledAt = 0;
   let sampling;
-  const currentQuota = (state = readState()) => {
+  const currentQuota = (state = readStateSafe()) => {
     latestQuota = quotaWithGroups(rawQuota, state);
     return latestQuota;
   };
@@ -113,8 +134,9 @@ async function runOnce() {
       sampledAt = Date.now();
       if (!quota) return;
       rawQuota = quota;
-      currentQuota();
-      if (quota.accountHash && quota.accountHash !== readState().accountHash) {
+      const snapshot = readStateSafe();
+      currentQuota(snapshot);
+      if (quota.accountHash && quota.accountHash !== snapshot.accountHash) {
         await serialize(() => {
           const state = readState();
           if (reconcileAccount({ state, quota, log })) persist(state);
@@ -165,13 +187,16 @@ async function runOnce() {
 
   const injector = new CapsuleInjector({
     log,
-    getUiState: () => uiStateModule.buildUiState({
-      state: readState(),
-      config: readConfig(),
-      quota: currentQuota(),
-      audit: auditModule.readAuditTail(undefined, 5),
-      now: Date.now(),
-    }),
+    getUiState: () => {
+      const state = readStateSafe();
+      return uiStateModule.buildUiState({
+        state,
+        config: configOf(state),
+        quota: currentQuota(state),
+        audit: auditModule.readAuditTail(undefined, 5),
+        now: Date.now(),
+      });
+    },
     onRequest: async (method, payload = {}) => {
       if (['view', 'action', 'config', 'quota-groups'].includes(method)) await refreshQuota();
       return serialize(() => handleRequest(method, payload));
@@ -216,7 +241,7 @@ async function runOnce() {
         } catch (error) {
           write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);
         }
-        stateModule.saveState(state);
+        persist(state);
         return { ok: true, cascadeId, panes: state.viewPanes?.length ?? 0 };
       }
       if (method === 'config') {
@@ -229,7 +254,7 @@ async function runOnce() {
         if (checked.patch.targetWarmMinutes !== undefined) {
           apiModule.syncDefaultWarmWindows(state, mergeConfig(mergeConfig(DEFAULTS, state.config), configFromEnv()), Date.now());
         }
-        stateModule.saveState(state);
+        persist(state);
         return { ok: true, applied: checked.patch };
       }
       if (method === 'action') return act(payload.action, payload);

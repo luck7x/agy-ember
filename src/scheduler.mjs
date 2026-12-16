@@ -737,7 +737,7 @@ export async function tick({
   // that is already running, and `ember off` disarms it, without a restart.
   if (reload) {
     try {
-      const fresh = loadState(undefined, tickNow);
+      const fresh = loadState(undefined, tickNow, { strict: true });
       for (const key of Object.keys(state)) delete state[key];
       Object.assign(state, fresh);
     } catch (error) {

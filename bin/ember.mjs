@@ -147,7 +147,7 @@ function cmdStatus(flags) {
 }
 
 async function cmdWarm(minutesArg, flags) {
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: true });
   const config = loadConfig(state);
   const minutes = minutesArg === undefined ? config.targetWarmMinutes : parseMinutes(minutesArg);
   if (minutes === null) {
@@ -180,7 +180,7 @@ async function cmdWarm(minutesArg, flags) {
 }
 
 async function cmdHibernate(flags) {
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: true });
   const config = loadConfig(state);
   const cascadeId = flags.conversation ?? state.activeCascadeId;
   if (!cascadeId) {
@@ -265,7 +265,7 @@ async function cmdDaemon(flags) {
 }
 
 function cmdToggle(enabled) {
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: true });
   setConfig(state, { enabled });
   if (enabled) arm(state, Date.now());
   else disarm(state);
@@ -275,7 +275,7 @@ function cmdToggle(enabled) {
 }
 
 function cmdConfig(args) {
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: args.length > 0 });
   if (!args.length) {
     process.stdout.write(`${JSON.stringify(loadConfig(state), null, 2)}\n`);
     return 0;
@@ -296,7 +296,7 @@ function cmdConfig(args) {
 }
 
 function cmdClearTrip() {
-  const state = loadState();
+  const state = loadState(undefined, Date.now(), { strict: true });
   let cleared = 0;
   for (const record of listConversations(state)) {
     const wasTripped = record.state === 'TRIPPED';
