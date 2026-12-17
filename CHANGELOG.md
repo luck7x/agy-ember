@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.5.2] — 2026-12-17
+
+Root-cause fix for capsule always starting minimized after Antigravity restarts and click/drag interaction resilience:
+
+- **Cross-restart capsule UI persistence (`src/state.mjs`, `src/ui-state.mjs`, `src/api.mjs`, `sidecars/ember/main.mjs`, `assets/capsule.js`)**:
+  - Antigravity binds its webview to a new ephemeral localhost port on every restart (`http://127.0.0.1:<port>`), wiping origin-scoped `localStorage` and resetting `open`, `pos`, and `view` back to collapsed defaults.
+  - Added `state.ui` (`{ open, pos, view }`) persisted atomically in `state.json` via the new `ui` bridge action, with seamless cross-window/cross-restart hydration (`syncRemoteUi`).
+- **Threshold-gated drag & window-level pointer completion (`assets/capsule.js`)**:
+  - Deferred `setPointerCapture` until movement actually crosses `8 px` so plain clicks never invoke pointer capture or get swallowed by capture-loss quirks.
+  - Attached active-gesture `pointermove`/`pointerup`/`pointercancel` listeners at window capture phase (cleaned up on release/cancel/`dispose()`), so edge clicks with slight release drift still expand cleanly alongside native `click`.
+
 ## [3.5.1] — 2026-12-17
 
 Reliability hardening for capsule click-to-expand interaction (`assets/capsule.js`):

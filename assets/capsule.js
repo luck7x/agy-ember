@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.5.1';
+  const VERSION = '3.5.2';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -581,6 +581,9 @@
     open: false,
     min: false,
     view: 'main',
+    localUiTouched: null,
+    pendingUi: null,
+    lastRemoteUi: null,
 
     boot(initial) {
       try {
@@ -780,6 +783,9 @@
         presets: shadow.querySelectorAll('[data-preset]'),
       };
 
+      this.localUiTouched = { open: false, pos: false, view: false };
+      this.pendingUi = {};
+      this.lastRemoteUi = null;
       this.min = read(LS.min, false) === true;
       this.open = read(LS.open, false) === true;
       this.view = read(LS.view, 'main') === 'settings' ? 'settings' : 'main';
@@ -872,7 +878,6 @@
 
     wire() {
       const { cap, panel, shadow } = this.refs;
-      let drag = null;
 
       this.onResize = () => {
         try {
@@ -892,11 +897,86 @@
         } catch { /* ignore */ }
       }
 
+      const DRAG_THRESHOLD_PX = 8;
       let suppressClickUntil = 0;
+      let activeDrag = null;
+
+      const detachDragWindow = () => {
+        try { globalThis.removeEventListener('pointermove', onMove, true); } catch { /* ignore */ }
+        try { globalThis.removeEventListener('pointerup', onUp, true); } catch { /* ignore */ }
+        try { globalThis.removeEventListener('pointercancel', onCancel, true); } catch { /* ignore */ }
+      };
+
+      const finishGesture = (cancelled) => {
+        if (!activeDrag) return;
+        const current = activeDrag;
+        activeDrag = null;
+        detachDragWindow();
+        if (current.captured) {
+          try { cap.releasePointerCapture?.(current.pointerId); } catch { /* ignore */ }
+        }
+        if (cancelled) return;
+        if (!current.moved) {
+          // Even if the pointer drifted 1-8 px off the pill edge before release (where native
+          // `click` won't fire), complete the toggle here and deduplicate the native click.
+          suppressClickUntil = Date.now() + 400;
+          this.toggle();
+          return;
+        }
+        suppressClickUntil = Date.now() + 400;
+        const rect = this.host.getBoundingClientRect();
+        const norm = normalizeAnchor(
+          { left: rect.left, top: rect.top },
+          { width: rect.width || 120, height: rect.height || 32 },
+          { width: globalThis.innerWidth, height: globalThis.innerHeight },
+        );
+        if (norm) {
+          this.pos = norm.anchor;
+          this.applyAnchor(norm.anchor);
+          write(LS.pos, norm.anchor);
+          this.saveUi({ pos: norm.anchor });
+        }
+        if (this.open) this.layoutPanel();
+      };
+
+      const onMove = (event) => {
+        if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
+        const dx = event.clientX - activeDrag.startX;
+        const dy = event.clientY - activeDrag.startY;
+        if (!activeDrag.moved) {
+          if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+          activeDrag.moved = true;
+          // Capture only after crossing the drag threshold so plain clicks never invoke pointer capture.
+          try {
+            cap.setPointerCapture?.(activeDrag.pointerId);
+            activeDrag.captured = true;
+          } catch { /* ignore */ }
+        }
+        const vw = Math.max(1, globalThis.innerWidth || 1280);
+        const vh = Math.max(1, globalThis.innerHeight || 720);
+        const left = Math.round(clamp(activeDrag.left + dx, VIEW_MARGIN, Math.max(VIEW_MARGIN, vw - activeDrag.width - VIEW_MARGIN)));
+        const top = Math.round(clamp(activeDrag.top + dy, VIEW_MARGIN, Math.max(VIEW_MARGIN, vh - activeDrag.height - VIEW_MARGIN)));
+        this.host.style.left = `${left}px`;
+        this.host.style.top = `${top}px`;
+        this.host.style.right = 'auto';
+        this.host.style.bottom = 'auto';
+        if (this.open) this.layoutPanel();
+      };
+
+      const onUp = (event) => {
+        if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
+        finishGesture(false);
+      };
+
+      const onCancel = (event) => {
+        if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
+        finishGesture(true);
+      };
+
       const onDown = (event) => {
         if (event.button !== undefined && event.button !== 0) return;
         const rect = this.host.getBoundingClientRect();
-        drag = {
+        activeDrag = {
           pointerId: event.pointerId,
           startX: event.clientX,
           startY: event.clientY,
@@ -905,53 +985,15 @@
           width: rect.width || 120,
           height: rect.height || 32,
           moved: false,
+          captured: false,
         };
-        try { cap.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
-      };
-      const onMove = (event) => {
-        if (!drag) return;
-        const dx = event.clientX - drag.startX;
-        const dy = event.clientY - drag.startY;
-        if (Math.hypot(dx, dy) > 6) drag.moved = true;
-        if (!drag.moved) return;
-        const vw = Math.max(1, globalThis.innerWidth || 1280);
-        const vh = Math.max(1, globalThis.innerHeight || 720);
-        const left = Math.round(clamp(drag.left + dx, VIEW_MARGIN, Math.max(VIEW_MARGIN, vw - drag.width - VIEW_MARGIN)));
-        const top = Math.round(clamp(drag.top + dy, VIEW_MARGIN, Math.max(VIEW_MARGIN, vh - drag.height - VIEW_MARGIN)));
-        this.host.style.left = `${left}px`;
-        this.host.style.top = `${top}px`;
-        this.host.style.right = 'auto';
-        this.host.style.bottom = 'auto';
-        if (this.open) this.layoutPanel();
-      };
-      const onUp = (event) => {
-        if (!drag) return;
-        const moved = drag.moved;
-        drag = null;
-        try { cap.releasePointerCapture?.(event.pointerId); } catch { /* ignore */ }
-        suppressClickUntil = Date.now() + 400;
-        if (moved) {
-          const rect = this.host.getBoundingClientRect();
-          const norm = normalizeAnchor(
-            { left: rect.left, top: rect.top },
-            { width: rect.width || 120, height: rect.height || 32 },
-            { width: globalThis.innerWidth, height: globalThis.innerHeight },
-          );
-          if (norm) {
-            this.pos = norm.anchor;
-            this.applyAnchor(norm.anchor);
-            write(LS.pos, norm.anchor);
-          }
-          if (this.open) this.layoutPanel();
-          return;
-        }
-        this.toggle();
+        try { globalThis.addEventListener('pointermove', onMove, true); } catch { /* ignore */ }
+        try { globalThis.addEventListener('pointerup', onUp, true); } catch { /* ignore */ }
+        try { globalThis.addEventListener('pointercancel', onCancel, true); } catch { /* ignore */ }
       };
 
+      this.detachDragWindow = detachDragWindow;
       cap.addEventListener('pointerdown', onDown);
-      cap.addEventListener('pointermove', onMove);
-      cap.addEventListener('pointerup', onUp);
-      cap.addEventListener('pointercancel', () => { drag = null; });
       // Native click fallback: if Electron/OS/touch/pen drops pointerup or fires pointercancel,
       // a standard click still expands or collapses the card reliably (deduplicated against onUp).
       cap.addEventListener('click', (event) => {
@@ -1048,19 +1090,75 @@
 
     toggle() { this.setOpen(!this.open); },
 
-    setOpen(open) {
+    saveUi(patch) {
+      if (!patch || typeof patch !== 'object') return;
+      this.localUiTouched = this.localUiTouched ?? {};
+      this.pendingUi = this.pendingUi ?? {};
+      for (const [key, value] of Object.entries(patch)) {
+        this.localUiTouched[key] = true;
+        this.pendingUi[key] = value;
+      }
+      bridge('ui', patch);
+    },
+
+    syncRemoteUi(remote) {
+      if (!remote || typeof remote !== 'object') return;
+      const next = {
+        open: remote.open === true,
+        pos: remote.pos ?? null,
+        view: remote.view === 'settings' ? 'settings' : 'main',
+      };
+      const prev = this.lastRemoteUi;
+      const pending = this.pendingUi ?? {};
+      const touched = this.localUiTouched ?? {};
+
+      for (const key of ['open', 'pos', 'view']) {
+        if (Object.prototype.hasOwnProperty.call(pending, key)) {
+          if (JSON.stringify(next[key]) === JSON.stringify(pending[key])) delete pending[key];
+          continue;
+        }
+        const changedRemotely = prev !== null && JSON.stringify(next[key]) !== JSON.stringify(prev[key]);
+        const initialHydrate = prev === null && !touched[key];
+        if (!initialHydrate && !changedRemotely) continue;
+
+        if (key === 'open') {
+          const hasLocalOpen = initialHydrate && read(LS.open, null) !== null;
+          if ((!hasLocalOpen || next.open === true) && this.open !== next.open) {
+            this.setOpen(next.open, { sync: false });
+          }
+        } else if (key === 'pos') {
+          if (next.pos && JSON.stringify(this.pos) !== JSON.stringify(next.pos)) {
+            this.pos = next.pos;
+            write(LS.pos, next.pos);
+            this.clampHost();
+            if (this.open) this.layoutPanel();
+          }
+        } else if (key === 'view') {
+          const hasLocalView = initialHydrate && read(LS.view, null) !== null;
+          if ((!hasLocalView || next.view !== 'main') && this.view !== next.view) {
+            this.setView(next.view, { sync: false });
+          }
+        }
+      }
+      this.lastRemoteUi = next;
+    },
+
+    setOpen(open, { sync = true } = {}) {
       this.open = Boolean(open);
       write(LS.open, this.open);
+      if (sync) this.saveUi({ open: this.open });
       if (this.refs?.panel) this.refs.panel.hidden = !this.open;
       if (this.open) {
         this.clampHost();
         this.layoutPanel();
+        this.scheduleLayout();
       }
     },
 
-    setView(view) {
+    setView(view, { sync = true } = {}) {
       this.view = view === 'settings' ? 'settings' : 'main';
       write(LS.view, this.view);
+      if (sync) this.saveUi({ view: this.view });
       this.renderView();
       this.paint();
     },
@@ -1081,6 +1179,7 @@
         if (!message || typeof message !== 'object') return;
         if (message.type === 'state' && message.state) {
           this.state = message.state;
+          this.syncRemoteUi(message.state.ui);
           this.host.dataset.theme = detectTheme();
           this.paint();
           return;
@@ -1290,6 +1389,7 @@
       try { clearInterval(this.ticker); } catch { /* ignore */ }
       try { clearInterval(this.locWatch); } catch { /* ignore */ }
       try { if (this.onResize) globalThis.removeEventListener('resize', this.onResize); } catch { /* ignore */ }
+      try { this.detachDragWindow?.(); } catch { /* ignore */ }
       try { this.resizeObserver?.disconnect(); } catch { /* ignore */ }
       try {
         if (this.layoutRaf) {

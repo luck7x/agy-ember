@@ -257,6 +257,7 @@ async function runOnce() {
         persist(state);
         return { ok: true, applied: checked.patch };
       }
+      if (method === 'ui') return act('ui', payload);
       if (method === 'action') return act(payload.action, payload);
       if (method === 'template') return act('template', payload);
       if (method === 'quota-groups') {

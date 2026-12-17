@@ -23,6 +23,35 @@ function parseTime(value) {
 
 export const EMPTY_LEARNER = { warmGapMs: null, coldGapMs: null, samples: 0, label: null, history: [] };
 
+export function normalizeCapsulePos(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if ((raw.h === 'left' || raw.h === 'right') && Number.isFinite(raw.x)
+    && (raw.v === 'top' || raw.v === 'bottom') && Number.isFinite(raw.y)) {
+    return { h: raw.h, x: Math.max(0, Math.round(raw.x)), v: raw.v, y: Math.max(0, Math.round(raw.y)) };
+  }
+  if (Number.isFinite(raw.left) && Number.isFinite(raw.top)) {
+    return { left: Math.round(raw.left), top: Math.round(raw.top) };
+  }
+  return null;
+}
+
+export function normalizeCapsuleUi(raw) {
+  return {
+    open: raw?.open === true,
+    pos: normalizeCapsulePos(raw?.pos),
+    view: raw?.view === 'settings' ? 'settings' : 'main',
+  };
+}
+
+export function setCapsuleUi(state, patch = {}) {
+  const current = normalizeCapsuleUi(state.ui);
+  if (patch.open !== undefined) current.open = Boolean(patch.open);
+  if (patch.pos !== undefined) current.pos = patch.pos === null ? null : normalizeCapsulePos(patch.pos) ?? current.pos;
+  if (patch.view !== undefined) current.view = patch.view === 'settings' ? 'settings' : 'main';
+  state.ui = current;
+  return current;
+}
+
 export function defaultState(now = Date.now()) {
   return {
     version: STATE_VERSION,
@@ -36,6 +65,7 @@ export function defaultState(now = Date.now()) {
     accountHash: null,
     quotaGroups: null,
     viewCascadeId: null,
+    ui: normalizeCapsuleUi(null),
     config: normalizeConfig(DEFAULTS),
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
     learners: {},
@@ -51,6 +81,7 @@ export function normalizeState(raw, now = Date.now()) {
     ...base,
     ...raw,
     version: STATE_VERSION,
+    ui: normalizeCapsuleUi(raw.ui),
     config: mergeConfig(base.config, raw.config ?? {}),
     learners: { ...(raw.learners ?? {}) },
     conversations: { ...(raw.conversations ?? {}) },

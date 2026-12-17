@@ -12,7 +12,7 @@
 
 import { mergeConfig } from './config.mjs';
 import { formatQuota, sanitizeQuotaGroups } from './quota.mjs';
-import { arm, disarm, getConversation, listConversations, saveState, setConfig } from './state.mjs';
+import { arm, disarm, getConversation, listConversations, saveState, setCapsuleUi, setConfig } from './state.mjs';
 import { effectiveWarmMinutes } from './ttl.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
@@ -36,7 +36,7 @@ export const WRITABLE_CONFIG = new Set([
 
 export const ACTIONS = new Set([
   'arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation',
-  'view', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'set-warm-minutes',
+  'view', 'ui', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'set-warm-minutes',
   'template', 'compact-now', 'quota-groups',
 ]);
 
@@ -310,6 +310,12 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         state.viewCascadeId = target;
         persist(state);
         return { ok: true, cascadeId: target };
+      }
+
+      case 'ui': {
+        const ui = setCapsuleUi(state, payload);
+        persist(state);
+        return { ok: true, ui };
       }
 
       case 'view': {

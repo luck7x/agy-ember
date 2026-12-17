@@ -13,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.5\.1'/);
+  assert.match(asset, /const VERSION = '3\.5\.2'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -156,7 +156,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.5.1');
+  assert.equal(capsuleVersion(), '3.5.2');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
@@ -188,10 +188,13 @@ test('popover panel is decoupled from host layout and does not create a fixed co
   assert.match(asset, /contain:\s*style;/);
   assert.equal(/contain:\s*layout\s+style/.test(asset), false, 'contain: layout would trap position: fixed panel inside host');
   assert.match(asset, /\.panel\s*\{[\s\S]*?position:\s*fixed;/);
-  assert.match(asset, /if \(!drag\.moved\) return;/, 'click micro-jitter must not switch anchor mode');
-  assert.match(asset, /try \{ cap\.releasePointerCapture\?\.\(event\.pointerId\); \} catch/, 'pointer capture failure must never block toggle');
+  assert.match(asset, /if \(!current\.moved\)/, 'click micro-jitter must not switch anchor mode');
+  assert.match(asset, /try \{ cap\.releasePointerCapture\?\.\(current\.pointerId\); \} catch/, 'pointer capture failure must never block toggle');
+  assert.match(asset, /globalThis\.addEventListener\('pointerup', onUp, true\)/, 'window-level pointerup tracks clicks even if cursor drifts off pill edge');
   assert.match(asset, /cap\.addEventListener\('click'/, 'native click fallback ensures expand works even if pointerup is dropped');
   assert.match(asset, /removeEventListener\('resize', this\.onResize\)/, 'dispose must remove resize listener');
+  assert.match(asset, /this\.detachDragWindow\?\.\(\)/, 'dispose must remove window drag listeners');
+  assert.match(asset, /syncRemoteUi/, 'capsule UI state syncs across ephemeral localhost ports via sidecar state');
 });
 
 test('normalizeAnchor migrates legacy bottom-right off-screen coordinates strictly inside the viewport', () => {
@@ -247,4 +250,52 @@ test('solvePopoverLayout caps maxHeight on short viewports so the panel never ov
   assert.ok(out.maxHeight <= 294, `maxHeight capped to spaceAbove (got ${out.maxHeight})`);
   assert.ok(out.top >= 8);
   assert.ok(out.top + out.maxHeight <= pill.top - 8);
+});
+
+test('capsule hydrates open/pos/view from sidecar state.ui when localStorage is empty (port restart)', () => {
+  const sent = [];
+  const storage = new Map();
+  const sandbox = {
+    globalThis: null,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    [BINDING_NAME]: (payload) => sent.push(JSON.parse(payload)),
+    document: {
+      getElementById: () => null,
+      createElement: () => { throw new Error('headless mount skipped'); },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(asset, sandbox);
+  const cap = sandbox.__emberCapsule;
+  cap.localUiTouched = { open: false, pos: false, view: false };
+  cap.pendingUi = {};
+  cap.lastRemoteUi = null;
+  cap.refs = { panel: { hidden: true, style: {} } };
+  cap.clampHost = () => {};
+  cap.layoutPanel = () => {};
+  cap.scheduleLayout = () => {};
+  cap.renderView = () => {};
+  cap.paint = () => {};
+
+  cap.syncRemoteUi({ open: true, pos: { h: 'right', x: 24, v: 'bottom', y: 80 }, view: 'settings' });
+  assert.equal(cap.open, true);
+  assert.equal(cap.refs.panel.hidden, false);
+  assert.equal(cap.view, 'settings');
+  assert.deepEqual({ ...cap.pos }, { h: 'right', x: 24, v: 'bottom', y: 80 });
+  assert.equal(sent.length, 0, 'remote hydration must not echo back a bridge write');
+
+  // Local toggle writes back through the ui bridge.
+  cap.setOpen(false);
+  assert.equal(cap.open, false);
+  assert.equal(cap.refs.panel.hidden, true);
+  assert.equal(sent.at(-1).method, 'ui');
+  assert.deepEqual(sent.at(-1).payload, { open: false });
 });

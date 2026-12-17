@@ -581,6 +581,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     status,
     statusText: STATUS_TEXT[status] ?? '待命中',
     viewCascadeId: viewId,
+    ui: {
+      open: state.ui?.open === true,
+      pos: state.ui?.pos ?? null,
+      view: state.ui?.view === 'settings' ? 'settings' : 'main',
+    },
     view,
     panes: panesOf(state, viewId, now),
     capsule,

@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import {
   StateReadError, arm, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
-  pruneState, recordInjection, saveState, setConfig, setLearner, updateConversation, wasInjected,
+  pruneState, recordInjection, saveState, setCapsuleUi, setConfig, setLearner, updateConversation, wasInjected,
 } from '../src/state.mjs';
 
 function tmpDir() {
@@ -241,4 +241,27 @@ test('strict loadState throws StateReadError on corrupt state without .bak inste
   const fresh = loadState(path.join(dir, 'nonexistent.json'), Date.now(), { strict: true });
   assert.equal(isArmed(fresh), false);
   assert.equal(fresh.version, 9);
+});
+
+test('setCapsuleUi normalizes and persists open/pos/view across state reloads', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  const state = defaultState();
+  setCapsuleUi(state, { open: true, pos: { h: 'right', x: 18, v: 'bottom', y: 96 }, view: 'settings' });
+  saveState(state, file);
+
+  const reloaded = loadState(file);
+  assert.deepEqual(reloaded.ui, {
+    open: true,
+    pos: { h: 'right', x: 18, v: 'bottom', y: 96 },
+    view: 'settings',
+  });
+
+  // Invalid pos values are rejected cleanly without throwing or wiping existing position.
+  setCapsuleUi(reloaded, { pos: { foo: 'bar' }, view: 'bogus', open: false });
+  assert.deepEqual(reloaded.ui, {
+    open: false,
+    pos: { h: 'right', x: 18, v: 'bottom', y: 96 },
+    view: 'main',
+  });
 });
