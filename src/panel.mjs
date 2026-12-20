@@ -47,6 +47,10 @@ const STYLE = `
   .card-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .notice { font-size: 10.5px; color: var(--accent); margin-top: 3px; }
   .notice[hidden] { display: none; }
+  .upd { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 10px; margin-bottom: 8px;
+    background: rgba(74,222,128,.1); border: 1px solid rgba(74,222,128,.35); font-size: 10.5px; }
+  .upd[hidden] { display: none; }
+  .upd-msg { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 9px 0 8px; }
   .metric { border: 1px solid var(--line); border-radius: 10px; padding: 7px 8px; background: rgba(255,255,255,.035); overflow: hidden; }
@@ -155,6 +159,38 @@ const SCRIPT = `
     const v = s.view || {};
     $('#arm').textContent = s.armed ? '保活开启' : '保活已关';
     $('#arm').classList.toggle('on', Boolean(s.armed));
+    const upd = s.update || {};
+    const updBox = $('#upd');
+    if (updBox) {
+      const showUpd = Boolean(upd.hasUpdate && upd.latestVersion);
+      updBox.hidden = !showUpd;
+      if (showUpd) {
+        $('#upd-msg').textContent = '发现新版本 v' + upd.latestVersion;
+        $('#upd-msg').title = upd.notes
+          ? ('当前 v' + (upd.currentVersion || '') + ' -> v' + upd.latestVersion + '\n' + upd.notes)
+          : ('当前 v' + (upd.currentVersion || '') + ' -> v' + upd.latestVersion);
+      }
+      $('#upd-go').disabled = upd.status === 'updating';
+      $('#upd-go').textContent = upd.status === 'updating' ? '更新中…' : '立即更新';
+    }
+    const updCheck = $('#upd-check');
+    if (updCheck) {
+      updCheck.disabled = false;
+      updCheck.textContent = upd.hasUpdate ? '立即更新' : '检查更新';
+      updCheck.dataset.updAction = upd.hasUpdate ? 'apply-update' : 'check-update';
+    }
+    const verEl = $('#ver');
+    if (verEl) {
+      const cur = upd.currentVersion || s.pluginVersion || '3.6.0';
+      const suffix = upd.hasUpdate
+        ? (' · 有新版 v' + upd.latestVersion)
+        : upd.status === 'error' && upd.error
+          ? ' · 检查失败'
+          : upd.checkedAt
+            ? ' · 已是最新'
+            : '';
+      verEl.textContent = '版本 v' + cur + suffix;
+    }
 
     $('#title').textContent = v.title || '暂无会话';
     $('#sub').textContent = v.modelText || '未接入任何对话';
@@ -337,6 +373,33 @@ const SCRIPT = `
       catch (e) { $('#note').textContent = String(e.message || e); }
       return;
     }
+    if (event.target.closest('#upd-go') || event.target.closest('#upd-check')) {
+      const btn = event.target.closest('#upd-go') || event.target.closest('#upd-check');
+      const action = btn.id === 'upd-go' ? 'apply-update' : (btn.dataset.updAction || 'check-update');
+      btn.disabled = true;
+      btn.textContent = action === 'apply-update' ? '更新中…' : '检查中…';
+      try {
+        const res = await call('/api/action', { action });
+        paint(res.state);
+        if (action === 'apply-update' && res.result && res.result.updated) {
+          $('#note').textContent = '已更新至 v' + res.result.version + '，正在重启服务…';
+        } else if (action === 'check-update') {
+          $('#note').textContent = (res.state && res.state.update && res.state.update.hasUpdate)
+            ? ('发现新版本 v' + res.state.update.latestVersion)
+            : '当前已是最新版本';
+        }
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = action === 'apply-update' ? '立即更新' : '检查更新';
+        $('#note').textContent = String(e.message || e);
+      }
+      return;
+    }
+    if (event.target.closest('#upd-no')) {
+      try { paint((await call('/api/action', { action: 'dismiss-update', version: state && state.update ? state.update.latestVersion : null })).state); }
+      catch (e) { $('#note').textContent = String(e.message || e); }
+      return;
+    }
     const stop = event.target.closest('[data-stop]');
     if (stop) {
       try { paint((await call('/api/action', { action: 'pause-conversation', cascadeId: stop.dataset.stop })).state); }
@@ -432,6 +495,11 @@ export function renderPanelHtml() {
   </div>
 
   <div data-view="main">
+    <div class="upd" id="upd" hidden>
+      <span class="upd-msg" id="upd-msg">发现新版本</span>
+      <button class="pillbtn on" id="upd-go">立即更新</button>
+      <button class="icon" id="upd-no" title="忽略此版本" aria-label="忽略此版本">×</button>
+    </div>
     <div class="panes" id="panes" hidden></div>
     <div class="card">
       <div class="card-title" id="title">暂无会话</div>
@@ -524,6 +592,7 @@ export function renderPanelHtml() {
         <div class="line"><span class="lbl">单次最大扣费比</span><span class="ctl"><input type="number" min="0" max="100" step="0.1" data-cfg="costPerPingThreshold"><span class="unit">%</span></span></div>
         <div class="line"><span class="lbl">最低缓存命中率</span><span class="ctl"><input type="number" min="0" max="100" step="1" data-cfg="hitRateThreshold"><span class="unit">%</span></span></div>
         <div class="line"><span class="lbl">显示窗口悬浮胶囊</span><span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span></div>
+        <div class="line"><span class="lbl">自动检查更新</span><span class="ctl"><input type="checkbox" class="sw" data-cfg="autoUpdateCheck" aria-label="自动检查更新"></span></div>
       </details>
     </section>
 
@@ -531,6 +600,10 @@ export function renderPanelHtml() {
       <h5>最近续命 / 压缩记录</h5>
       <div class="audit" id="audit"></div>
     </section>
+    <div class="line" style="margin-top:8px;margin-bottom:2px">
+      <span class="lbl" id="ver">版本 v3.6.0</span>
+      <span class="ctl"><button class="pillbtn" id="upd-check">检查更新</button></span>
+    </div>
     <div class="note" id="note"></div>
   </div>
 

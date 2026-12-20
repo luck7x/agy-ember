@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.0] — 2026-12-20
+
+Added built-in GitHub update notifications, one-click / CLI self-update, and reorganized bilingual docs:
+
+- **GitHub Update Checker & Dual-Mode Self-Updater (`src/update.mjs`, `bin/ember.mjs`, `sidecars/ember/main.mjs`)**:
+  - Added `autoUpdateCheck` (default `true`, configurable via UI or `ember config`) to check public `luck7x/agy-ember` Releases / Tags / `plugin.json` every 6 hours with zero conversation, machine, or quota data sent.
+  - Added `ember update [--check] [--force]` CLI command and sidecar actions (`check-update`, `apply-update`, `dismiss-update`), supporting both clean `git pull --ff-only` checkouts and standalone `.tar.gz` archive updates in pure Node (`node:zlib` + POSIX ustar parser).
+- **Live UI Update Prompt (`src/ui-state.mjs`, `assets/capsule.js`, `src/panel.mjs`)**:
+  - Surfaced `可更新` pill badge, dismissible main-view update banner (`立即更新` / `×`), and Settings version status + `检查更新` button across both the floating capsule and native Aux Pane.
+- **Documentation Archive Overhaul (`README.md`, `README.zh-CN.md`, `docs/SAFETY.md`)**:
+  - Rewrote both READMEs with clean repository indexing, current v3.6 architecture details, CLI/config reference tables, and updated privacy scope.
+
 ## [3.5.3] — 2026-12-20
 
 Root-cause fix for Google Workspace / Gemini Teams accounts (`ws-gemini-teams-standard-tier`) falsely reading `1%` quota and tripping `budget_floor`:

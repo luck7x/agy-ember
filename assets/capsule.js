@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.5.3';
+  const VERSION = '3.6.0';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -118,6 +118,11 @@
     .notice { font-size: 10.5px; color: #ffd79a; margin-top: 3px; }
     :host([data-theme="light"]) .notice { color: #8a5312; }
     .notice[hidden] { display: none; }
+    .upd { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 10px; margin-bottom: 8px;
+      background: rgba(74,222,128,.1); border: 1px solid rgba(74,222,128,.35); font-size: 10.5px; }
+    :host([data-theme="light"]) .upd { background: rgba(28,107,58,.08); border-color: rgba(28,107,58,.28); }
+    .upd[hidden] { display: none; }
+    .upd-msg { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 9px 0 8px; }
     .metric { border: 1px solid rgba(255,255,255,.07); border-radius: 10px; padding: 7px 8px; background: rgba(255,255,255,.04); overflow: hidden; }
@@ -781,6 +786,11 @@
         poolHint: shadow.querySelector('[data-f="pool-hint"]'),
         panes: shadow.querySelector('[data-f="panes"]'),
         arm: shadow.querySelector('[data-f="arm"]'),
+        upd: shadow.querySelector('[data-f="upd"]'),
+        updMsg: shadow.querySelector('[data-f="upd-msg"]'),
+        updGo: shadow.querySelector('[data-f="upd-go"]'),
+        updCheck: shadow.querySelector('[data-f="upd-check"]'),
+        ver: shadow.querySelector('[data-f="ver"]'),
         audit: shadow.querySelector('[data-f="audit"]'),
         inputs: shadow.querySelectorAll('[data-cfg]'),
         presets: shadow.querySelectorAll('[data-preset]'),
@@ -1020,6 +1030,21 @@
           this.request(this.state?.armed ? 'off' : 'arm', {});
           return;
         }
+        if (target?.closest?.('[data-f="upd-go"]')) {
+          if (this.refs.updGo) { this.refs.updGo.disabled = true; this.refs.updGo.textContent = '更新中…'; }
+          this.request('apply-update', {});
+          return;
+        }
+        if (target?.closest?.('[data-f="upd-no"]')) {
+          this.request('dismiss-update', { version: this.state?.update?.latestVersion ?? null });
+          return;
+        }
+        if (target?.closest?.('[data-f="upd-check"]')) {
+          if (this.refs.updCheck) { this.refs.updCheck.disabled = true; this.refs.updCheck.textContent = '检查中…'; }
+          this.flash('正在检查 GitHub 最新版本…');
+          this.request('check-update', {});
+          return;
+        }
 
         const stop = target?.closest?.('[data-stop]');
         if (stop) {
@@ -1219,6 +1244,38 @@
       if (r.arm) {
         r.arm.textContent = s.armed ? '保活开启' : '保活已关';
         r.arm.classList.toggle('on', Boolean(s.armed));
+      }
+      const upd = s.update;
+      if (r.upd) {
+        const showUpd = Boolean(upd?.hasUpdate && upd?.latestVersion);
+        r.upd.hidden = !showUpd;
+        if (showUpd && r.updMsg) {
+          r.updMsg.textContent = `发现新版本 v${upd.latestVersion}`;
+          r.updMsg.title = upd.notes
+            ? `当前 v${upd.currentVersion ?? VERSION} → v${upd.latestVersion}\n${upd.notes}`
+            : `当前 v${upd.currentVersion ?? VERSION} → v${upd.latestVersion}`;
+        }
+        if (r.updGo) {
+          r.updGo.disabled = upd?.status === 'updating';
+          r.updGo.textContent = upd?.status === 'updating' ? '更新中…' : '立即更新';
+        }
+      }
+      if (r.updCheck) {
+        r.updCheck.disabled = false;
+        r.updCheck.textContent = upd?.hasUpdate ? '立即更新' : '检查更新';
+        r.updCheck.setAttribute('data-f', upd?.hasUpdate ? 'upd-go' : 'upd-check');
+      }
+      if (r.ver) {
+        const cur = upd?.currentVersion ?? s.pluginVersion ?? VERSION;
+        const suffix = upd?.hasUpdate
+          ? ` · 有新版 v${upd.latestVersion}`
+          : upd?.status === 'error' && upd?.error
+            ? ` · 检查失败`
+            : upd?.checkedAt
+              ? ' · 已是最新'
+              : '';
+        r.ver.textContent = `版本 v${cur}${suffix}`;
+        if (upd?.error) r.ver.title = upd.error;
       }
 
       const v = s.view;
@@ -1422,6 +1479,11 @@
       </div>
 
       <div data-view="main">
+        <div class="upd" data-f="upd" hidden>
+          <span class="upd-msg" data-f="upd-msg">发现新版本</span>
+          <button class="pillbtn on" data-f="upd-go">立即更新</button>
+          <button class="icon" data-f="upd-no" title="忽略此版本" aria-label="忽略此版本">×</button>
+        </div>
         <div class="panes" data-f="panes" hidden></div>
         <div class="card">
           <div class="card-title" data-f="title">暂无会话</div>
@@ -1541,12 +1603,20 @@
               <span class="lbl">显示窗口悬浮胶囊</span>
               <span class="ctl"><input type="checkbox" class="sw" data-cfg="showCapsule" aria-label="显示窗口悬浮胶囊"></span>
             </div>
+            <div class="line">
+              <span class="lbl">自动检查更新</span>
+              <span class="ctl"><input type="checkbox" class="sw" data-cfg="autoUpdateCheck" aria-label="自动检查更新"></span>
+            </div>
           </details>
         </div>
 
         <div class="sec">
           <h5>最近续命 / 压缩记录</h5>
           <div class="audit" data-f="audit"></div>
+        </div>
+        <div class="line" style="margin-top:8px;margin-bottom:2px">
+          <span class="lbl" data-f="ver">版本 v3.6.0</span>
+          <span class="ctl"><button class="pillbtn" data-f="upd-check">检查更新</button></span>
         </div>
         <div class="note" data-f="note"></div>
       </div>

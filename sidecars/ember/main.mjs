@@ -59,7 +59,7 @@ async function runOnce() {
     stateModule,
     { runDaemon, tick, runCompact, writeHandoff, attachConversation, isUnattached, refreshConversation, readQuota, reconcileAccount, quotaWithGroups },
     { mergeConfig, DEFAULTS, configFromEnv },
-    { lockPath },
+    { installedPluginRoot, lockPath },
     apiModule,
     uiModule,
     { CapsuleInjector },
@@ -67,6 +67,8 @@ async function runOnce() {
     auditModule,
     panelModule,
     { listSummaries, isRunning },
+    { pluginVersion },
+    updateModule,
   ] = await Promise.all([
     src('ls.mjs'),
     src('state.mjs'),
@@ -80,6 +82,8 @@ async function runOnce() {
     src('audit.mjs'),
     src('panel.mjs'),
     src('trajectory.mjs'),
+    src('install.mjs'),
+    src('update.mjs'),
   ]);
 
   const ls = connect();
@@ -166,7 +170,118 @@ async function runOnce() {
     return result.ok ? result : { ...result, error: '热压缩未成功，已停止保活' };
   };
 
-  const act = apiModule.createActions({ readState, readConfig, persist, hibernate, compact, log });
+  let updateInFlight = null;
+  const syncInstalledVersion = () => serialize(() => {
+    const state = readState();
+    const current = pluginVersion(pluginRoot);
+    const normalized = updateModule.normalizeUpdateState(state.update, current);
+    if (JSON.stringify(state.update) !== JSON.stringify(normalized)) {
+      state.update = normalized;
+      persist(state);
+    }
+  }).catch(() => {});
+
+  const runUpdateCheck = async ({ force = false } = {}) => {
+    if (updateInFlight) return updateInFlight;
+    const snap = readStateSafe();
+    const cfg = configOf(snap);
+    if (!force && !updateModule.shouldAutoCheck(snap.update, cfg)) {
+      return { ok: true, skipped: true, update: snap.update };
+    }
+    updateInFlight = (async () => {
+      const current = pluginVersion(pluginRoot);
+      const checked = await updateModule.checkForUpdates({ root: pluginRoot, currentVersion: current });
+      let nextUpdate = null;
+      await serialize(() => {
+        const state = readState();
+        const prev = updateModule.normalizeUpdateState(state.update, current);
+        nextUpdate = updateModule.normalizeUpdateState({
+          ...prev,
+          currentVersion: current,
+          latestVersion: checked.latestVersion ?? prev.latestVersion,
+          releaseUrl: checked.releaseUrl ?? prev.releaseUrl,
+          downloadUrl: checked.downloadUrl ?? prev.downloadUrl,
+          notes: checked.notes ?? (checked.ok ? null : prev.notes),
+          source: checked.source ?? prev.source,
+          checkedAt: checked.checkedAt,
+          error: checked.ok ? null : checked.error,
+          status: checked.ok ? 'idle' : 'error',
+        }, current);
+        state.update = nextUpdate;
+        persist(state);
+        if (checked.ok && nextUpdate.hasUpdate && prev.latestVersion !== nextUpdate.latestVersion) {
+          log('info', 'update available', { current, latest: nextUpdate.latestVersion });
+        }
+      });
+      return checked.ok ? { ok: true, update: nextUpdate } : { ok: false, error: checked.error, update: nextUpdate };
+    })().finally(() => { updateInFlight = null; });
+    return updateInFlight;
+  };
+
+  const applyUpdateAction = async (_state, payload = {}) => {
+    if (updateInFlight) return { ok: false, error: '正在检查或安装更新，请稍候' };
+    updateInFlight = (async () => {
+      const result = await updateModule.performUpdate({
+        root: pluginRoot,
+        target: installedPluginRoot(),
+        force: Boolean(payload?.force),
+      });
+      const state = readState();
+      if (result.ok && result.updated) {
+        state.update = updateModule.normalizeUpdateState({
+          ...(state.update ?? {}),
+          currentVersion: result.version,
+          latestVersion: result.version,
+          hasUpdate: false,
+          status: 'updated',
+          error: null,
+          dismissedVersion: null,
+          updatedTo: result.version,
+          updatedAt: new Date().toISOString(),
+        }, result.version);
+        persist(state);
+        log('info', 'update applied; restarting sidecar', { from: result.previousVersion, to: result.version, method: result.method });
+        setTimeout(() => {
+          stopping = true;
+          setTimeout(() => process.exit(0), 250).unref?.();
+        }, 450).unref?.();
+        return { ok: true, updated: true, version: result.version, method: result.method, restarting: true };
+      }
+      if (result.ok && result.upToDate) {
+        const current = pluginVersion(pluginRoot);
+        state.update = updateModule.normalizeUpdateState({
+          ...(state.update ?? {}),
+          ...(result.check ?? {}),
+          currentVersion: current,
+          status: 'idle',
+          error: null,
+        }, current);
+        persist(state);
+        return { ok: true, updated: false, upToDate: true, version: current };
+      }
+      state.update = updateModule.normalizeUpdateState({
+        ...(state.update ?? {}),
+        status: 'error',
+        error: result.error ?? '更新失败',
+      }, pluginVersion(pluginRoot));
+      persist(state);
+      return { ok: false, error: result.error ?? '更新失败' };
+    })().finally(() => { updateInFlight = null; });
+    return updateInFlight;
+  };
+
+  await syncInstalledVersion();
+
+  const act = apiModule.createActions({
+    readState,
+    readConfig,
+    persist,
+    hibernate,
+    compact,
+    checkUpdate: () => runUpdateCheck({ force: true }),
+    applyUpdate: applyUpdateAction,
+    log,
+  });
   const api = apiModule.createApi({
     readState,
     readConfig,
@@ -198,7 +313,11 @@ async function runOnce() {
       });
     },
     onRequest: async (method, payload = {}) => {
-      if (['view', 'action', 'config', 'quota-groups'].includes(method)) await refreshQuota();
+      const skipQuota = method === 'action' && ['check-update', 'apply-update', 'dismiss-update', 'ui'].includes(payload?.action);
+      if (!skipQuota && ['view', 'action', 'config', 'quota-groups'].includes(method)) await refreshQuota();
+      if (method === 'action' && ['check-update', 'apply-update'].includes(payload?.action)) {
+        return handleRequest(method, payload);
+      }
       return serialize(() => handleRequest(method, payload));
     },
   });
@@ -272,6 +391,10 @@ async function runOnce() {
   write(`capsule injector ${injection.running ? 'running' : 'idle'} (${injection.targets.length} target(s))`);
 
   const quotaTimer = setInterval(() => refreshQuota(0).catch(() => {}), 5000);
+  const startupUpdateTimer = setTimeout(() => runUpdateCheck().catch(() => {}), 15000);
+  startupUpdateTimer.unref?.();
+  const updateTimer = setInterval(() => runUpdateCheck().catch(() => {}), 30 * 60 * 1000);
+  updateTimer.unref?.();
   try {
     return await runDaemon({
       ls,
@@ -283,6 +406,8 @@ async function runOnce() {
       log,
     });
   } finally {
+    clearTimeout(startupUpdateTimer);
+    clearInterval(updateTimer);
     clearInterval(quotaTimer);
     injector.stop();
     await ui.close();

@@ -63,7 +63,7 @@ test('the panel shows the split-pane bar and can switch panes', () => {
 test('the panel exposes every config field', () => {
   for (const key of [
     'targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens',
-    'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule',
+    'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule', 'autoUpdateCheck',
   ]) {
     assert.match(html, new RegExp(`data-cfg="${key}"`), key);
   }

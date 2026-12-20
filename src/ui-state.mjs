@@ -12,8 +12,12 @@
  * Pure functions only — no clock, no I/O.
  */
 
+import { pluginVersion } from './install.mjs';
 import { budgetPercent, modelQuota } from './quota.mjs';
 import { learnerTtlMs, defaultTtlForModel, effectiveWarmMinutes, resolveTtlMs } from './ttl.mjs';
+import { normalizeUpdateState } from './update.mjs';
+
+const CURRENT_VERSION = pluginVersion();
 
 export const UI_STATUS = {
   OFF: 'OFF',
@@ -189,6 +193,7 @@ function pickConfig(config = {}) {
     costPerPingThreshold: config.costPerPingThreshold,
     hitRateThreshold: config.hitRateThreshold,
     showCapsule: config.showCapsule !== false,
+    autoUpdateCheck: config.autoUpdateCheck !== false,
   };
 }
 
@@ -328,31 +333,36 @@ export function panesOf(state, viewId, now = Date.now()) {
 }
 
 /** The one line the pill shows, computed once so both surfaces agree. */
-export function capsuleOf({ status, armed, enabled, view, pool, config }) {
+export function capsuleOf({ status, armed, enabled, view, pool, config, update = null }) {
+  const hasUpdate = Boolean(update?.hasUpdate && update.latestVersion && update.dismissedVersion !== update.latestVersion);
+  const withUpdate = (pill) => {
+    if (!hasUpdate) return pill;
+    return { ...pill, badge: pill.badge ? `${pill.badge}·新` : '可更新', hasUpdate: true };
+  };
   const viewInPool = (pool ?? []).some((row) => row.isView);
   const others = Math.max(0, (pool?.length ?? 0) - (viewInPool ? 1 : 0));
-  if (enabled === false) return { text: '保活已关', tone: 'off', badge: null };
-  if (armed === false) return { text: '保活已关', tone: 'off', badge: null };
+  if (enabled === false) return withUpdate({ text: '保活已关', tone: 'off', badge: null });
+  if (armed === false) return withUpdate({ text: '保活已关', tone: 'off', badge: null });
   if (status === UI_STATUS.TRIPPED) {
     const reason = view?.tripReason === 'budget_floor'
       ? (view?.budgetText && view.budgetText !== '—' && view.budgetText !== 'Team 托管' ? `额度 ${view.budgetText}` : '触发限流')
       : TRIP_REASON_TEXT[view?.tripReason] ?? '已触发保护';
-    return { text: `已暂停 · ${reason}`, tone: 'tripped', badge: null };
+    return withUpdate({ text: `已暂停 · ${reason}`, tone: 'tripped', badge: null });
   }
-  if (!view) return { text: '暂无会话', tone: 'idle', badge: null };
+  if (!view) return withUpdate({ text: '暂无会话', tone: 'idle', badge: null });
 
   if (view.warming) {
     const minutes = Number.isFinite(view.remainingMs) ? Math.max(0, Math.round(view.remainingMs / 60000)) : null;
     const head = minutes === null ? '保温中' : `保温 ${minutes}分`;
-    return { text: `${head} · ${view.contextText} · ${view.hitText}`, tone: 'warm', badge: others ? `+${others}` : null };
+    return withUpdate({ text: `${head} · ${view.contextText} · ${view.hitText}`, tone: 'warm', badge: others ? `+${others}` : null });
   }
 
   // Below the warming threshold: the only interesting number is how long the cache stays warm.
-  if (view.warmthWarm) return { text: `${view.contextText} · 余温 ${view.warmthText}`, tone: 'hot', badge: others ? `+${others}` : null };
-  if (others) return { text: `${view.contextText} · 🔥后台${others}`, tone: 'cold', badge: null };
-  if (view.paused) return { text: `${view.contextText} · 已暂停`, tone: 'cold', badge: null };
-  if (view.remainingValue === '已休眠') return { text: `${view.contextText} · 已休眠`, tone: 'cold', badge: null };
-  return { text: `${view.contextText} · 免保`, tone: 'cold', badge: null };
+  if (view.warmthWarm) return withUpdate({ text: `${view.contextText} · 余温 ${view.warmthText}`, tone: 'hot', badge: others ? `+${others}` : null });
+  if (others) return withUpdate({ text: `${view.contextText} · 🔥后台${others}`, tone: 'cold', badge: null });
+  if (view.paused) return withUpdate({ text: `${view.contextText} · 已暂停`, tone: 'cold', badge: null });
+  if (view.remainingValue === '已休眠') return withUpdate({ text: `${view.contextText} · 已休眠`, tone: 'cold', badge: null });
+  return withUpdate({ text: `${view.contextText} · 免保`, tone: 'cold', badge: null });
 }
 
 /**
@@ -579,10 +589,13 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     }
     : null;
 
-  const capsule = capsuleOf({ status, armed, enabled, view, pool, config });
+  const update = normalizeUpdateState(state.update, state.update?.currentVersion ?? CURRENT_VERSION);
+  const updateAvailable = Boolean(update.hasUpdate && update.latestVersion && update.dismissedVersion !== update.latestVersion);
+  const capsule = capsuleOf({ status, armed, enabled, view, pool, config, update });
 
   return {
     version: 2,
+    pluginVersion: update.currentVersion ?? CURRENT_VERSION,
     at: now,
     armed,
     enabled,
@@ -606,6 +619,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       clock: formatClock(record?.handoffAt),
       files: record?.handoffFiles ?? 0,
       text: view?.handoffText ?? '暂无冬眠断点',
+    },
+    update: {
+      ...update,
+      hasUpdate: updateAvailable,
+      dismissed: Boolean(update.hasUpdate && update.dismissedVersion === update.latestVersion),
     },
     audit: pickAudit(audit),
   };

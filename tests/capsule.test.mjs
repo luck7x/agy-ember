@@ -13,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.5\.3'/);
+  assert.match(asset, /const VERSION = '3\.6\.0'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -43,7 +43,7 @@ test('every input lives in the settings view', () => {
   for (const text of ['设置', '保活时长', '自动起跳门槛', '同时保活上限', '到期趁热压缩', '最低额度底线', '高级阈值', '最近续命 / 压缩记录']) {
     assert.ok(asset.includes(text), `missing settings label: ${text}`);
   }
-  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule']) {
+  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule', 'autoUpdateCheck']) {
     assert.ok(asset.includes(`data-cfg="${key}"`), key);
   }
   assert.match(asset, /data-f="gear"/);
@@ -156,9 +156,19 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.5.3');
+  assert.equal(capsuleVersion(), '3.6.0');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
+});
+
+test('the capsule carries update notification banner and check-update controls', () => {
+  assert.match(asset, /data-f="upd"/);
+  assert.match(asset, /data-f="upd-go"/);
+  assert.match(asset, /data-f="upd-no"/);
+  assert.match(asset, /data-f="upd-check"/);
+  assert.match(asset, /apply-update/);
+  assert.match(asset, /dismiss-update/);
+  assert.match(asset, /check-update/);
 });
 
 test('the asset ships in the installed file list', () => {

@@ -12,6 +12,7 @@
 import { DEFAULTS, mergeConfig, normalizeConfig } from './config.mjs';
 import { defaultTtlForModel, maxTtlForModel, minTtlForModel, modelKey, pingIntervalMs, resolveTtlMs } from './ttl.mjs';
 import { readJsonFile, writeJsonAtomic, statePath } from './paths.mjs';
+import { normalizeUpdateState } from './update.mjs';
 
 export const STATE_VERSION = 9;
 
@@ -70,6 +71,7 @@ export function defaultState(now = Date.now()) {
     // One TTL learner per model: a Carbon bucket must never drag a Neon bucket down.
     learners: {},
     activeCascadeId: null,
+    update: normalizeUpdateState(null),
     conversations: {},
   };
 }
@@ -83,6 +85,7 @@ export function normalizeState(raw, now = Date.now()) {
     version: STATE_VERSION,
     ui: normalizeCapsuleUi(raw.ui),
     config: mergeConfig(base.config, raw.config ?? {}),
+    update: normalizeUpdateState(raw.update ?? null),
     learners: { ...(raw.learners ?? {}) },
     conversations: { ...(raw.conversations ?? {}) },
   };

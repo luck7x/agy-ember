@@ -17,7 +17,7 @@ import { effectiveWarmMinutes } from './ttl.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '3.1.0';
+export const VERSION = '3.6.0';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -32,12 +32,13 @@ export const WRITABLE_CONFIG = new Set([
   'enabled',
   'heavyCompactMinTokens',
   'heavyCompactIdleMinutes',
+  'autoUpdateCheck',
 ]);
 
 export const ACTIONS = new Set([
   'arm', 'off', 'reset-window', 'hibernate', 'clear-trip', 'focus-conversation',
   'view', 'ui', 'pause-conversation', 'resume-conversation', 'warm-conversation', 'set-warm-minutes',
-  'template', 'compact-now', 'quota-groups',
+  'template', 'compact-now', 'quota-groups', 'check-update', 'apply-update', 'dismiss-update',
 ]);
 
 /**
@@ -231,7 +232,17 @@ export function createApi(ctx = {}) {
  * Local implementations of the five UI actions. Kept here (not in the HTTP layer) so both the
  * panel and the capsule go through one code path, and so `ember hibernate` can reuse it.
  */
-export function createActions({ readState, readConfig, persist, now = () => Date.now(), log = () => {}, hibernate = null, compact = null } = {}) {
+export function createActions({
+  readState,
+  readConfig,
+  persist,
+  now = () => Date.now(),
+  log = () => {},
+  hibernate = null,
+  compact = null,
+  checkUpdate = null,
+  applyUpdate = null,
+} = {}) {
   const config = () => (readConfig ? readConfig() : mergeConfig(readState().config, {}));
   return async function act(action, payload = {}) {
     const state = readState();
@@ -413,6 +424,25 @@ export function createActions({ readState, readConfig, persist, now = () => Date
         if (clean.cascadeConfig) targetRecord.cascadeConfig = clean.cascadeConfig;
         persist(state);
         return { ok: true, cascadeId: target, keys: Object.keys(clean) };
+      }
+
+      case 'check-update': {
+        if (!checkUpdate) return { ok: true, skipped: true };
+        return checkUpdate(state, payload);
+      }
+
+      case 'apply-update': {
+        if (!applyUpdate) return { ok: true, skipped: true };
+        return applyUpdate(state, payload);
+      }
+
+      case 'dismiss-update': {
+        const dismissedVersion = typeof payload.version === 'string' && payload.version.trim()
+          ? payload.version.trim()
+          : (state.update?.latestVersion ?? null);
+        state.update = { ...(state.update ?? {}), dismissedVersion };
+        persist(state);
+        return { ok: true, dismissedVersion };
       }
 
       default:

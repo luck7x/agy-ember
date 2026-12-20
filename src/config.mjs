@@ -43,6 +43,9 @@ export const DEFAULTS = {
   handoffBudget: 300,
   stateMaxAgeDays: 14,
   auditMaxBytes: 1048576,
+
+  // --- updates ------------------------------------------------------------
+  autoUpdateCheck: true,
 };
 
 const NUMBER_BOUNDS = {
@@ -69,7 +72,7 @@ const NUMBER_BOUNDS = {
   auditMaxBytes: [4096, 104857600],
 };
 
-const BOOLEAN_KEYS = ['enabled', 'hotCompactEnabled', 'showCapsule'];
+const BOOLEAN_KEYS = ['enabled', 'hotCompactEnabled', 'showCapsule', 'autoUpdateCheck'];
 
 function clamp(value, [min, max]) {
   if (Number.isNaN(value)) return min;
@@ -134,6 +137,8 @@ export function configFromEnv(env = process.env) {
   if (env.EMBER_MAX_SESSIONS) patch.maxConcurrentSessions = env.EMBER_MAX_SESSIONS;
   if (env.EMBER_HOT_COMPACT === '0' || env.EMBER_HOT_COMPACT === 'false') patch.hotCompactEnabled = false;
   if (env.EMBER_HOT_COMPACT === '1' || env.EMBER_HOT_COMPACT === 'true') patch.hotCompactEnabled = true;
+  if (env.EMBER_AUTO_UPDATE_CHECK === '0' || env.EMBER_AUTO_UPDATE_CHECK === 'false') patch.autoUpdateCheck = false;
+  if (env.EMBER_AUTO_UPDATE_CHECK === '1' || env.EMBER_AUTO_UPDATE_CHECK === 'true') patch.autoUpdateCheck = true;
 
   const keys = Object.keys(patch);
   if (!keys.length) return {};

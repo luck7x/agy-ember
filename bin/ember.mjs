@@ -12,6 +12,7 @@
  *   ember clear-trip             forget a tripped guard
  *   ember audit [-n N]           recent paid actions
  *   ember install [--dry-run]    copy the plugin into ~/.gemini/config/plugins/agy-ember
+ *   ember update [--check]       check GitHub for updates and install if newer
  */
 
 import fs from 'node:fs';
@@ -21,6 +22,7 @@ import { DEFAULTS, configFromEnv, mergeConfig, parseMinutes } from '../src/confi
 import { appendAudit, auditEvent, readAuditTail } from '../src/audit.mjs';
 import { discoverEndpoint, describeEndpoint } from '../src/discovery.mjs';
 import { installPlugin, pluginVersion } from '../src/install.mjs';
+import { checkForUpdates, normalizeUpdateState, performUpdate } from '../src/update.mjs';
 import { connect } from '../src/ls.mjs';
 import { acquireLock, describeLock, readLock } from '../src/lock.mjs';
 import { createLogger } from '../src/log.mjs';
@@ -51,6 +53,7 @@ async function main(argv) {
     case 'clear-trip': return cmdClearTrip();
     case 'audit': return cmdAudit(flags);
     case 'install': return cmdInstall(flags);
+    case 'update': return cmdUpdate(flags);
     case 'ui': return cmdUi(flags);
     case 'help': case '--help': case '-h': printHelp(); return 0;
     default:
@@ -89,6 +92,7 @@ function cmdStatus(flags) {
     dataDir: dataDir(),
     lock: readLock(lockPath()),
     activeCascadeId: state.activeCascadeId,
+    update: normalizeUpdateState(state.update, pluginVersion()),
     learner: state.learner ?? null,
     learners: listLearners(state),
     conversations: listConversations(state).map((record) => ({
@@ -117,6 +121,9 @@ function cmdStatus(flags) {
 
   const out = [];
   out.push(`agy-ember ${pluginVersion()} · ${config.enabled ? 'enabled' : 'disabled'} · ${state.armed ? 'armed' : 'NOT ARMED (run `ember warm 45`)'}`);
+  if (payload.update?.hasUpdate && payload.update.latestVersion) {
+    out.push(`update   v${payload.update.latestVersion} available (current ${payload.update.currentVersion}) — run \`ember update\``);
+  }
   out.push(`data     ${dataDir()}`);
   out.push(`lock     ${describeLock(payload.lock)}`);
   out.push(`budget   ${config.targetWarmMinutes} min · warm≥${config.warmMinTokens} tok · compact≥${config.hotCompactMinTokens} tok ${config.hotCompactEnabled ? 'on' : 'off'} · floor ${config.minQuotaPercent}%`);
@@ -422,6 +429,79 @@ function cmdInstall(flags) {
   return 0;
 }
 
+async function cmdUpdate(flags) {
+  const target = installedPluginRoot();
+  const current = pluginVersion(target) !== '0.0.0' ? pluginVersion(target) : pluginVersion();
+  const state = loadState();
+
+  if (flags.check) {
+    const check = await checkForUpdates({ currentVersion: current });
+    state.update = normalizeUpdateState({
+      ...(state.update ?? {}),
+      ...check,
+      currentVersion: current,
+    }, current);
+    saveState(state);
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(check, null, 2)}\n`);
+      return check.ok ? 0 : 1;
+    }
+    if (!check.ok) {
+      process.stderr.write(`update check failed: ${check.error}\n`);
+      return 1;
+    }
+    if (check.hasUpdate) {
+      process.stdout.write(`v${check.latestVersion} available (current v${current}) · ${check.releaseUrl}\n`);
+      if (check.notes) process.stdout.write(`notes: ${check.notes}\n`);
+      process.stdout.write('run `ember update` to install.\n');
+    } else {
+      process.stdout.write(`agy-ember is up to date (v${current}).\n`);
+    }
+    return 0;
+  }
+
+  const result = await performUpdate({ target, force: Boolean(flags.force) });
+  if (result.ok && result.updated) {
+    state.update = normalizeUpdateState({
+      ...(state.update ?? {}),
+      currentVersion: result.version,
+      latestVersion: result.version,
+      hasUpdate: false,
+      status: 'updated',
+      error: null,
+      dismissedVersion: null,
+      updatedTo: result.version,
+      updatedAt: new Date().toISOString(),
+    }, result.version);
+    saveState(state);
+  } else if (result.check) {
+    state.update = normalizeUpdateState({
+      ...(state.update ?? {}),
+      ...result.check,
+      currentVersion: current,
+      status: result.ok ? 'idle' : 'error',
+      error: result.ok ? null : result.error,
+    }, current);
+    saveState(state);
+  }
+
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    process.stderr.write(`update failed: ${result.error}\n`);
+    return 1;
+  }
+  if (result.upToDate) {
+    process.stdout.write(`agy-ember is already up to date (v${result.currentVersion}).\n`);
+    return 0;
+  }
+  process.stdout.write(`updated agy-ember v${result.previousVersion} → v${result.version} (${result.method}, ${result.files} file(s) → ${result.target})\n`);
+  process.stdout.write('note: restart Antigravity (or let the sidecar restart) to run the new version.\n');
+  return 0;
+}
+
 function safeConnect() {
   try {
     const endpoint = discoverEndpoint();
@@ -451,6 +531,7 @@ usage: ember <command> [options]
   clear-trip                   forget a tripped guard
   audit [-n 20]                recent paid actions
   install [--dry-run]          deploy into ${installedPluginRoot()}
+  update [--check] [--force]   check GitHub for updates and install if newer
   ui [--json]                  CDP discovery + capsule health on the live chat page
   ui --serve [--port 17381]    serve the panel over plain HTTP (no Antigravity needed)
 

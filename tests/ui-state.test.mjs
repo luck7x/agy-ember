@@ -334,3 +334,39 @@ test('Team admin-managed quota clears stale 1% UI values and labels quota cleanl
   assert.equal(tripped429.view.tripText, '上游限流保护 (429)');
   assert.equal(tripped429.audit[0].summary, '上游限流/额度已达上限');
 });
+
+test('capsuleOf and buildUiState surface available updates cleanly until dismissed', () => {
+  const ui = buildUiState({
+    state: stateWith({}, {
+      update: {
+        currentVersion: '3.5.3',
+        latestVersion: '3.6.0',
+        hasUpdate: true,
+        notes: 'Add auto-update check',
+      },
+    }),
+    config,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(ui.update.hasUpdate, true);
+  assert.equal(ui.update.latestVersion, '3.6.0');
+  assert.equal(ui.capsule.badge, '可更新');
+
+  const dismissed = buildUiState({
+    state: stateWith({}, {
+      update: {
+        currentVersion: '3.5.3',
+        latestVersion: '3.6.0',
+        hasUpdate: true,
+        dismissedVersion: '3.6.0',
+      },
+    }),
+    config,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(dismissed.update.hasUpdate, false);
+  assert.equal(dismissed.update.dismissed, true);
+  assert.equal(dismissed.capsule.badge, null);
+});

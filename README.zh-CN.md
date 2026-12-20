@@ -1,218 +1,207 @@
 # agy-ember
 
-**按时间预算给 Antigravity 对话的 KV 缓存保温，趁缓存还热时压缩，冬眠前落盘一份无损的
-文件/命令断点索引。**
+[English](README.md) | 简体中文
 
-一个 Node sidecar + 一个 20 行的生命周期 hook。不用 CDP、不碰 DOM、不注入 CSS、不开 MCP、
-不做 Web UI，**普通一轮对话给 system prompt 增加 0 字节**。
+面向 Antigravity 的上下文 KV 缓存保活、趁热压缩与断点续传插件。
 
+长对话每一轮都会重发完整上下文前缀。只要还在服务商的缓存窗口内，命中的前缀只按缓存价计费；一旦离开几十秒到几分钟再回来，缓存冷却，下一句就会触发全量冷读。如果此时再执行 `/compact`，压缩本身也会按全价重算一遍。
+
+`agy-ember` 按**时间预算**处理这件事：在你停止操作后于缓存窗口内用极短的回滚请求维持热度，在预算快结束时趁缓存仍热触发一次压缩，并在压缩前把文件路径、行号和命令输出摘要落盘，下次回来时通过一次性 `systemMessage` 恢复工作现场。
+
+- 零外部依赖：纯 Node.js（>= 22）ESM，不引入 npm 包，不启动 MCP server
+- 常规对话零前缀开销：不塞入规则文件或冗余工具定义，仅在冬眠恢复后首轮注入一次紧凑索引
+- 明确的用户主权：从不修改 `~/.gemini/config/config.json`，安装后需显式启用并武装才开始工作
+
+---
+
+## 目录
+
+- [安装与上手](#安装与上手)
+- [自动更新](#自动更新)
+- [核心机制](#核心机制)
+- [悬浮胶囊与原生面板](#悬浮胶囊与原生面板)
+- [命令行参考](#命令行参考)
+- [配置项归档](#配置项归档)
+- [验证与隐私说明](#验证与隐私说明)
+- [仓库结构与文档索引](#仓库结构与文档索引)
+- [维护者与许可](#维护者与许可)
+
+---
+
+## 安装与上手
+
+环境要求：**Node.js >= 22**，本地已安装 Antigravity。
+
+```bash
+git clone https://github.com/luck7x/agy-ember.git
+cd agy-ember
+node bin/ember.mjs install
 ```
-ember status        # 谁在保温、谁在冬眠、谁被熔断
-ember warm 45       # 唯一需要你设的数字：时间预算（分钟）
+
+部署完成后：
+
+1. 打开 **Antigravity → Plugins**，启用 **agy-ember**。
+2. 设置默认保活时间预算并武装插件：
+
+```bash
+node bin/ember.mjs warm 45
+```
+
+> **说明**：只要插件目录出现在 `~/.gemini/config/plugins/agy-ember`，Antigravity 就会拉起 sidecar 进程。为避免刚装完就消耗额度，新状态默认 `armed: false`——在收到 `warm`、`on` 或面板「开启」指令前，调度器不会向 language server 发送任何付费请求。
+
+---
+
+## 自动更新
+
+`agy-ember` 内置轻量级 GitHub 版本检测与就地更新机制：
+
+- **后台检查**：sidecar 每 6 小时静默查询一次 `luck7x/agy-ember` 公开 Release / Tag 元数据（可在设置中关闭 `autoUpdateCheck`）。
+- **界面提示与一键更新**：发现新版本后，悬浮胶囊会显示 `可更新` 角标，展开卡片顶部会出现更新条；点击 **「立即更新」** 后会自动拉取新版本、覆盖部署到插件目录，并重启 sidecar（页面内的胶囊随后自动热替换，无需重启 Antigravity）。
+- **命令行更新**：
+
+```bash
+node bin/ember.mjs update --check   # 仅检查是否有新版本
+node bin/ember.mjs update           # 拉取并更新本地插件
+node bin/ember.mjs update --force   # 强制从 GitHub 归档包覆盖部署
+```
+
+更新器会区分安装来源：若 `.ember-install.json` 指向干净的本地 Git 仓库，优先执行 `git pull --ff-only` 后同步部署；若为压缩包下载或无 `.git` 目录，则直接拉取官方 `.tar.gz` 归档包在内存中校验解压后写入插件目录（保留 `plugin_data/agy-ember/` 下的个人配置与历史记录）。
+
+---
+
+## 核心机制
+
+```text
+  ACTIVE ──(停止输入且 ctx >= 120K)──▶ WARM ──(每 ttl * 0.85)──▶ ping ─▶ revert
+    │                                   │
+    │                                   └──(窗口末段且 ctx >= 180K、缓存仍热)──▶ PREHEAT_COMPACT ──▶ HIBERNATING
+    └──(触发熔断)──▶ TRIPPED                                                                           │
+                                                                                                      ▼
+                                                                                     handoff/<cid>.json + .md
+                                                                                   (恢复对话时一次性注入索引)
+```
+
+1. **按时间而非次数保活**：用户发完消息、Agent 真正进入 `IDLE`（以服务端 `finishedGeneratingAt` 为锚点）才开始计算空闲时长，默认为 **45 分钟**，并支持在主卡片上针对左/右分屏窗口单独设置时长。
+2. **模型独立 TTL 学习与请求模板重放**：每个模型维护独立的学习桶（`state.learners[model]`），内置不同模型家族的起步值、下限地板与上限，避免单次冷副本抖动把长窗口模型拖垮；同时捕获页面真实请求模板并在保活请求时原样重放，保证系统前缀、工具列表与思考档位字节级一致。
+3. **三层熔断保护**：
+   - **额度底线**（`minQuotaPercent`，默认 25%）：优先取模型自身、5 小时桶与 7 天桶的最低可用额度；对无明细读数的 Workspace / Team 托管账号不误判旧版占位额度，仅在真实触发上游 `429` 限流时介入保护。
+   - **单次边际成本**（`costPerPingThreshold`，默认 0.2%）：在额度读数沉降稳定（双采样一致）后再判断是否发生按全价计费的冷读，高命中低新增请求不会被同账号下其它对话的额度波动误伤。
+   - **命中率下限**（`hitRateThreshold`，默认 50%）：低于阈值判定保活失效，停止继续消费并保留现场。
+4. **趁热压缩与断点交接**：预算窗口即将关闭且上下文达到门槛时，趁缓存还热执行 `/compact`（需观测到 `CHECKPOINT` 步骤才算完成）；若上下文超过 `320K` 且静置 6 分钟也会提前快压。压缩前生成不超过 300 字符的断点索引，由 `PreInvocation` hook 严格注入一次。
+
+---
+
+## 悬浮胶囊与原生面板
+
+两套前端共享 `src/ui-state.mjs` 视图模型，状态完全同步：
+
+- **悬浮胶囊（Shadow DOM）**：通过 DevTools 协议被动附着在聊天页面中，与宿主样式隔离，支持拖拽、四角吸附定位（跨端口重启自动恢复位置与展开状态），并随当前聚焦的分屏窗口实时切换。
+- **原生侧边面板（Aux Pane）**：由 sidecar 本地 HTTP 端口直接提供（`ember ui --serve` 可独立调试），在未开启 DevTools 端口或远程会话场景下作为兜底。
+
+常见胶囊状态：
+
+| 胶囊显示 | 含义 |
+| :--- | :--- |
+| `保温 38分 · 235K · 99%` | 当前会话处于保活窗口内，附带最近一次缓存命中率 |
+| `27K · 余温 03:40` | 未达保活门槛，但缓存仍在自然热期内 |
+| `27K · 🔥后台1` | 本窗无需保活，后台仍有 1 个长会话正在保温 |
+| `已暂停 · 额度 11%` | 触发熔断保护，需人工解除或等待新对话恢复 |
+| `可更新` 角标 | 检测到 GitHub 有更高版本，点击展开即可一键更新 |
+
+---
+
+## 命令行参考
+
+`sidecar` 与命令行调度器共用 `ember.lock` 文件锁，不会重复发送请求。
+
+```text
+ember status [--json]                  查看当前保活池、断点与更新状态
+ember warm [分钟] [--conversation id]   设置默认时长并武装调度器
+ember hibernate [--conversation id]    立即保存断点并进入休眠
+ember handoff [id] [--refresh]         查看或重新提取断点索引
+ember daemon [--once]                  在前台运行调度循环
+ember on | off                         开启或关闭所有付费保活动作
+ember config [key=value ...]           读取或修改持久化配置
+ember clear-trip                       清除当前挂起的熔断标记
+ember audit [-n 20]                    查看最近的付费与保护审计记录
+ember install [--dry-run]              部署文件到 Antigravity 插件目录
+ember update [--check] [--force]       检查更新并升级插件
+ember ui [--json]                      探测页面胶囊挂载健康度
+ember ui --serve [--port 17381]        通过纯 HTTP 预览控制台面板
 ```
 
 ---
 
-## 为什么做这个
+## 配置项归档
 
-长对话每轮都要把整个前缀重新发给模型。服务商缓存这个前缀，所以 30 秒前说过的对话比 1 小时前
-说过的便宜一个数量级。两件事会毁掉它：
+所有常用设置均可直接在 UI 右上角「⚙ 设置」中调整，也可通过 `ember config` 修改：
 
-1. 你离开的时候缓存过期了，下一句话付一次全量冷读；
-2. 压缩发生在缓存死掉**之后**，于是压缩本身又付一次全量冷读。
+### 保活与压缩
 
-agy-ember 用时钟而不是次数来修这两件事：在缓存窗口内追加一条极短消息、读真实 token 用量、再把
-它回滚。等预算窗口快结束时，趁缓存**还热**就压缩，然后写断点索引、进入休眠。
+| 配置键 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `targetWarmMinutes` | `45` | 全局默认保活时长预算（分钟） |
+| `warmMinTokens` | `120000` | 上下文低于该 token 数不自动保活 |
+| `maxConcurrentSessions` | `0` | 同时保活会话数上限（`0` 表示不限制，全部守护） |
+| `hotCompactEnabled` | `true` | 是否启用到期趁热压缩 |
+| `hotCompactMinTokens` | `180000` | 到期压缩的最小上下文门槛 |
+| `heavyCompactMinTokens` | `320000` | 超大上下文提前快压门槛 |
+| `heavyCompactIdleMinutes` | `6` | 触发超大上下文快压前的静置时间（分钟） |
 
-## 它明确不做的事
+### 额度与熔断
 
-| 不做 | 原因 |
-| :-- | :-- |
-| DOM / CSS / 渲染层注入 | 需要 CDP，与其它插件抢资源，每次 UI 更新都可能失效 |
-| MCP server | 会给每个请求增加工具定义——正是本项目要省掉的那部分开销 |
-| `has_web_ui: true` / iframe | 占掉别的插件要用的 aux pane；`ember status` 够用 |
-| 改 `~/.gemini/config/config.json` | 启用插件是用户在 UI 里的动作 |
-| 你正在打字时 ping | 对话处于 `RUNNING`，ping 会和模型抢同一轮 |
-| 窗口关闭后压缩 | 缓存已死，压缩比不压缩更贵 |
-| 多账号 / SSH / 代理 / i18n / 记忆 / 子代理 | 与缓存经济学无关 |
+| 配置键 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `minQuotaPercent` | `25` | 最低剩余额度保护线（百分比） |
+| `costPerPingThreshold` | `0.002` | 单次 ping 扣费占剩余额度比例上限 |
+| `hitRateThreshold` | `0.5` | 最低可接受缓存命中率 |
+| `quotaSettleMs` | `25000` | 额度变动采信前的沉降等待时间（毫秒） |
 
-## 工作原理
+### 界面与更新
 
-```
-        ┌─────────────────────────── 同一时间只保温一个对话 ───────────────────────────────┐
-        │                                                                                  │
-  ACTIVE ──你停止输入且 ctx ≥ 120k──▶ WARM ──每 ttl×0.85──▶ ping ─▶ revert ──▶ WARM
-        │                              │                                               │
-        │                              └── 窗口最后 15% ──▶ PREHEAT_COMPACT ──▶ HIBERNATING
-        │                                   （ctx ≥ 180k 且缓存仍热）                     │
-        └── 熔断 ──▶ TRIPPED   （清除前不再花钱）                                          │
-                                                                                          ▼
-                                                                  handoff/<cid>.json + .md
-                                                                  一次性 systemMessage
-```
-
-1. **廉价观测**：`GetAllCascadeTrajectories` 全库约 5 KB，带 `stepCount`/`status`/
-   `lastUserInputTime`。完整 trajectory（132 步约 1.6 MB）只在"接入对话"时读一次，绝不进循环。
-2. **ping**：追加一条固定短句（`Reply OK only. Do not call any tools.`），并带上该对话自己的
-   `cascadeConfig`。只在尾部追加，不可能让前缀失效。
-3. **回滚**：`RevertToCascadeStep` 回到 ping 前的步号，再核对 `stepCount`。回滚失败是卫生问题、
-   不是缓存问题，所以重试 2 次后记 `dirtyTail` 收工，不升级处理。
-4. **读用量**：`GetCascadeTrajectorySteps` 只取尾部（约 6 KB），拿
-   `metadata.modelUsage` 的 `inputTokens` / `cacheReadTokens`——ping 的真实成本。
-5. **熔断**：三档从硬到软——月度额度地板（25%）、单次边际成本（占剩余额度 0.2%）、缓存命中率
-   （<50%）。额度差值只在间隔 25 秒的两次读数一致时才采信。
-6. **压缩**：这个版本没有 `CompactConversation` RPC，唯一路径是系统 slash command，按输入框
-   的原始形状发送。成功必须有 `CHECKPOINT` 步骤——否则如实报失败，绝不盲目重试。
-7. **断点索引**：`VIEW_FILE` / `RUN_COMMAND` / 编辑步骤里带路径、行号、cwd、退出码。它在压缩**之前**
-   就写盘（将来 LS 若在 checkpoint 后裁剪旧 steps，压缩前的行号也 100% 拿得到），渲染成 ≤300 字的
-   `systemMessage`，通过 `PreInvocation` hook **只注入一次**，另附一条只有你能看到的
-   `metadata.user_markdown`。
-8. **空闲计时起点**：用户发消息不启动窗口——长工具链运行期间缓存是 Agent 自己在刷新，所以窗口从
-   Agent 真正落定 IDLE 那一刻起算。落定时从尾部重新读一次上下文规模、模型与 cascadeConfig
-   （约 6 KB + 一条 generator 记录），因为对话可能已经长过保温阈值，或者用户中途换了模型。
-9. **按模型分桶 TTL**：每个模型独立一份学习器（`state.learners[model]`），给 Carbon 保温不会把
-   Neon 的估计拉低。首次观测前各用各的初值——Carbon 120 s、Neon 204 s、其余 300 s，档位最高到
-   1 小时以支持显式缓存模型。
-
-## 可视化：悬浮胶囊 + 原生面板
-
-两个界面，共用同一份视图模型（`src/ui-state.mjs`），所以永远不会不同步。
-
-**悬浮胶囊**跑在聊天页面里：只有 `<div id="ember-capsule-host">` 加一个
-`attachShadow({mode:'open'})` 根节点，别的什么都没有。不注入全局样式、不占宿主类名、不动
-React 树、不改 `.lnk`。只在检测到 `DevToolsActivePort` 且存在聊天页面时被动附着，页面刷新后靠
-`Page.addScriptToEvaluateOnNewDocument` 自动重挂。
-
-```
-● 保温 38分 · 235K · 99%   +1      ← 这个会话在保活，后台还有 1 个
-● 27K · 余温 3:40                 ← 小会话，缓存还热，什么都不用做
-● 27K · 免保                      ← 小且已冷却
-● 27K · 🔥后台1                   ← 小、冷，但后台有一个长会话在保活
-● 已暂停 · 额度 11%               ← 熔断
-● 保活已关                        ← 已关闭
-```
-
-- 视图**跟着聚焦的分屏走**：分屏时 URL 里同时含两个会话 id、切换窗格根本不改变 pathname，所以改为
-  用 `focusin` + `pointerdown`（capture、passive、排除点击 ember 自身）配合 history hook 与 350ms
-  巡检；点右侧窗格不到 50ms 胶囊就切过去，卡片上方还有 `[左窗 · 210K] [右窗 · 93K ●]` 指示条
-  （点另一侧标签可预览）
-- 可拖到任意位置（坐标存 `localStorage`），点击原地展开，可折叠成迷你火苗圆点
-- 倒计时每秒本地跳动，sidecar 每约 3 秒推送真实状态
-
-**原生面板**是同一份内容的 Aux Pane 视图（`has_web_ui: true`，
-`SIDECAR_UI_ENTRYPOINT_AUX_PANE`），由 sidecar 自己的端口提供。CDP 不可用、远程会话或加固构建
-下它就是兜底。
-
-两个界面都提供：
-
-- **主视图**：本窗这条会话——标题、`Neon High · 额度 59%`，以及三个大数字：当前上下文（带
-  `已压缩 · 免保活` / `已达标 · 保活中` / `对话运行中（缓存实时热）`）、缓存状态、保活剩余；
-  下方 1~2 个真正有用的按钮，以及后台保活池 `正在保活的会话 (N)`（严格只列真正在保温且窗口未关、
-  达标或强制保活的，以及正在运行且达标的）
-- **⚙ 设置**：保活时长（15/30/45/60/90分 + 输入）、自动起跳门槛（K）、同时保活上限（1–5）、
-  到期趁热压缩（琥珀拨动开关 + K）、最低额度底线（滑块 + 联动数字框）、高级阈值、胶囊开关，
-  以及最近 5 条**花钱或保护**动作（只有续命 / 压缩 / 冬眠 / 熔断，不再有内部流水账）
-- 浮窗固定 352px 宽、`overflow-x: hidden`、所有 flex/grid 子项 `min-width: 0`、极细暗金滚动条：
-  结构上就不可能出现横向滚动
-
-### 为什么用 CDP 绑定而不是 HTTP
-
-渲染页是 `https://127.0.0.1:50812`。本机实测它的 CSP 只有 `frame-ancestors 'self' …`，没有
-`connect-src`/`default-src`，因此回环地址的 HTTP 调用其实不会被拦（回环也免于混合内容拦截）。
-我们仍然用 `Runtime.addBinding` + `Runtime.evaluate`，因为它严格更优：一条 WebSocket、页面零轮询、
-零 CSP 面，而且注入 UI 本来就要用这条通道。
-
-```bash
-node bin/ember.mjs ui            # CDP 发现 + 每个聊天页的胶囊健康状态
-node bin/ember.mjs ui --serve    # 纯 HTTP 提供面板（不需要 Antigravity）
-```
-
-## 安装
-
-```bash
-node bin/ember.mjs install          # 部署到 ~/.gemini/config/plugins/agy-ember
-```
-
-然后在 Antigravity → Plugins 里启用 **agy-ember**，并手动武装一次：
-
-```bash
-node bin/ember.mjs warm 45          # 武装 ember 并设置时间预算
-```
-
-**装好不等于武装。** 插件目录一存在，Antigravity 就会把 sidecar 拉起来，所以未武装的 ember 完全
-不碰 language server——它只是空转并打一行日志提醒你去武装。你不开口，它不花一分额度。
-`ember off` 会重新解除武装。
-
-本项目永不修改 `config.json`。
-
-环境要求：Node ≥ 22、Antigravity 2.38.0（`docs/PROTOCOL.md` 里每条契约都是这个版本实测的）。
-零运行时依赖。
-
-## 命令行
-
-```
-ember status [--json]                 谁在保温 / 冬眠 / 被熔断
-ember warm [分钟] [--conversation]     设置时间预算并重新武装窗口
-ember hibernate [--conversation]      立即停止并写断点索引
-ember handoff [id] [--refresh]        打印或重新生成断点索引
-ember daemon [--once]                 在当前终端跑调度器
-ember on | off                        开启 / 关闭全部付费动作
-ember config [key=value ...]          查看或修改配置
-ember clear-trip                      解除熔断
-ember audit [-n 20]                   最近的付费动作（只有 id 和数字）
-ember install [--dry-run]             部署插件
-ember ui [--json]                    实时聊天页上的胶囊健康检查（CDP，只读）
-ember ui --serve [--port 17381]      纯 HTTP 提供面板
-```
-
-sidecar 与 `ember daemon` 共用同一把文件锁，两个同时跑也不会重复花钱。
-
-## 配置
-
-| 键 | 默认 | 含义 |
-| :-- | :-- | :-- |
-| `targetWarmMinutes` | `45` | 保温的额度预算上限，不是承诺 |
-| `warmMinTokens` | `120000` | 比这更小的对话不值得保温 |
-| `hotCompactEnabled` | `true` | 在窗口末段趁热压缩 |
-| `hotCompactMinTokens` | `180000` | 且上下文达到这个规模才压缩 |
-| `heavyCompactMinTokens` | `320000` | 超重会话提前压缩，不在 390K 上反复 ping |
-| `heavyCompactIdleMinutes` | `6` | …用户空闲这么久（且缓存仍热）就压 |
-| `maxConcurrentSessions` | `0` | 同时保活多少个对话——`0` = 不限（所有达标且活跃的会话），`1`–`10` 才限制数量 |
-| `minQuotaPercent` | `25` | 剩余额度底线，低于它不发付费 ping |
-
-额度保护取当前模型原始额度与可用的 **5 小时 / 7 天**额度中的最低值。双桶都有数据时，卡片同时展示两者。
-切换账号会丢弃旧额度快照、清除账号相关熔断，不会主动唤醒历史会话。下一次发言会清除旧的缓存未命中或
-单次扣费熔断；高命中、低新增的 ping 不再因其他对话消耗了账号额度而被误判。
-
-「⚙ 设置」可改超大上下文快压的门槛和静置时间。仅在缓存仍热且符合条件时提供「立即趁热压缩休眠」；
-否则提供「立即休眠存断点」。压缩成功后即时刷新上下文 K 数。
-| `costPerPingThreshold` | `0.002` | 单次 ping 花掉剩余额度 0.2% 以上 = 被按全价计费 |
-| `hitRateThreshold` | `0.5` | 缓存命中率低于它说明这次 ping 什么也没热到 |
-| `quotaSettleMs` | `25000` | 额度结算延迟，两次读数一致才采信 |
-| `ttlFallbackMs` | `240000` | 无观测模型的起始 TTL（Carbon 110 s、Neon 165 s 已内置；Gemini 上限 150/210/300 s） |
-
+| 配置键 | 默认值 | 说明 |
+| :--- | :--- | :--- |
 | `showCapsule` | `true` | 是否在聊天页显示悬浮胶囊 |
+| `autoUpdateCheck` | `true` | 是否每 6 小时自动检查 GitHub 新版本 |
 
-`EMBER_LOG_LEVEL=silent|error|warn|info|debug` 控制 stderr。所有日志走 stderr，stdout 留给
-hook 和 CLI。
+环境变量 `EMBER_LOG_LEVEL=silent|error|warn|info|debug` 可控制 `stderr` 日志输出级别。
 
-## 自己验证
+---
+
+## 验证与隐私说明
 
 ```bash
-node --test "tests/*.test.mjs"     # 310 个离线单测，不联网、不花额度
-node bin/probe-ls.mjs              # 对本机 language server 的契约自检
-node bin/ember.mjs status          # 调度器此刻的判断
-node scripts/check-upstream.mjs    # 同行项目有没有学到新东西
+node --test "tests/*.test.mjs"   # 350+ 离线单测（不联网、不消耗额度）
+node bin/probe-ls.mjs            # Antigravity 客户端升级后校验本地 RPC 契约
 ```
 
-Antigravity 升级后第一个该跑的是 `bin/probe-ls.mjs`：只读，按条列出 ember 依赖的每个契约。
-`--write <对话ID>` 会真的走一次 ping+revert，因为要花额度，默认不跑。
+- **本地对话隐私**：插件主调度只连接 `127.0.0.1` 的本地 language server，每次保活仅追加固定短句 `Reply OK only. Do not call any tools.` 并在读取用量后回滚。`state.json` 与 `audit.jsonl` 不记录提示词正文、文件内容、命令输出或账号凭据。
+- **网络访问边界**：唯一出站请求是 `src/update.mjs` 向 GitHub 公开接口拉取版本号与发布包，请求中不携带任何机器指纹、会话 ID 或额度信息；设为 `autoUpdateCheck=false` 后可彻底禁用自动外联。
 
-## 隐私
+---
 
-任何内容都不离开本机。插件只访问 `localhost`，每次 ping 只发一句固定文本，审计日志只记 id、
-token 数和决策，不记 prompt、文件正文或命令输出。细节见 `docs/SAFETY.md`。
+## 仓库结构与文档索引
 
-## 许可证
+```text
+agy-ember/
+├── assets/          # 悬浮胶囊前端 (capsule.js) 与图标
+├── bin/             # CLI 入口 (ember.mjs) 与本地契约探针 (probe-ls.mjs)
+├── docs/            # 设计与协议文档
+│   ├── ARCHITECTURE.md   # 状态机与数据流细节
+│   ├── PROTOCOL.md       # 实测本地 RPC 与额度结构记录
+│   └── SAFETY.md         # 资金与隐私安全矩阵
+├── hooks/           # PreInvocation 断点注入钩子
+├── scripts/         # 上游基线比对脚本
+├── sidecars/        # Antigravity sidecar 守护进程封装
+├── src/             # 核心调度、TTL 学习、额度、更新与 UI 视图模型
+├── tests/           # 全量离线单元测试
+└── CHANGELOG.md     # 版本更新日志
+```
 
-MIT。借鉴同行的思路与阈值在 `NOTICE` 里逐文件标注。
+---
+
+## 维护者与许可
+
+- **作者与维护**：[luck7x](https://github.com/luck7x)
+- **开源许可**：[MIT License](LICENSE)
+- **致谢说明**：本项目在缓存失效窗口估计与熔断思路上参考了公开同行仓库，具体归属与版权保留逐项列于 [NOTICE](NOTICE)。欢迎提交 Issue 或 Pull Request 一起改进。

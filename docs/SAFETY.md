@@ -97,7 +97,7 @@ Compaction rewrites the conversation's working context. It is semantic loss, and
 
 | Leaves the machine? | Never |
 | :-- | :-- |
-| Network destinations | `localhost` only — the local language server. No telemetry, no update check, no remote calls |
+| Network destinations | Scheduler: `localhost` only (the local language server). Optional updater (`src/update.mjs`, controlled by `autoUpdateCheck`): read-only GET requests to public GitHub release/tag endpoints with zero user, conversation, or quota data |
 | Content sent | one fixed sentence per ping: `Reply OK only. Do not call any tools.` |
 | Content written to disk | `state.json` (ids, counters, per-model TTL learners, the rendered ≤300-char index), `audit.jsonl` (ids, token counts, decisions), `handoff/*.json|.md` (file paths, line ranges, commands, cwd, exit codes) |
 | Content in the audit log | no prompts, no file bodies, no command output, no tokens, no email |

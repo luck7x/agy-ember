@@ -1,238 +1,205 @@
 # agy-ember
 
-**Keep an Antigravity conversation's KV cache warm on a time budget, compact while the cache is
-still hot, and hand off a lossless file/command index before going quiet.**
+English | [简体中文](README.zh-CN.md)
 
-One Node sidecar, one 20-line lifecycle hook. No CDP, no DOM, no injected CSS, no MCP server, no
-web UI, and **zero bytes added to the system prompt on a normal turn**.
+Time-budgeted KV-cache keep-warm, hot compaction, and breakpoint handoff plugin for Antigravity.
 
+Every turn in a long session re-sends the full conversation prefix. While the prefix stays inside the provider's cache window, reads cost a fraction of full price; once you step away for a few minutes and let it cool down, the next message pays a full cold read—and running `/compact` on a cold cache pays full price all over again.
+
+`agy-ember` puts keep-warm on a **clock** instead of a blind ping counter. Once you stop typing, it keeps the cache warm within your configured time budget using tiny reverted messages, triggers compaction **while the cache is still hot** near the end of the budget, and writes a compact file/command index before sleeping so the next turn picks up cleanly.
+
+- Zero runtime dependencies: pure Node.js (>= 22) ESM, no npm packages, no MCP server
+- Zero prefix overhead on normal turns: no extra rules or tool schemas; handoff is injected once per sleep cycle
+- Explicit user control: never edits `~/.gemini/config/config.json`, and stays idle until armed
+
+---
+
+## Contents
+
+- [Quick Start](#quick-start)
+- [Automatic Updates](#automatic-updates)
+- [How It Works](#how-it-works)
+- [Live UI: Capsule & Aux Pane](#live-ui-capsule--aux-pane)
+- [CLI Reference](#cli-reference)
+- [Configuration](#configuration)
+- [Verification & Privacy](#verification--privacy)
+- [Repository Index](#repository-index)
+- [Maintainers & License](#maintainers--license)
+
+---
+
+## Quick Start
+
+Requirements: **Node.js >= 22** and Antigravity installed locally.
+
+```bash
+git clone https://github.com/luck7x/agy-ember.git
+cd agy-ember
+node bin/ember.mjs install
 ```
-ember status        # what is warm, what is hibernating, what tripped
-ember warm 45       # time budget in minutes (this is the only knob you need)
+
+Then finish setup in two steps:
+
+1. Open **Antigravity → Plugins** and enable **agy-ember**.
+2. Arm the scheduler with your time budget (in minutes):
+
+```bash
+node bin/ember.mjs warm 45
+```
+
+> **Note**: Antigravity starts a plugin sidecar as soon as its directory exists under `~/.gemini/config/plugins/agy-ember`. Fresh installs default to `armed: false`—nothing talks to the language server or spends quota until you run `warm`, `on`, or toggle it on in the UI.
+
+---
+
+## Automatic Updates
+
+`agy-ember` includes built-in GitHub version checks and in-place updates:
+
+- **Background check**: The sidecar checks `luck7x/agy-ember` GitHub Releases / Tags every 6 hours (disable anytime via `autoUpdateCheck=false`).
+- **In-app prompt & one-click update**: When a newer version is published, the capsule pill displays an update badge and the expanded card shows an update bar. Clicking **「立即更新」** pulls and deploys the new files into the plugin directory and restarts the sidecar (the in-page capsule hot-swaps automatically).
+- **CLI update**:
+
+```bash
+node bin/ember.mjs update --check   # Check GitHub without modifying files
+node bin/ember.mjs update           # Pull / download and deploy the latest version
+node bin/ember.mjs update --force   # Force update from the GitHub archive
+```
+
+When `.ember-install.json` points to a clean Git checkout, `ember update` runs `git pull --ff-only` and re-installs. For standalone archive installs without `.git`, it downloads and unpacks the official `.tar.gz` directly in Node, validates core entrypoints, and updates the plugin directory while keeping `plugin_data/agy-ember/` untouched.
+
+---
+
+## How It Works
+
+```text
+  ACTIVE ──(idle & ctx >= 120K)──▶ WARM ──(every ttl * 0.85)──▶ ping ─▶ revert
+    │                               │
+    │                               └──(window end & ctx >= 180K, hot)──▶ PREHEAT_COMPACT ──▶ HIBERNATING
+    └──(breaker trips)──▶ TRIPPED                                                                   │
+                                                                                                    ▼
+                                                                                    handoff/<cid>.json + .md
+                                                                                   (one-shot systemMessage)
+```
+
+1. **Idle-anchored time budget**: The clock starts only when the agent settles back to `IDLE` (anchored on `finishedGeneratingAt`), defaulting to **45 minutes**, with optional per-window overrides right inside the card.
+2. **Per-model TTL learning & template replay**: Each model maintains its own learner bucket (`state.learners[model]`) with calibrated floors and ceilings so transient replica misses do not collapse long-cache models. Real `SendUserCascadeMessage` request templates captured from the renderer are replayed byte-for-byte on keep-alive pings to preserve prefix identity.
+3. **Three-tier circuit breakers**:
+   - **Quota floor** (`minQuotaPercent`, default 25%): Evaluates the lowest available fraction across the model, 5-hour window, and 7-day window. Workspace / Team admin-managed accounts without numeric quota fractions skip legacy placeholder percentages and guard on real upstream `429` limits instead.
+   - **Marginal cost** (`costPerPingThreshold`, default 0.2%): Waits for two settled quota samples before tripping, and never blames high-hit, minimal-input pings for concurrent quota drops from other sessions.
+   - **Cache hit rate** (`hitRateThreshold`, default 50%): Trips immediately if a ping stops hitting the cache.
+4. **Hot compaction & lossless handoff**: Near the end of the budget window (or early after 6 idle minutes when context exceeds `320K`), `/compact` runs while the cache is still hot and verifies a `CHECKPOINT` step. File paths, line ranges, and commands are indexed beforehand and injected once via the `PreInvocation` hook.
+
+---
+
+## Live UI: Capsule & Aux Pane
+
+Both surfaces read the exact same view model (`src/ui-state.mjs`):
+
+- **Floating Capsule (Shadow DOM)**: Passively attaches to Antigravity chat pages via DevTools (`DevToolsActivePort`), tracks split-pane focus in real time, supports drag-to-corner persistence across restarts, and keeps host CSS completely isolated.
+- **Native Aux Pane**: Served directly by the sidecar over local HTTP (`ember ui --serve` for standalone preview), acting as the fallback when CDP is unavailable.
+
+| Pill readout | Meaning |
+| :--- | :--- |
+| `保温 38分 · 235K · 99%` | Actively keeping the session warm with latest cache hit rate |
+| `27K · 余温 03:40` | Below warming threshold, natural cache warmth remaining |
+| `27K · 🔥后台1` | Current pane needs no warming; 1 background session is active |
+| `已暂停 · 额度 11%` | Circuit breaker tripped; waiting for reset or next turn |
+| `可更新` badge | Newer GitHub release available; open card to update |
+
+---
+
+## CLI Reference
+
+The sidecar and CLI share `ember.lock`, preventing concurrent writes or duplicate pings.
+
+```text
+ember status [--json]                  Show pool, breakpoints, and update state
+ember warm [minutes] [--conversation]  Set budget and arm the scheduler
+ember hibernate [--conversation]       Save handoff breakpoint and sleep now
+ember handoff [id] [--refresh]         Print or rebuild handoff index
+ember daemon [--once]                  Run scheduler loop in foreground
+ember on | off                         Arm/enable or disarm/disable paid activity
+ember config [key=value ...]           Inspect or update persisted config
+ember clear-trip                       Clear tripped circuit breakers
+ember audit [-n 20]                    Show recent paid/protection audit log
+ember install [--dry-run]              Deploy plugin into Antigravity directory
+ember update [--check] [--force]       Check GitHub and install updates
+ember ui [--json]                      Probe live capsule health via CDP
+ember ui --serve [--port 17381]        Serve panel locally over HTTP
 ```
 
 ---
 
-## Why this exists
-
-Every turn of a long conversation re-sends the whole prefix to the model. Providers cache that
-prefix, so a conversation you touched 30 seconds ago costs a fraction of a conversation you
-touched an hour ago. Two things break that:
-
-1. the cache expires while you are away, and the next message pays a full cold read;
-2. compaction happens *after* the cache died, so the compaction itself pays a full cold read.
-
-agy-ember fixes both by staying on a clock instead of a ping count: it appends one tiny message
-inside the cache window, reads the real token usage, and reverts the message. When the budget
-window is about to close it compacts **while the cache is still hot**, then writes a handoff index
-and goes to sleep.
-
-## What it does not do
-
-| Not this | Why |
-| :-- | :-- |
-| DOM / CSS / renderer injection | needs CDP, collides with other plugins, breaks on every UI release |
-| MCP server | would add tool definitions to every request — the exact cost this project removes |
-| `has_web_ui: true` / iframe | steals an aux-pane slot from other plugins; `ember status` is enough |
-| editing `~/.gemini/config/config.json` | enabling a plugin is a user action in the UI |
-| pinging while you are typing | the conversation is `RUNNING`; a ping would fight the model |
-| compacting after the window closed | cold cache → the compaction costs more than it saves |
-| multi-account, SSH, proxy, i18n, memory, subagents | nothing to do with cache economics |
-
-## How it works
-
-```
-        ┌─────────────────────────── one conversation at a time ───────────────────────────┐
-        │                                                                                  │
-  ACTIVE ──you went quiet, ctx ≥ 120k──▶ WARM ──every ttl×0.85──▶ ping ─▶ revert ──▶ WARM
-        │                                  │                                             │
-        │                                  └── last 15% of the window ──▶ PREHEAT_COMPACT ──▶ HIBERNATING
-        │                                        (ctx ≥ 180k, cache still hot)                 │
-        └── guard trips ──▶ TRIPPED   (no more paid calls until you clear it)                 │
-                                                                                              ▼
-                                                                      handoff/<cid>.json + .md
-                                                                      one-shot systemMessage
-```
-
-1. **Cheap observation.** `GetAllCascadeTrajectories` costs ~5 KB for the whole account and
-   carries `stepCount`, `status` and `lastUserInputTime`. Full trajectories (1.6 MB for 132 steps)
-   are read once, when a conversation is attached, never in the loop.
-2. **The ping.** One appended user message (`Reply OK only. Do not call any tools.`) with the
-   conversation's own `cascadeConfig`. Appending at the tail cannot invalidate the prefix.
-3. **The revert.** `RevertToCascadeStep` back to the step index captured before the ping, then a
-   `stepCount` check. A failed revert is a hygiene problem, not a cache problem, so it retries
-   twice and then records `dirtyTail` instead of escalating.
-4. **The usage read.** `GetCascadeTrajectorySteps` on the tail (~6 KB) returns
-   `metadata.modelUsage` with `inputTokens` and `cacheReadTokens` — the real cost of the ping.
-5. **The guard.** Three tiers, hard to soft: monthly quota floor (25%), marginal cost per ping
-   (0.2% of what was left), cache hit rate (<50%). Quota deltas are only trusted when two reads
-   25 s apart agree.
-6. **The compaction.** There is no `CompactConversation` RPC in this build; the only path is the
-   system slash command, sent the way the composer sends it. Success requires a `CHECKPOINT` step —
-   otherwise it is reported as a failure and never retried blind.
-7. **The handoff.** `VIEW_FILE` / `RUN_COMMAND` / edit steps carry paths, line ranges, cwd and exit
-   codes. It is written **before** the compaction runs (a future server may prune old steps once a
-   checkpoint exists), rendered into a ≤300-character `systemMessage`, injected **once** through the
-   `PreInvocation` hook, plus a `metadata.user_markdown` line that only you can see.
-8. **The idle clock.** A user message does not start the window: a long tool chain keeps refreshing
-   the cache by itself, so the clock starts when the agent actually settles to idle. At that point
-   the context size, model and cascade config are re-read from the tail (~6 KB + one generator
-   entry), because the conversation may have grown past the warming threshold or the user may have
-   switched models mid-flight.
-9. **Per-model TTL.** Each model gets its own learner bucket (`state.learners[model]`), so warming a
-   Carbon conversation cannot drag a Neon estimate down. Before the first observation a model starts
-   from its own plateau — Carbon 120 s, Neon 204 s, anything else 300 s — and the tiers reach up to
-   1 h for explicit-cache models.
-
-## Live UI: capsule + panel
-
-Two surfaces, one view model (`src/ui-state.mjs`), so they can never disagree. Both have **two
-screens**: a status screen with three numbers and at most two buttons, and a ⚙ settings screen where
-every input lives. There is no form on the first screen.
-
-**The capsule** rides inside the chat page: one `<div id="ember-capsule-host">` with an
-`attachShadow({mode:'open'})` root and nothing else. No global stylesheet, no host class names, no
-React tree edits, no `.lnk` changes. It appears only when `DevToolsActivePort` exists and a chat
-page is present, and it re-mounts itself after a reload (`Page.addScriptToEvaluateOnNewDocument`).
-
-```
-● 保温 38分 · 235K · 99%   +1      ← this conversation is being kept warm, one more behind it
-● 27K · 余温 3:40                 ← small conversation, cache still warm, nothing to do
-● 27K · 免保                      ← small and cold
-● 27K · 🔥后台1                   ← small, cold, one long conversation kept warm behind it
-● 已暂停 · 额度 11%               ← tripped
-● 保活已关                        ← disabled
-```
-
-- the view **follows the focused pane**: in a split view the URL contains both conversation ids and
-  never changes when you move between panes, so focus is tracked with `focusin` + `pointerdown`
-  (capture, passive, host clicks ignored) plus history hooks and a 350 ms poll. A click in the right
-  pane switches the pill in well under 50 ms, and a `[左窗 · 210K] [右窗 · 93K ●]` bar above the card
-  shows both panes (click the other tab to preview it)
-- drag it anywhere (position persisted in `localStorage`), click to open, collapse to a mini flame dot
-- the countdown ticks locally once a second; the sidecar pushes real state every ~3 s
-
-**The panel** is the same thing as a native Aux Pane view (`has_web_ui: true`,
-`SIDECAR_UI_ENTRYPOINT_AUX_PANE`), served from the sidecar's own port. It works with CDP disabled,
-over a remote session, or in a hardened build.
-
-Both surfaces expose:
-
-- **主视图**: the conversation in this window — title, `Neon High · 额度 59%`, and three numbers:
-  当前上下文 (with `已压缩 · 免保活` / `已达标 · 保活中` / `对话运行中（缓存实时热）`), 缓存状态
-  (`热 · 3:42后过期` / `98%命中 · 2:10后续命` / `已冷却`), 保活剩余 (`38:15 / 45分` or `无需保活`);
-  then one or two contextual buttons, and the background pool `正在保活的会话 (N)` — strictly only
-  conversations that are warming with an open window above the gate, or running above the gate
-- **⚙ 设置**: 保活时长 (15/30/45/60/90分 + input), 自动起跳门槛 (K), 同时保活上限 (1–5), 到期趁热
-  压缩 (amber toggle + K), 最低额度底线 (slider + synced number), 高级阈值, the capsule switch, and the
-  last five *spending* events (续命 / 压缩 / 冬眠 / 熔断 only — no internal bookkeeping)
-- the popup is 352 px wide with `overflow-x: hidden`, `min-width: 0` on every flex/grid child and a
-  thin dark-gold scrollbar: there is no horizontal scrolling, by construction
-
-### Why a CDP binding instead of HTTP
-
-The renderer is `https://127.0.0.1:50812`. Measured on this build, its CSP is
-`frame-ancestors 'self' …` only — no `connect-src`, no `default-src` — so an HTTP call to a loopback
-sidecar port would in fact be allowed, and loopback is exempt from mixed-content blocking. We still
-use `Runtime.addBinding` + `Runtime.evaluate` because it is strictly better: one WebSocket, zero
-polling from the page, zero CSP surface, and the same channel already needed to inject the UI.
-
-```bash
-node bin/ember.mjs ui            # DevTools discovery + live capsule health per chat page
-node bin/ember.mjs ui --serve    # serve the panel over plain HTTP (no Antigravity needed)
-```
-
-## Install
-
-```bash
-node bin/ember.mjs install          # copies into ~/.gemini/config/plugins/agy-ember
-```
-
-Then enable **agy-ember** in Antigravity → Plugins, and arm it once:
-
-```bash
-node bin/ember.mjs warm 45          # arms ember and sets the time budget
-```
-
-**Installing is not arming.** Antigravity starts a plugin's sidecar as soon as the directory
-exists, so an unarmed ember does no language-server work at all — it idles and logs one line telling
-you to arm it. Nothing spends quota until you say so. `ember off` disarms again.
-
-`config.json` is never touched by this project.
-
-Requirements: Node ≥ 22, Antigravity 2.38.0 (the version every contract in `docs/PROTOCOL.md` was
-measured against). Zero runtime dependencies.
-
-## CLI
-
-```
-ember status [--json]                 warm / hibernating / tripped conversations
-ember warm [minutes] [--conversation] set the time budget and re-arm the window
-ember hibernate [--conversation]      stop now and write the handoff index
-ember handoff [id] [--refresh]        print or regenerate the handoff index
-ember daemon [--once]                 run the scheduler in this terminal
-ember on | off                        enable / disable all paid activity
-ember config [key=value ...]          show or change config
-ember clear-trip                      forget a tripped guard
-ember audit [-n 20]                   recent paid actions (ids and numbers only)
-ember install [--dry-run]             deploy the plugin
-ember ui [--json]                    capsule health on the live chat page (CDP, read-only)
-ember ui --serve [--port 17381]      serve the panel over plain HTTP
-```
-
-The sidecar and `ember daemon` share one file lock, so running both never double-spends.
-
 ## Configuration
 
+Adjustable via **⚙ Settings** in the UI or `ember config key=value`:
+
+### Warming & Compaction
+
 | Key | Default | Meaning |
-| :-- | :-- | :-- |
-| `targetWarmMinutes` | `45` | quota budget for warming — a ceiling, not a promise |
-| `warmMinTokens` | `120000` | do not warm conversations smaller than this |
-| `hotCompactEnabled` | `true` | compact during the last stretch of the window |
-| `hotCompactMinTokens` | `180000` | and only once the context is this big |
-| `heavyCompactMinTokens` | `320000` | heavy conversations compact early instead of pinging at 390K |
-| `heavyCompactIdleMinutes` | `6` | …once the user has been idle this long (cache still warm) |
-| `maxConcurrentSessions` | `0` | how many conversations are kept warm at once — `0` = no limit (every eligible one), `1`–`10` caps it |
-| `minQuotaPercent` | `25` | remaining quota floor; below it, no paid pings |
+| :--- | :--- | :--- |
+| `targetWarmMinutes` | `45` | Global default warming budget in minutes |
+| `warmMinTokens` | `120000` | Minimum context size before auto-warming starts |
+| `maxConcurrentSessions` | `0` | Concurrent warm session limit (`0` = unlimited) |
+| `hotCompactEnabled` | `true` | Compact while hot at the end of the budget window |
+| `hotCompactMinTokens` | `180000` | Minimum context size for hot compaction |
+| `heavyCompactMinTokens` | `320000` | Early heavy-context compaction threshold |
+| `heavyCompactIdleMinutes` | `6` | Idle minutes before heavy-context compaction runs |
 
-The floor uses the lowest of the model's raw quota and the live **5-hour / weekly** buckets when
-available. Both windows appear in the card when reported. Switching accounts discards the old
-quota snapshot and clears account-related trips without waking historical conversations. Your next
-message clears stale cache-miss and marginal-cost trips. A high-hit ping with little fresh input
-is not blamed for account-wide quota movement during another turn.
+### Quotas & Breakers
 
-The settings gear exposes the heavy-context threshold and idle time. Manual hot compaction is only
-offered while the cache is warm and eligible; otherwise the action saves a breakpoint. Successful
-compaction refreshes the context count immediately.
-| `costPerPingThreshold` | `0.002` | a ping costing more than 0.2% of what was left is a full-price read |
-| `hitRateThreshold` | `0.5` | below this cache-hit share the ping warmed nothing |
-| `quotaSettleMs` | `25000` | settlement delay before a quota delta is trusted |
-| `ttlFallbackMs` | `240000` | starting TTL for a model with no observations (Carbon 110 s, Neon 165 s are built in; Gemini caps at 150/210/300 s) |
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `minQuotaPercent` | `25` | Remaining quota floor percentage |
+| `costPerPingThreshold` | `0.002` | Max allowed remaining-quota fraction spent per ping |
+| `hitRateThreshold` | `0.5` | Minimum cache-hit ratio before tripping |
+| `quotaSettleMs` | `25000` | Settlement delay before trusting a quota delta |
 
-| `showCapsule` | `true` | show the floating capsule in the chat page |
+### UI & Updates
 
-`EMBER_LOG_LEVEL=silent|error|warn|info|debug` controls stderr. All logs go to stderr; stdout
-belongs to the hook and the CLI.
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `showCapsule` | `true` | Show the floating capsule in chat pages |
+| `autoUpdateCheck` | `true` | Automatically check GitHub every 6 hours |
 
-## Verify it yourself
+Set `EMBER_LOG_LEVEL=silent|error|warn|info|debug` to control `stderr` logging.
+
+---
+
+## Verification & Privacy
 
 ```bash
-node --test "tests/*.test.mjs"     # 310 offline tests, no network, no quota
-node bin/probe-ls.mjs              # live contract check against your language server
-node bin/ember.mjs status          # what the scheduler believes right now
-node scripts/check-upstream.mjs    # did the peer project learn something new?
+node --test "tests/*.test.mjs"   # Offline test suite (no network, no quota)
+node bin/probe-ls.mjs            # Verify language-server RPC contract after upgrades
 ```
 
-`bin/probe-ls.mjs` is the first thing to run after an Antigravity upgrade. It reads only, and
-reports one line per contract that ember depends on. `--write <conversationId>` additionally
-exercises the ping/revert path, but it spends real quota, so it never runs by default.
+- **Local conversation privacy**: All scheduler calls hit `localhost` only. Pings send one fixed sentence (`Reply OK only. Do not call any tools.`) and revert immediately. `state.json` and `audit.jsonl` never record prompts, file contents, command outputs, or credentials.
+- **Outbound network scope**: The only outbound requests are read-only `GET` checks to public GitHub endpoints (`src/update.mjs`) for version tags and release archives, containing zero conversation IDs, machine metadata, or account state. Set `autoUpdateCheck=false` to stay strictly offline.
 
-## Privacy
+---
 
-No content ever leaves your machine. The plugin talks to `localhost` only, sends one fixed
-sentence per ping, and writes audit lines containing ids, token counts and decisions — never
-prompts, file bodies or command output. See `docs/SAFETY.md`.
+## Repository Index
 
-## License
+```text
+agy-ember/
+├── assets/          # Floating capsule UI (capsule.js) and logo
+├── bin/             # CLI entrypoint (ember.mjs) and contract probe (probe-ls.mjs)
+├── docs/            # Architecture, RPC protocol notes, and safety matrix
+│   ├── ARCHITECTURE.md
+│   ├── PROTOCOL.md
+│   └── SAFETY.md
+├── hooks/           # One-shot PreInvocation handoff injector
+├── scripts/         # Upstream baseline diffing helper
+├── sidecars/        # Antigravity sidecar entry and manifest
+├── src/             # Scheduler, TTL learner, quota, update checker, and view model
+├── tests/           # Offline unit test suite
+└── CHANGELOG.md     # Release notes
+```
 
-MIT. Ideas and thresholds borrowed from peers are credited file-by-file in `NOTICE`.
+---
+
+## Maintainers & License
+
+- **Author & Maintainer**: [luck7x](https://github.com/luck7x)
+- **License**: [MIT](LICENSE)
+- **Acknowledgements**: Cache-TTL estimation and breaker ideas derived from peer open-source work are credited file-by-file in [NOTICE](NOTICE). Issues and pull requests are welcome.

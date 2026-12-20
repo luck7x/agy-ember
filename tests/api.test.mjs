@@ -135,6 +135,8 @@ test('every advertised action is reachable and safe', async () => {
         now: () => NOW,
         hibernate: async () => {},
         compact: async () => ({ ok: true }),
+        checkUpdate: async () => ({ ok: true, hasUpdate: false }),
+        applyUpdate: async () => ({ ok: true, updated: false, upToDate: true }),
       }),
       panelHtml: renderPanelHtml,
       now: () => NOW,
@@ -267,7 +269,7 @@ test('validatePatch whitelists the UI-writable keys', () => {  assert.equal(vali
   assert.equal(validatePatch({ targetWarmMinutes: 30, evil: true }).ok, false);
   assert.equal(validatePatch(null).ok, false);
   assert.equal(validatePatch([]).ok, false);
-  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'showCapsule']) {
+  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'showCapsule', 'autoUpdateCheck']) {
     assert.equal(WRITABLE_CONFIG.has(key), true, key);
   }
 });
