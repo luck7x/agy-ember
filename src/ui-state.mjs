@@ -229,7 +229,9 @@ export function summarizeAudit(event) {
     }
     case 'trip':
       return event.reason === 'budget_floor'
-        ? `剩余额度 ${Number.isFinite(event.quotaPercent) ? `${event.quotaPercent.toFixed(1)}%` : '—'} 低于保护线`
+        ? (Number.isFinite(event.quotaPercent)
+          ? `剩余额度 ${event.quotaPercent.toFixed(1)}% 低于保护线`
+          : '上游限流/额度已达上限')
         : TRIP_REASON_TEXT[event.reason] ?? '已触发保护';
     case 'compact':
       return event.ok ? `已压缩 · ${event.handoffFiles ?? 0} 个文件锚点` : `压缩失败：${TRIP_REASON_TEXT[event.reason] ?? '未知原因'}`;
@@ -333,7 +335,7 @@ export function capsuleOf({ status, armed, enabled, view, pool, config }) {
   if (armed === false) return { text: '保活已关', tone: 'off', badge: null };
   if (status === UI_STATUS.TRIPPED) {
     const reason = view?.tripReason === 'budget_floor'
-      ? `额度 ${view.budgetText ?? '—'}`
+      ? (view?.budgetText && view.budgetText !== '—' && view.budgetText !== 'Team 托管' ? `额度 ${view.budgetText}` : '触发限流')
       : TRIP_REASON_TEXT[view?.tripReason] ?? '已触发保护';
     return { text: `已暂停 · ${reason}`, tone: 'tripped', badge: null };
   }
@@ -370,12 +372,16 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
 
   const currentModelQuota = modelQuota(quota, record?.model);
   const modelBudget = budgetPercent(quota, record?.model);
-  const budget = Number.isFinite(modelBudget) ? modelBudget : record?.budgetPercent;
+  const budget = quota ? modelBudget : (Number.isFinite(modelBudget) ? modelBudget : record?.budgetPercent);
   const label = currentModelQuota?.label ?? record?.modelLabel ?? null;
-  const budgetText = formatPercent(budget);
+  const adminManagedQuota = quota?.quotaMode === 'admin_managed' && !Number.isFinite(budget);
+  const budgetText = adminManagedQuota ? 'Team 托管' : formatPercent(budget);
   const { fiveHourFraction, sevenDayFraction } = currentModelQuota ?? {};
   const quotaDetail = Number.isFinite(fiveHourFraction) && Number.isFinite(sevenDayFraction)
     ? ` (5h ${formatPercent(fiveHourFraction, { asFraction: true })} · 7天 ${formatPercent(sevenDayFraction, { asFraction: true })})` : '';
+  const tripReasonText = record?.tripReason === 'budget_floor' && !Number.isFinite(budget)
+    ? '上游限流保护 (429)'
+    : (TRIP_REASON_TEXT[record?.tripReason] ?? '已触发保护');
   // Which hit rate is worth showing: the ping inside *this* window if there is one, otherwise the
   // user's own latest turn. A 0% from yesterday's cold ping must never describe today's conversation.
   const settledAt = Date.parse(record?.settledAt ?? '');
@@ -480,7 +486,9 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       model: modelTextOf({ label, model: record.model }),
       modelLabel: label ? modelTextOf({ label }) : modelTextOf({ model: record.model }),
       modelShort: modelShortOf(label ?? modelTextOf({ model: record.model })),
-      modelText: `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · 额度 ${budgetText}${quotaDetail}`,
+      modelText: adminManagedQuota
+        ? `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · Team 托管配额`
+        : `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · 额度 ${budgetText}${quotaDetail}`,
       budgetText,
       contextTokens,
       contextText: formatTokens(contextTokens),
@@ -540,7 +548,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
           : record.paused === true
             ? '已手动暂停'
             : record.state === 'TRIPPED'
-              ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护')
+              ? tripReasonText
               : hibernatedAboveGate
                 ? hibernateLabel
                 : '无需保活',
@@ -551,13 +559,13 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
           : record.paused === true
             ? '已手动暂停'
             : record.state === 'TRIPPED'
-              ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护')
+              ? tripReasonText
               : hibernatedAboveGate
                 ? hibernateLabel
                 : (customWarmMinutes !== null ? `本窗 ${customWarmMinutes}分` : '无需保活'),
       progress: warming ? windowProgress({ record, config, now }) : 0,
       tripReason: record.tripReason ?? null,
-      tripText: record.tripReason ? (TRIP_REASON_TEXT[record.tripReason] ?? '已触发保护') : null,
+      tripText: record.tripReason ? tripReasonText : null,
       notice: record.awaitingAccountWarm === true
         ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
         : record.contextOverCacheLimit === true

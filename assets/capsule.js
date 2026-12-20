@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.5.2';
+  const VERSION = '3.5.3';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -495,6 +495,9 @@
 
   function reportQuotaGroups(raw, observedAt) {
     if (!Array.isArray(raw) || !raw.length) return;
+    const hasNumericBuckets = raw.some((group) => Array.isArray(group?.buckets)
+      && group.buckets.some((bucket) => bucket && !bucket.disabled && Number.isFinite(Number(bucket.remainingFraction))));
+    if (!hasNumericBuckets) return;
     const groups = raw.slice(0, 16).map((group) => ({
       displayName: group?.displayName,
       buckets: Array.isArray(group?.buckets) ? group.buckets.slice(0, 16).map((bucket) => ({

@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.5.3] — 2026-12-20
+
+Root-cause fix for Google Workspace / Gemini Teams accounts (`ws-gemini-teams-standard-tier`) falsely reading `1%` quota and tripping `budget_floor`:
+
+- **Do not fall back to legacy Codeium `1%` placeholder on Team or schema-aware accounts (`src/quota.mjs`)**:
+  - Team/Workspace accounts omit numeric per-model fractions (`clientModelConfigs[].quotaInfo: {}`) and return `buckets: []` with admin-managed notices in `RetrieveUserQuotaSummary`, while `planStatus` still carries the static Codeium stub (`500 / 50000 = 1%`).
+  - Added `quotaMode` (`per_model` | `buckets` | `admin_managed` | `unavailable` | `legacy`) in `parseUserStatus()` and `mergeQuotaGroups()`; `budgetPercent()` now returns `null` for `admin_managed` and `unavailable` accounts instead of reporting the bogus `1%` placeholder.
+- **Automatic recovery from false `1%` trips and unmetered Team 429s (`src/scheduler.mjs`)**:
+  - `tickConversation()` now automatically recovers stale `budget_floor` trips on unmetered accounts when no `429 quota_exhausted` error occurred (`lastPingErrorKind !== 'quota_exhausted'`), and clears Team `429` `budget_floor` trips once a user's own turn completes normally with usage.
+- **Clear Team quota labeling & quiet renderer polling (`src/ui-state.mjs`, `assets/capsule.js`)**:
+  - `buildUiState()` ignores stale `record.budgetPercent` when live `quota` reports `admin_managed`, showing `Team 托管配额` on the model subline instead of `额度 1%`, and `reportQuotaGroups()` skips empty-bucket Team summaries.
+
 ## [3.5.2] — 2026-12-17
 
 Root-cause fix for capsule always starting minimized after Antigravity restarts and click/drag interaction resilience:

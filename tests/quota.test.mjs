@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  accountHashOf, budgetPercent, formatQuota, isSettled, marginalRatio, modelQuota, parseUserStatus, sampleSettled,
+  accountHashOf, budgetPercent, formatQuota, isSettled, marginalRatio, mergeQuotaGroups, modelQuota, parseUserStatus, sampleSettled,
 } from '../src/quota.mjs';
 
 const fixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'userstatus.json'), 'utf8'));
@@ -120,4 +120,58 @@ test('an exhausted model reports 0%, which must trip the guard', () => {
     },
   });
   assert.equal(budgetPercent(empty, 'MODEL_PLACEHOLDER_M532'), 0);
+});
+
+test('Workspace Team accounts with empty quotaInfo and admin-managed quota summaries never fall back to the 1% Codeium stub', () => {
+  const teamStatus = {
+    userStatus: {
+      email: 'member@example.org',
+      userTier: {
+        id: 'ws-gemini-teams-standard-tier',
+        name: 'Gemini Teams Standard',
+        description: 'Gemini Teams Standard',
+      },
+      planStatus: {
+        planInfo: {
+          planName: 'Pro',
+          teamsTier: 'TEAMS_TIER_PRO',
+          monthlyPromptCredits: 50000,
+          monthlyFlowCredits: 150000,
+        },
+        availablePromptCredits: 500,
+        availableFlowCredits: 100,
+      },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini Helium (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M559' }, modelId: 'gemini-helium-xhigh', quotaInfo: {} },
+        ],
+      },
+    },
+  };
+  const teamGroups = [
+    { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.', buckets: [] },
+    { displayName: 'Third-Party Models', description: 'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.', buckets: [] },
+  ];
+
+  const parsed = parseUserStatus(teamStatus);
+  assert.equal(parsed.isTeamTier, true);
+  assert.equal(parsed.quotaMode, 'admin_managed');
+  assert.equal(budgetPercent(parsed, 'MODEL_PLACEHOLDER_M559'), null);
+
+  const merged = mergeQuotaGroups(parsed, teamGroups);
+  assert.equal(merged.quotaMode, 'admin_managed');
+  assert.equal(budgetPercent(merged, 'MODEL_PLACEHOLDER_M559'), null);
+  assert.equal(formatQuota(merged, 'MODEL_PLACEHOLDER_M559'), 'quota: team-managed');
+
+  // Even a non-team account with modern quotaInfo: {} + 500/50000 stub must return null, never 1%.
+  const missingFractions = parseUserStatus({
+    userStatus: {
+      planStatus: { planInfo: { monthlyPromptCredits: 50000 }, availablePromptCredits: 500 },
+      cascadeModelConfigData: {
+        clientModelConfigs: [{ label: 'Gemini Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: {} }],
+      },
+    },
+  });
+  assert.equal(missingFractions.quotaMode, 'unavailable');
+  assert.equal(budgetPercent(missingFractions, 'MODEL_PLACEHOLDER_M532'), null);
 });

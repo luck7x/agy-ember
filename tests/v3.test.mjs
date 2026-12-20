@@ -1617,6 +1617,108 @@ test('RESOURCE_EXHAUSTED (429) ping error trips budget_floor immediately instead
   assert.equal(state.conversations['cid-429'].tripReason, 'budget_floor');
 });
 
+test('Team account auto-recovers from false 1% budget_floor trips and clears real 429 trips on user turn settle', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4 });
+  const teamUserStatus = {
+    userStatus: {
+      email: 'team@example.org',
+      userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+      planStatus: { planInfo: { monthlyPromptCredits: 50000, teamsTier: 'TEAMS_TIER_PRO' }, availablePromptCredits: 500 },
+      cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini Helium (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M559' }, quotaInfo: {} }] },
+    },
+  };
+  const teamQuotaSummary = {
+    response: {
+      groups: [
+        { displayName: 'Gemini Models', description: 'Your Gemini usage draws from your quota, managed by your administrator.', buckets: [] },
+      ],
+    },
+  };
+
+  // Case 1: falsely tripped with stale 1% (no 429 error) -> recovers immediately on next tick
+  const state = {
+    version: 9,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {},
+    conversations: {
+      'cid-team': rec({
+        cascadeId: 'cid-team',
+        model: 'MODEL_PLACEHOLDER_M559',
+        modelLabel: 'Gemini Helium (XHigh)',
+        budgetPercent: 1,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.TRIPPED,
+        tripReason: 'budget_floor',
+        lastPingErrorKind: null,
+        stepCount: 20,
+        lastUserInputStepIndex: 18,
+        lastUserInputTime: new Date(NOW - 5 * 60000).toISOString(),
+        settledAt: new Date(NOW - 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 60000).toISOString(),
+        lastTouchAt: new Date(NOW - 60000).toISOString(),
+        nextPingAt: new Date(NOW + 120000).toISOString(),
+        windowEndsAt: new Date(NOW + 40 * 60000).toISOString(),
+        contextTokens: 151000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M559', toolConfig: {} } },
+      }),
+    },
+  };
+
+  const ls = {
+    async getUserStatus() { return teamUserStatus; },
+    async getUserQuotaSummary() { return teamQuotaSummary; },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-team': { stepCount: 20, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 18, lastUserInputTime: new Date(NOW - 5 * 60000).toISOString() },
+        },
+      };
+    },
+  };
+
+  const res = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.notEqual(res.reason, 'tripped:budget_floor');
+  assert.equal(state.conversations['cid-team'].state, SCHEDULER_STATE.WARM);
+  assert.equal(state.conversations['cid-team'].tripReason, null);
+  assert.equal(state.conversations['cid-team'].budgetPercent, null);
+
+  // Case 2: real 429 stays tripped while idle, then clears when user completes a healthy turn
+  Object.assign(state.conversations['cid-team'], {
+    state: SCHEDULER_STATE.TRIPPED,
+    tripReason: 'budget_floor',
+    lastPingErrorKind: 'quota_exhausted',
+  });
+  const stillTripped = await tick({ ls, state, config: cfg, now: NOW + 5000, save: false, reload: false, audit: false });
+  assert.equal(stillTripped.reason, 'tripped:budget_floor');
+  assert.equal(state.conversations['cid-team'].state, SCHEDULER_STATE.TRIPPED);
+
+  // Simulate user turn advancing stepCount and completing with cached usage
+  const lsSettled = {
+    ...ls,
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-team': { stepCount: 24, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 21, lastUserInputTime: new Date(NOW + 10000).toISOString() },
+        },
+      };
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M559', toolConfig: {} } } } },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { generatorModel: 'MODEL_PLACEHOLDER_M559', modelUsage: { inputTokens: '3000', cacheReadTokens: '150000', outputTokens: '120' } } },
+        ],
+      };
+    },
+  };
+  await tick({ ls: lsSettled, state, config: cfg, now: NOW + 15000, save: false, reload: false, audit: false });
+  await tick({ ls: lsSettled, state, config: cfg, now: NOW + 20000, save: false, reload: false, audit: false });
+  assert.equal(state.conversations['cid-team'].state, SCHEDULER_STATE.WARM);
+  assert.equal(state.conversations['cid-team'].tripReason, null);
+});
+
 test('upstream offline defers hot compaction instead of failing it prematurely', async () => {
   const cfg = normalizeConfig({ warmMinTokens: 100000, hotCompactEnabled: true, hotCompactMinTokens: 160000 });
   const prevTouch = NOW - 100000;

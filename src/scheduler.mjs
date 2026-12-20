@@ -954,6 +954,8 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
       // is genuinely above the server's limit, pinging would only buy cold reads — say so instead.
       const usage = refreshed.usage;
       const cached = Number(usage?.cacheReadTokens ?? 0);
+      const userTurnProducedUsage = usage !== null && usage !== undefined
+        && (cached > 0 || Number(usage.inputTokens ?? 0) > 0 || Number(usage.outputTokens ?? 0) > 0);
       const continued = Number.isFinite(record.turnGapMs) && record.turnGapMs < 120000;
       const huge = (record.contextTokens ?? 0) > SERVER_CACHE_LIMIT_TOKENS;
       if (!cached && continued && huge && record.settledAfterAccountSwitch !== true && record.compactedRecently !== true) {
@@ -978,8 +980,12 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
       record.consecutiveCacheMisses = 0;
       record.consecutivePingErrors = 0;
 
-      // A previous ping's hit and cost no longer describe this user turn.
-      if (record.state === SCHEDULER_STATE.TRIPPED && SOFT_TRIPS.has(record.tripReason)) {
+      // A previous ping's hit and cost no longer describe this user turn. Also on unmetered
+      // accounts (e.g. Team admin-managed quota where no numeric floor exists), a successful user
+      // turn proves a previous 429 rate-limit has lifted.
+      const clearUnmeteredBudgetFloor = record.tripReason === 'budget_floor'
+        && Boolean(quota) && record.budgetPercent === null && userTurnProducedUsage;
+      if (record.state === SCHEDULER_STATE.TRIPPED && (SOFT_TRIPS.has(record.tripReason) || clearUnmeteredBudgetFloor)) {
         record.state = SCHEDULER_STATE.WARM;
         record.tripReason = null;
       }
@@ -1037,13 +1043,23 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
   const quotaPercent = record.budgetPercent;
 
   // (a) budget_floor clears itself the moment the real budget is back above the floor — a new
-  // account, or a lowered slider. cache_miss clears on the user's next message; marginal_cost
-  // stays sticky on purpose.
-  if (record.state === SCHEDULER_STATE.TRIPPED && record.tripReason === 'budget_floor'
-    && Number.isFinite(quotaPercent) && quotaPercent >= config.minQuotaPercent) {
-    record.state = SCHEDULER_STATE.WARM;
-    record.tripReason = null;
-    if (audit) appendAudit(auditEvent('recover', { cascadeId: active.cascadeId, reason: 'budget_recovered', budgetPercent: quotaPercent }, { now: nowMs }));
+  // account, or a lowered slider. On unmetered accounts (e.g. Workspace Teams where no numeric
+  // quota exists), any stale floor trip not caused by a real 429 exhaustion clears automatically.
+  // cache_miss clears on the user's next message; marginal_cost stays sticky on purpose.
+  if (record.state === SCHEDULER_STATE.TRIPPED && record.tripReason === 'budget_floor') {
+    const numericRecovered = Number.isFinite(quotaPercent) && quotaPercent >= config.minQuotaPercent;
+    const unmeteredClear = Boolean(quota) && quotaPercent === null && record.lastPingErrorKind !== 'quota_exhausted';
+    if (numericRecovered || unmeteredClear) {
+      record.state = SCHEDULER_STATE.WARM;
+      record.tripReason = null;
+      if (audit) {
+        appendAudit(auditEvent('recover', {
+          cascadeId: active.cascadeId,
+          reason: numericRecovered ? 'budget_recovered' : 'budget_unmetered',
+          budgetPercent: quotaPercent,
+        }, { now: nowMs }));
+      }
+    }
   }
 
   // Settle the previous ping before deciding whether we can send another paid action.

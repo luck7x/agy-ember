@@ -46,7 +46,21 @@ export function parseUserStatus(json) {
   const monthlyFlowCredits = toNumber(info.monthlyFlowCredits);
   const availableFlowCredits = toNumber(plan.availableFlowCredits);
 
-  const models = (status.cascadeModelConfigData?.clientModelConfigs ?? []).map((entry) => {
+  const tierObj = status.userTier && typeof status.userTier === 'object' ? status.userTier : null;
+  const userTierId = typeof tierObj?.id === 'string' ? tierObj.id.trim() : '';
+  const userTierName = typeof tierObj?.name === 'string'
+    ? tierObj.name.trim()
+    : (typeof status.userTier === 'string' ? status.userTier.trim() : '');
+  const isTeamTier = /^ws-|workspace|enterprise/i.test(`${userTierId} ${userTierName}`)
+    || Boolean(tierObj && /teams/i.test(`${userTierId} ${userTierName}`))
+    || info.isTeams === true
+    || info.isEnterprise === true;
+
+  const rawConfigs = status.cascadeModelConfigData?.clientModelConfigs ?? [];
+  const hasQuotaSchema = rawConfigs.some((entry) => entry && typeof entry.quotaInfo === 'object' && entry.quotaInfo !== null);
+  const isLegacyCodeiumStub = availablePromptCredits === 500 && monthlyPromptCredits === 50000;
+
+  const models = rawConfigs.map((entry) => {
     const rawFraction = toNumber(entry.quotaInfo?.remainingFraction);
     return {
       label: entry.label ?? '',
@@ -58,9 +72,20 @@ export function parseUserStatus(json) {
     };
   });
 
+  const hasModelFractions = models.some((entry) => Number.isFinite(entry.remainingFraction));
+  const quotaMode = hasModelFractions
+    ? 'per_model'
+    : (isTeamTier
+      ? 'admin_managed'
+      : (hasQuotaSchema || isLegacyCodeiumStub ? 'unavailable' : 'legacy'));
+
   return {
     planName: info.planName ?? '',
     userTier: status.userTier ?? '',
+    userTierId,
+    userTierName,
+    isTeamTier,
+    quotaMode,
     accountHash: accountHashOf({ email: status.email, userId: status.userId ?? status.user_id, name: status.name }),
     monthlyPromptCredits,
     availablePromptCredits,
@@ -143,7 +168,14 @@ export function mergeQuotaGroups(parsed, groups) {
     }
     pools.set(displayName, windows);
   }
-  if (!pools.size) return parsed;
+  if (!pools.size) {
+    if (!Array.isArray(groups) || !groups.length) return parsed;
+    const adminText = groups.some((group) => /admin|pay-as-you-go|managed/i.test(`${group?.displayName ?? ''} ${group?.description ?? ''}`));
+    const quotaMode = parsed.quotaMode === 'per_model'
+      ? 'per_model'
+      : (parsed.isTeamTier || adminText ? 'admin_managed' : 'unavailable');
+    return { ...parsed, quotaMode, hasQuotaGroupsSummary: true };
+  }
   const models = (parsed.models ?? []).map((entry) => {
     const identity = `${entry.label} ${entry.model} ${entry.modelId}`;
     const pool = /argon/i.test(identity) && pools.has('argon') ? 'argon'
@@ -152,7 +184,7 @@ export function mergeQuotaGroups(parsed, groups) {
     return { ...entry, ...quotaWindows(entry.rawFraction ?? entry.remainingFraction, short, weekly) };
   });
   const fallback = [...pools.values()].map(({ short, weekly }) => quotaWindows(null, short, weekly));
-  return { ...parsed, models, groupFallback: fallback };
+  return { ...parsed, models, groupFallback: fallback, quotaMode: 'buckets', hasQuotaGroupsSummary: true };
 }
 
 /**
@@ -177,7 +209,10 @@ export function budgetPercent(parsed, model = null) {
     .filter(Number.isFinite);
   if (fractions.length) return Math.min(...fractions) * 100;
 
-  return parsed.promptPercent ?? parsed.flowPercent ?? null;
+  if (parsed.quotaMode === 'legacy' || parsed.quotaMode === undefined) {
+    return parsed.promptPercent ?? parsed.flowPercent ?? null;
+  }
+  return null;
 }
 
 /** Δ as a share of what was left before the ping. */
@@ -237,7 +272,9 @@ export function formatQuota(parsed, model = null) {
   if (!parsed) return 'quota: unavailable';
   const entry = model ? modelQuota(parsed, model) : worstModelQuota(parsed);
   const percent = budgetPercent(parsed, model);
-  if (!Number.isFinite(percent)) return 'quota: unknown';
+  if (!Number.isFinite(percent)) {
+    return parsed.quotaMode === 'admin_managed' ? 'quota: team-managed' : 'quota: unknown';
+  }
   const label = entry?.label;
   return `quota: ${percent.toFixed(1)}%${label ? ` (${label})` : ''}`;
 }

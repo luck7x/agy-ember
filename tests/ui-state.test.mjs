@@ -293,3 +293,44 @@ test('windowProgress is clamped to 0..1', () => {
   assert.ok(Math.abs(windowProgress({ record: rec, config: { targetWarmMinutes: 45 }, now: NOW }) - 0.5) < 0.02);
   assert.equal(windowProgress({ record: { windowEndsAt: 'nope' }, config, now: NOW }), 0);
 });
+
+test('Team admin-managed quota clears stale 1% UI values and labels quota cleanly', () => {
+  const ui = buildUiState({
+    state: stateWith({
+      model: 'MODEL_PLACEHOLDER_M559',
+      modelLabel: 'Gemini Helium (XHigh)',
+      budgetPercent: 1,
+      state: 'WARM',
+    }),
+    config,
+    quota: {
+      quotaMode: 'admin_managed',
+      models: [{ model: 'MODEL_PLACEHOLDER_M559', label: 'Gemini Helium (XHigh)', remainingFraction: null }],
+    },
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(ui.view.modelText, 'Gemini Helium XHigh · Team 托管配额');
+  assert.equal(ui.view.budgetText, 'Team 托管');
+  assert.equal(ui.view.canHotCompact, true);
+
+  const tripped429 = buildUiState({
+    state: stateWith({
+      model: 'MODEL_PLACEHOLDER_M559',
+      modelLabel: 'Gemini Helium (XHigh)',
+      budgetPercent: 1,
+      state: 'TRIPPED',
+      tripReason: 'budget_floor',
+    }),
+    config,
+    quota: {
+      quotaMode: 'admin_managed',
+      models: [{ model: 'MODEL_PLACEHOLDER_M559', label: 'Gemini Helium (XHigh)', remainingFraction: null }],
+    },
+    audit: [{ type: 'trip', at: new Date(NOW).toISOString(), reason: 'budget_floor', quotaPercent: null }],
+    now: NOW,
+  });
+  assert.equal(tripped429.capsule.text, '已暂停 · 触发限流');
+  assert.equal(tripped429.view.tripText, '上游限流保护 (429)');
+  assert.equal(tripped429.audit[0].summary, '上游限流/额度已达上限');
+});
