@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.6.0';
+  const VERSION = '3.6.1';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -501,7 +501,12 @@
   function reportQuotaGroups(raw, observedAt) {
     if (!Array.isArray(raw) || !raw.length) return;
     const hasNumericBuckets = raw.some((group) => Array.isArray(group?.buckets)
-      && group.buckets.some((bucket) => bucket && !bucket.disabled && Number.isFinite(Number(bucket.remainingFraction))));
+      && group.buckets.some((bucket) => {
+        if (!bucket || bucket.disabled) return false;
+        if (bucket.remainingFraction !== undefined && bucket.remainingFraction !== null && Number.isFinite(Number(bucket.remainingFraction))) return true;
+        return Boolean((bucket.resetTime || Number.isFinite(Number(bucket.resetTimeMs)))
+          && (bucket.window === '5h' || bucket.window === 'weekly' || /5h|weekly|week|7d/i.test(String(bucket.bucketId ?? ''))));
+      }));
     if (!hasNumericBuckets) return;
     const groups = raw.slice(0, 16).map((group) => ({
       displayName: group?.displayName,
@@ -1615,7 +1620,7 @@
           <div class="audit" data-f="audit"></div>
         </div>
         <div class="line" style="margin-top:8px;margin-bottom:2px">
-          <span class="lbl" data-f="ver">版本 v3.6.0</span>
+          <span class="lbl" data-f="ver">版本 v3.6.1</span>
           <span class="ctl"><button class="pillbtn" data-f="upd-check">检查更新</button></span>
         </div>
         <div class="note" data-f="note"></div>

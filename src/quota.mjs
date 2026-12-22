@@ -133,7 +133,15 @@ function quotaWindows(raw, short = null, weekly = null) {
   };
 }
 
-const thirdParty = /claude|gpt|openai|\b3p\b/i;
+const thirdParty = /claude|gpt|openai|third[-_\s]?party|\b3p\b/i;
+
+function poolOfText(identity, { allowDefaultGemini = false } = {}) {
+  const text = String(identity ?? '');
+  if (/argon/i.test(text)) return 'argon';
+  if (thirdParty.test(text) || /opus|sonnet|haiku/i.test(text)) return '3p';
+  if (allowDefaultGemini || /gemini/i.test(text)) return 'gemini';
+  return null;
+}
 
 /** Project untrusted page data onto known pool names and quota fields only. */
 export function sanitizeQuotaGroups(groups) {
@@ -141,15 +149,25 @@ export function sanitizeQuotaGroups(groups) {
   return groups.slice(0, 16).flatMap((group) => {
     if (!Array.isArray(group?.buckets)) return [];
     const identity = `${group.displayName ?? ''} ${group.buckets.map((bucket) => bucket?.bucketId ?? '').join(' ')}`;
-    const pool = /argon/i.test(identity) ? 'argon' : thirdParty.test(identity) ? '3p' : /gemini/i.test(identity) ? 'gemini' : null;
+    const pool = poolOfText(identity);
     if (!pool) return [];
+    const groupText = `${group?.displayName ?? ''} ${group?.description ?? ''}`;
     const buckets = group.buckets.slice(0, 16).flatMap((bucket) => {
-      const remainingFraction = toNumber(bucket?.remainingFraction);
-      if (!bucket || bucket.disabled || remainingFraction === null || remainingFraction < 0 || remainingFraction > 1) return [];
+      if (!bucket || bucket.disabled) return [];
+      const resetTimeMs = toNumber(bucket.resetTimeMs) ?? (Number.isFinite(Date.parse(bucket.resetTime)) ? Date.parse(bucket.resetTime) : null);
+      const rawFraction = toNumber(bucket?.remainingFraction);
+      const bucketText = `${bucket?.bucketId ?? ''} ${bucket?.window ?? ''} ${bucket?.displayName ?? ''} ${bucket?.description ?? ''}`;
+      // Proto3 JSON may omit scalar 0 on an active window once remainingFraction hits 0.
+      const protoZeroExhausted = rawFraction === null
+        && resetTimeMs !== null
+        && (bucket?.window === '5h' || bucket?.window === 'weekly' || /5h|weekly|week|7d/i.test(bucketText))
+        && !/admin|pay-as-you-go|managed|unlimited/i.test(`${groupText} ${bucketText}`);
+      const remainingFraction = rawFraction !== null ? rawFraction : (protoZeroExhausted ? 0 : null);
+      if (remainingFraction === null || remainingFraction < 0 || remainingFraction > 1) return [];
       return [{
         bucketId: `${pool}-${isWeekly(bucket) ? 'weekly' : '5h'}`,
         remainingFraction,
-        resetTimeMs: toNumber(bucket.resetTimeMs) ?? (Number.isFinite(Date.parse(bucket.resetTime)) ? Date.parse(bucket.resetTime) : null),
+        resetTimeMs,
       }];
     });
     return buckets.length ? [{ displayName: pool, buckets }] : [];
@@ -168,23 +186,37 @@ export function mergeQuotaGroups(parsed, groups) {
     }
     pools.set(displayName, windows);
   }
+  const adminPools = new Set();
+  if (Array.isArray(groups)) {
+    for (const group of groups.slice(0, 16)) {
+      const groupPool = poolOfText(`${group?.displayName ?? ''} ${(group?.buckets ?? []).map((b) => b?.bucketId ?? '').join(' ')}`);
+      if (!groupPool || pools.has(groupPool)) continue;
+      const text = `${group?.displayName ?? ''} ${group?.description ?? ''}`;
+      if (!group?.buckets?.length || /admin|pay-as-you-go|managed/i.test(text)) {
+        adminPools.add(groupPool);
+      }
+    }
+  }
   if (!pools.size) {
     if (!Array.isArray(groups) || !groups.length) return parsed;
     const adminText = groups.some((group) => /admin|pay-as-you-go|managed/i.test(`${group?.displayName ?? ''} ${group?.description ?? ''}`));
     const quotaMode = parsed.quotaMode === 'per_model'
       ? 'per_model'
       : (parsed.isTeamTier || adminText ? 'admin_managed' : 'unavailable');
-    return { ...parsed, quotaMode, hasQuotaGroupsSummary: true };
+    return { ...parsed, quotaMode, adminPools: [...adminPools], hasQuotaGroupsSummary: true };
   }
   const models = (parsed.models ?? []).map((entry) => {
     const identity = `${entry.label} ${entry.model} ${entry.modelId}`;
-    const pool = /argon/i.test(identity) && pools.has('argon') ? 'argon'
-      : thirdParty.test(identity) || /opus|sonnet|haiku/i.test(identity) ? '3p' : 'gemini';
+    const detected = poolOfText(identity, { allowDefaultGemini: true });
+    const pool = detected === 'argon' && !pools.has('argon') && !adminPools.has('argon') ? 'gemini' : detected;
     const { short, weekly } = pools.get(pool) ?? {};
-    return { ...entry, ...quotaWindows(entry.rawFraction ?? entry.remainingFraction, short, weekly) };
+    const merged = quotaWindows(entry.rawFraction ?? entry.remainingFraction, short, weekly);
+    const adminManaged = merged.remainingFraction === null && !pools.has(pool)
+      && (adminPools.has(pool) || (parsed.isTeamTier === true && pool === '3p'));
+    return { ...entry, ...merged, adminManaged };
   });
   const fallback = [...pools.values()].map(({ short, weekly }) => quotaWindows(null, short, weekly));
-  return { ...parsed, models, groupFallback: fallback, quotaMode: 'buckets', hasQuotaGroupsSummary: true };
+  return { ...parsed, models, groupFallback: fallback, adminPools: [...adminPools], quotaMode: 'buckets', hasQuotaGroupsSummary: true };
 }
 
 /**
@@ -201,8 +233,13 @@ export function mergeQuotaGroups(parsed, groups) {
 export function budgetPercent(parsed, model = null) {
   if (!parsed) return null;
 
-  const own = model ? modelQuota(parsed, model)?.remainingFraction : null;
-  if (Number.isFinite(own)) return own * 100;
+  const ownEntry = model ? modelQuota(parsed, model) : null;
+  if (Number.isFinite(ownEntry?.remainingFraction)) return ownEntry.remainingFraction * 100;
+  if (ownEntry?.adminManaged) return null;
+  if (model && Array.isArray(parsed.adminPools)) {
+    const modelPool = poolOfText(model, { allowDefaultGemini: true });
+    if (modelPool && parsed.adminPools.includes(modelPool)) return null;
+  }
 
   const fractions = [...(parsed.models ?? []), ...(parsed.groupFallback ?? [])]
     .map((entry) => entry.remainingFraction)
@@ -273,7 +310,7 @@ export function formatQuota(parsed, model = null) {
   const entry = model ? modelQuota(parsed, model) : worstModelQuota(parsed);
   const percent = budgetPercent(parsed, model);
   if (!Number.isFinite(percent)) {
-    return parsed.quotaMode === 'admin_managed' ? 'quota: team-managed' : 'quota: unknown';
+    return entry?.adminManaged || parsed.quotaMode === 'admin_managed' ? 'quota: team-managed' : 'quota: unknown';
   }
   const label = entry?.label;
   return `quota: ${percent.toFixed(1)}%${label ? ` (${label})` : ''}`;

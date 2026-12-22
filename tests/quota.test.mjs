@@ -175,3 +175,57 @@ test('Workspace Team accounts with empty quotaInfo and admin-managed quota summa
   assert.equal(missingFractions.quotaMode, 'unavailable');
   assert.equal(budgetPercent(missingFractions, 'MODEL_PLACEHOLDER_M532'), null);
 });
+
+test('Team accounts with 5h + weekly Gemini buckets read numeric windows while keeping PAYG 3P unmetered', () => {
+  const parsed = parseUserStatus({
+    userStatus: {
+      email: 'member@example.org',
+      userTier: { id: 'ws-gemini-teams-standard-tier', name: 'Gemini Teams Standard' },
+      planStatus: { planInfo: { planName: 'Pro', teamsTier: 'TEAMS_TIER_PRO', monthlyPromptCredits: 50000 }, availablePromptCredits: 500 },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: 'Gemini Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, modelId: 'gemini-4-neon-high', quotaInfo: {} },
+          { label: 'Claude Sonnet 4.5 (Thinking)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M427' }, modelId: 'claude-sonnet', quotaInfo: {} },
+        ],
+      },
+    },
+  });
+  const merged = mergeQuotaGroups(parsed, [
+    {
+      displayName: 'Gemini Models',
+      buckets: [
+        { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.8841107, resetTime: '2026-12-29T05:06:34Z' },
+        { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.5438891, resetTime: '2026-12-22T10:06:34Z' },
+      ],
+    },
+    {
+      displayName: 'Third-Party Models',
+      description: 'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+    },
+  ]);
+
+  assert.equal(merged.quotaMode, 'buckets');
+  assert.ok(Math.abs(budgetPercent(merged, 'MODEL_PLACEHOLDER_M532') - 54.38891) < 1e-9);
+  assert.equal(modelQuota(merged, 'MODEL_PLACEHOLDER_M532').limitingWindow, '5h');
+  assert.equal(budgetPercent(merged, 'MODEL_PLACEHOLDER_M427'), null, 'PAYG 3P must not borrow Gemini 5h quota');
+  assert.equal(formatQuota(merged, 'MODEL_PLACEHOLDER_M427'), 'quota: team-managed');
+
+  // Exhausted 5h bucket with proto3-omitted remainingFraction (0) + active resetTime must read as 0%.
+  const exhausted5h = mergeQuotaGroups(parsed, [
+    {
+      displayName: 'Gemini Models',
+      buckets: [
+        { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.88, resetTime: '2026-12-29T05:06:34Z' },
+        { bucketId: 'gemini-5h', window: '5h', resetTime: '2026-12-22T10:06:34Z' },
+      ],
+    },
+  ]);
+  assert.equal(budgetPercent(exhausted5h, 'MODEL_PLACEHOLDER_M532'), 0);
+  assert.equal(modelQuota(exhausted5h, 'MODEL_PLACEHOLDER_M532').fiveHourPercent, 0);
+
+  // Explicit "Third-Party Models" label with numeric buckets is mapped to 3p instead of dropped.
+  const numeric3p = mergeQuotaGroups(parsed, [
+    { displayName: 'Third-Party Models', buckets: [{ bucketId: 'third-party-5h', window: '5h', remainingFraction: 0.42 }] },
+  ]);
+  assert.ok(Math.abs(budgetPercent(numeric3p, 'MODEL_PLACEHOLDER_M427') - 42) < 1e-9);
+});

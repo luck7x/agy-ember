@@ -370,3 +370,60 @@ test('capsuleOf and buildUiState surface available updates cleanly until dismiss
   assert.equal(dismissed.update.dismissed, true);
   assert.equal(dismissed.capsule.badge, null);
 });
+
+test('Team mixed pools render 5h + weekly windows for Gemini and Team托管 for PAYG 3P models', () => {
+  const mixedQuota = {
+    quotaMode: 'buckets',
+    isTeamTier: true,
+    models: [
+      {
+        model: 'MODEL_PLACEHOLDER_M532',
+        label: 'Gemini Neon (High)',
+        remainingFraction: 0.5438891,
+        fiveHourFraction: 0.5438891,
+        sevenDayFraction: 0.8841107,
+        adminManaged: false,
+      },
+      {
+        model: 'MODEL_PLACEHOLDER_M427',
+        label: 'Claude Sonnet 4.5',
+        remainingFraction: null,
+        fiveHourFraction: null,
+        sevenDayFraction: null,
+        adminManaged: true,
+      },
+    ],
+  };
+
+  const geminiUi = buildUiState({
+    state: stateWith({ model: 'MODEL_PLACEHOLDER_M532', modelLabel: 'Gemini Neon (High)', state: 'WARM' }),
+    config,
+    quota: mixedQuota,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(geminiUi.view.modelText, 'Gemini Neon High · 额度 54% (5h 54% · 7天 88%)');
+  assert.equal(geminiUi.view.budgetText, '54%');
+
+  const claudeUi = buildUiState({
+    state: stateWith({ model: 'MODEL_PLACEHOLDER_M427', modelLabel: 'Claude Sonnet 4.5', state: 'WARM' }),
+    config,
+    quota: mixedQuota,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(claudeUi.view.modelText, 'Sonnet 4.5 · Team 托管配额');
+  assert.equal(claudeUi.view.budgetText, 'Team 托管');
+
+  const singleWindowUi = buildUiState({
+    state: stateWith({ model: 'MODEL_PLACEHOLDER_M532', modelLabel: 'Gemini Neon (High)', state: 'WARM' }),
+    config,
+    quota: {
+      quotaMode: 'buckets',
+      models: [{ model: 'MODEL_PLACEHOLDER_M532', label: 'Gemini Neon (High)', remainingFraction: 0.54, fiveHourFraction: 0.54, sevenDayFraction: null }],
+    },
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(singleWindowUi.view.modelText, 'Gemini Neon High · 额度 54% (5h 54%)');
+});

@@ -17,7 +17,7 @@ import { effectiveWarmMinutes } from './ttl.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '3.6.0';
+export const VERSION = '3.6.1';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([

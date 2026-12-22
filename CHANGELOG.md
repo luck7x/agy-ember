@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.1] — 2026-12-22
+
+Harden Team mixed-pool quota handling alongside the new Team 5h + weekly quota windows:
+
+- **Mixed-pool isolation (`src/quota.mjs`, `src/ui-state.mjs`)**:
+  - When a Team account exposes numeric `5h` and `weekly` buckets for `Gemini Models` while keeping `Third-Party Models` as pay-as-you-go (no buckets), Third-Party models remain marked `adminManaged` (`Team 托管配额`) instead of borrowing Gemini's 5h quota or tripping `budget_floor` when Gemini's 5h runs low.
+  - Recognized `Third-Party Models` / `third-party` identifiers in `sanitizeQuotaGroups()` and `mergeQuotaGroups()`.
+- **Proto3 exhausted-zero & single-window resilience (`src/quota.mjs`, `assets/capsule.js`, `src/ui-state.mjs`)**:
+  - Handled active `5h` / `weekly` quota buckets where `remainingFraction` is `0` omitted by proto3 JSON serialization (while `resetTime` is present), and formatted single-window `(5h XX%)` / `(7天 XX%)` details cleanly when only one bucket is present.
+
 ## [3.6.0] — 2026-12-20
 
 Added built-in GitHub update notifications, one-click / CLI self-update, and reorganized bilingual docs:

@@ -384,11 +384,14 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   const modelBudget = budgetPercent(quota, record?.model);
   const budget = quota ? modelBudget : (Number.isFinite(modelBudget) ? modelBudget : record?.budgetPercent);
   const label = currentModelQuota?.label ?? record?.modelLabel ?? null;
-  const adminManagedQuota = quota?.quotaMode === 'admin_managed' && !Number.isFinite(budget);
+  const adminManagedQuota = !Number.isFinite(budget) && (currentModelQuota?.adminManaged === true || quota?.quotaMode === 'admin_managed');
   const budgetText = adminManagedQuota ? 'Team 托管' : formatPercent(budget);
   const { fiveHourFraction, sevenDayFraction } = currentModelQuota ?? {};
-  const quotaDetail = Number.isFinite(fiveHourFraction) && Number.isFinite(sevenDayFraction)
-    ? ` (5h ${formatPercent(fiveHourFraction, { asFraction: true })} · 7天 ${formatPercent(sevenDayFraction, { asFraction: true })})` : '';
+  const windowParts = [
+    Number.isFinite(fiveHourFraction) ? `5h ${formatPercent(fiveHourFraction, { asFraction: true })}` : null,
+    Number.isFinite(sevenDayFraction) ? `7天 ${formatPercent(sevenDayFraction, { asFraction: true })}` : null,
+  ].filter(Boolean);
+  const quotaDetail = windowParts.length ? ` (${windowParts.join(' · ')})` : '';
   const tripReasonText = record?.tripReason === 'budget_floor' && !Number.isFinite(budget)
     ? '上游限流保护 (429)'
     : (TRIP_REASON_TEXT[record?.tripReason] ?? '已触发保护');
