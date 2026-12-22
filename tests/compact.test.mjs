@@ -78,3 +78,52 @@ test('an error step is surfaced with the server message', async () => {
   assert.equal(result.reason, 'compact_error');
   assert.match(result.error, /quota exhausted/);
 });
+
+test('user message arriving mid-compact aborts immediately as user_interrupted instead of hanging 180 s', async () => {
+  let t = 0;
+  const stepClock = () => { t += 2000; return t; };
+  const ls = fakeLs([
+    { type: STEP.USER_INPUT, userInput: { items: [{ item: { slashCommand: { info: { name: 'compact' } } } }] } },
+    { type: STEP.USER_INPUT, userInput: { items: [{ text: 'continue working on section 2' }] } },
+  ]);
+  const result = await compactConversation({
+    ls,
+    cascadeId: 'cid-1',
+    config: normalizeConfig({ compactTimeoutMs: 180000, pollIntervalMs: 2000 }),
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 10,
+    now: stepClock,
+    sleepImpl: async () => {},
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(result.checkpoint, false);
+  assert.ok(t < 10000, `expected immediate interrupt exit, elapsed=${t}`);
+});
+
+test('IDLE trajectory with no checkpoint fails fast instead of blocking for 180 s', async () => {
+  let t = 0;
+  const stepClock = () => { t += 5000; return t; };
+  const ls = {
+    sent: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() { return { steps: [{ type: STEP.USER_INPUT }] }; },
+    async getAllCascadeTrajectories() {
+      return { trajectorySummaries: { 'cid-1': { stepCount: 11, status: 'CASCADE_RUN_STATUS_IDLE' } } };
+    },
+  };
+  const result = await compactConversation({
+    ls,
+    cascadeId: 'cid-1',
+    config: normalizeConfig({ compactTimeoutMs: 180000, pollIntervalMs: 5000 }),
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 10,
+    now: stepClock,
+    sleepImpl: async () => {},
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'no_checkpoint');
+  assert.ok(t < 45000, `expected fail-fast well below 180 s, elapsed=${t}`);
+});

@@ -1955,3 +1955,259 @@ test('v9 migration rescues Neon learner trapped at 60 s and marks saved cascadeC
   assert.equal(migrated.conversations['cid-trapped'].pingIntervalMs, Math.round(165000 * 0.85));
   assert.equal(migrated.conversations['cid-trapped'].cascadeConfigStale, true);
 });
+
+test('2-replica alternating Hit->Miss->Hit->Miss thrash trips cache_miss on the 2nd cold ping in the same window', async () => {
+  const cfg = normalizeConfig({ targetWarmMinutes: 45, warmMinTokens: 100000, pingSettleTimeoutMs: 5000, pollIntervalMs: 1000 });
+  const state = {
+    version: 9,
+    armed: true,
+    accountHash: null,
+    viewCascadeId: 'cid-thrash',
+    activeCascadeId: 'cid-thrash',
+    config: cfg,
+    learners: { MODEL_PLACEHOLDER_M532: { ttlMs: 165000, samples: 6, label: 'Gemini 4 Neon (High)', history: [] } },
+    conversations: {
+      'cid-thrash': rec({
+        cascadeId: 'cid-thrash',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 30,
+        lastUserInputStepIndex: 28,
+        lastUserInputTime: new Date(NOW - 5 * 60000).toISOString(),
+        settledAt: new Date(NOW - 4 * 60000).toISOString(),
+        lastValidPingAt: new Date(NOW - 110000).toISOString(),
+        lastTouchAt: new Date(NOW - 110000).toISOString(),
+        validPingsInWindow: 1,
+        coldPingsInWindow: 0,
+        consecutiveCacheMisses: 0,
+        turnHitRate: 0.98,
+        ttlMs: 165000,
+        pingIntervalMs: 140250,
+        nextPingAt: new Date(NOW - 1000).toISOString(),
+        windowEndsAt: new Date(NOW + 40 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 38 * 60000).toISOString(),
+        contextTokens: 113000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+
+  let pingNum = 0;
+  const usages = [
+    // Ping 1: cold replica (15% hit) -> forgiven ONCE (evictionRewarmed)
+    { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '96000', cacheReadTokens: '17273', outputTokens: '20' },
+    // Ping 2: warm replica (98% hit) -> resets consecutiveCacheMisses to 0, but coldPingsInWindow stays 1!
+    { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '2050', cacheReadTokens: '111200', outputTokens: '20' },
+    // Ping 3: cold replica again (15% hit) -> coldPingsInWindow becomes 2 -> MUST trip cache_miss!
+    { model: 'MODEL_PLACEHOLDER_M532', inputTokens: '96000', cacheReadTokens: '17273', outputTokens: '20' },
+  ];
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.8 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-thrash': { stepCount: 30, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 28, lastUserInputTime: new Date(NOW - 5 * 60000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { pingNum += 1; },
+    async getTrajectorySteps() {
+      return { steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: usages[pingNum - 1] } }] };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  const conv = state.conversations['cid-thrash'];
+  const r1 = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(r1.reason, 'ping_ok');
+  assert.equal(conv.coldPingsInWindow, 1);
+  assert.ok(conv.pendingQuotaCheck, 'single evictionRewarmed cold ping must still schedule marginal_cost check');
+  assert.equal(conv.pendingQuotaCheck.evictionRewarmed, true);
+
+  // Settle quota at 0 marginal drop: evictionRewarmed ping must NOT re-trip cache_miss on settled quota!
+  const settle1 = await processPendingQuotaCheck({
+    ls, state, record: conv, config: cfg,
+    summaries: [{ cascadeId: 'cid-thrash', stepCount: 30, status: 'CASCADE_RUN_STATUS_IDLE' }],
+    now: Date.parse(conv.pendingQuotaCheck.dueAt) + 1000, audit: false,
+  });
+  assert.equal(settle1.stage, 'first');
+  const settle2 = await processPendingQuotaCheck({
+    ls, state, record: conv, config: cfg,
+    summaries: [{ cascadeId: 'cid-thrash', stepCount: 30, status: 'CASCADE_RUN_STATUS_IDLE' }],
+    now: Date.parse(conv.pendingQuotaCheck.dueAt) + 1000, audit: false,
+  });
+  assert.equal(settle2.stage, 'settled');
+  assert.equal(conv.state, SCHEDULER_STATE.WARM, 'cheap isolated eviction stays warm after quota settles');
+
+  // Ping 2 hits warm replica: consecutiveCacheMisses resets to 0, coldPingsInWindow remains 1.
+  const t2 = Date.parse(conv.nextPingAt) + 1000;
+  const r2 = await tick({ ls, state, config: cfg, now: t2, save: false, reload: false, audit: false });
+  assert.equal(r2.reason, 'ping_ok');
+  assert.equal(conv.consecutiveCacheMisses, 0);
+  assert.equal(conv.coldPingsInWindow, 1);
+
+  // Ping 3 hits cold replica again: 2nd cold ping in same window MUST trip cache_miss immediately!
+  const t3 = Date.parse(conv.nextPingAt) + 1000;
+  const r3 = await tick({ ls, state, config: cfg, now: t3, save: false, reload: false, audit: false });
+  assert.equal(r3.reason, 'ping_tripped:cache_miss');
+  assert.equal(conv.state, SCHEDULER_STATE.TRIPPED);
+  assert.equal(conv.tripReason, 'cache_miss');
+  assert.equal(conv.coldPingsInWindow, 2);
+});
+
+test('evictionRewarmed cold ping still trips marginal_cost when settled quota drops past threshold', async () => {
+  const cfg = normalizeConfig({ costPerPingThreshold: 0.002, quotaSettleMs: 1000 });
+  const conv = rec({
+    cascadeId: 'cid-cost',
+    model: 'MODEL_PLACEHOLDER_M532',
+    state: SCHEDULER_STATE.WARM,
+    pendingQuotaCheck: {
+      beforeFraction: 0.8,
+      dueAt: new Date(NOW - 1000).toISOString(),
+      firstSample: 0.78, // 2.5% drop (> 0.2%)
+      usage: { inputTokens: '327000', cacheReadTokens: '17283', outputTokens: '20' },
+      evictionRewarmed: true,
+      accountHash: null,
+      totalStepsAtPing: 30,
+      stepsAtPing: { 'cid-cost': 30 },
+    },
+  });
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini 4 Neon (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' }, quotaInfo: { remainingFraction: 0.78 } }],
+          },
+        },
+      };
+    },
+  };
+  const state = { accountHash: null, conversations: { 'cid-cost': conv } };
+  const res = await processPendingQuotaCheck({
+    ls, state, record: conv, config: cfg,
+    summaries: [{ cascadeId: 'cid-cost', stepCount: 30, status: 'CASCADE_RUN_STATUS_IDLE' }],
+    now: NOW, audit: false,
+  });
+  assert.equal(res.stage, 'settled');
+  assert.equal(conv.state, SCHEDULER_STATE.TRIPPED);
+  assert.equal(conv.tripReason, 'marginal_cost');
+});
+
+test('failed heavy compaction does not arm bogus handoff or loop, and fast pool pings execute before slow compacts', async () => {
+  const cfg = normalizeConfig({
+    targetWarmMinutes: 45,
+    warmMinTokens: 100000,
+    hotCompactEnabled: true,
+    hotCompactMinTokens: 200000,
+    heavyCompactMinTokens: 260000,
+    heavyCompactIdleMinutes: 5,
+    compactTimeoutMs: 2000,
+    pingSettleTimeoutMs: 2000,
+    pollIntervalMs: 1000,
+  });
+  const state = {
+    version: 9,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: {},
+    conversations: {
+      // Conversation A is newer (lastUserInputTime) and due for heavy_hot_compaction (331K, idle 6 min).
+      'cid-compact-a': rec({
+        cascadeId: 'cid-compact-a',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 50,
+        lastUserInputStepIndex: 48,
+        lastUserInputTime: new Date(NOW - 6 * 60000).toISOString(),
+        settledAt: new Date(NOW - 6 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 6 * 60000).toISOString(),
+        lastValidPingAt: new Date(NOW - 60000).toISOString(),
+        lastTouchAt: new Date(NOW - 60000).toISOString(),
+        ttlMs: 165000,
+        pingIntervalMs: 140000,
+        nextPingAt: new Date(NOW + 80000).toISOString(),
+        windowEndsAt: new Date(NOW + 39 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 37 * 60000).toISOString(),
+        contextTokens: 331000,
+        handoffMessage: '',
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+      // Conversation B is older but needs an urgent fast keep-warm ping!
+      'cid-ping-b': rec({
+        cascadeId: 'cid-ping-b',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        stepCount: 40,
+        lastUserInputStepIndex: 38,
+        lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+        settledAt: new Date(NOW - 10 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 10 * 60000).toISOString(),
+        lastValidPingAt: new Date(NOW - 120000).toISOString(),
+        lastTouchAt: new Date(NOW - 120000).toISOString(),
+        ttlMs: 165000,
+        pingIntervalMs: 140000,
+        nextPingAt: new Date(NOW - 1000).toISOString(),
+        windowEndsAt: new Date(NOW + 35 * 60000).toISOString(),
+        expiringAt: new Date(NOW + 33 * 60000).toISOString(),
+        contextTokens: 198000,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
+      }),
+    },
+  };
+
+  const order = [];
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-compact-a': { stepCount: 50, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 48, lastUserInputTime: new Date(NOW - 6 * 60000).toISOString() },
+          'cid-ping-b': { stepCount: 40, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 38, lastUserInputTime: new Date(NOW - 10 * 60000).toISOString() },
+        },
+      };
+    },
+    async getCascadeTrajectory() {
+      return {
+        trajectory: {
+          steps: [{ type: 'CORTEX_STEP_TYPE_VIEW_FILE', viewFile: { absolutePathUri: 'file:///repo/app.mjs', endLine: 40, numLines: 40 } }],
+        },
+      };
+    },
+    async sendUserCascadeMessage(body) {
+      order.push(body.cascadeId);
+    },
+    async getTrajectorySteps(cid) {
+      if (cid === 'cid-ping-b') {
+        return { steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { inputTokens: '2100', cacheReadTokens: '195000', outputTokens: '20' } } }] };
+      }
+      // cid-compact-a never produces a checkpoint (failed compaction).
+      return { steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }] };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+
+  assert.deepEqual(order, ['cid-ping-b', 'cid-compact-a'], 'fast ping on B must run BEFORE slow compact on A');
+  const convA = state.conversations['cid-compact-a'];
+  assert.equal(convA.handoffMessage, '', 'failed compact must never arm bogus handoffMessage on an uncompacted session');
+  assert.equal(convA.compactFailedAtStepIndex, 50, 'records failed stepCount so decide() does not infinite-loop');
+  assert.equal(convA.state, SCHEDULER_STATE.WARM, 'still-hot heavy session stays WARM instead of prematurely hibernating');
+  assert.notEqual(
+    decide({ record: convA, config: cfg, nowMs: NOW + 10000 }).action,
+    'compact',
+    'decide() skips automatic compact while stepCount matches compactFailedAtStepIndex',
+  );
+});

@@ -266,7 +266,31 @@ export function loadState(file = statePath(), now = Date.now(), { strict = false
   return defaultState(now);
 }
 
+/**
+ * Preserve one-shot `PreInvocation` injection markers written concurrently by the hook process
+ * while an async sidecar `tick()` was holding an older in-memory snapshot of the same handoff cycle.
+ */
+export function mergeConcurrentHookState(state, diskData) {
+  if (!state?.conversations || !diskData?.conversations) return state;
+  for (const [cascadeId, diskRecord] of Object.entries(diskData.conversations)) {
+    const memRecord = state.conversations[cascadeId];
+    if (!memRecord || !diskRecord || typeof diskRecord !== 'object') continue;
+    const sameCycle = Boolean(memRecord.handoffAt) && memRecord.handoffAt === diskRecord.handoffAt;
+    const memUninjected = memRecord.injectedAtStepIndex === null || memRecord.injectedAtStepIndex === undefined;
+    const diskInjected = diskRecord.injectedAtStepIndex !== null && diskRecord.injectedAtStepIndex !== undefined;
+    if (sameCycle && memUninjected && diskInjected) {
+      memRecord.injectedAtStepIndex = diskRecord.injectedAtStepIndex;
+      memRecord.injectedAt = diskRecord.injectedAt ?? memRecord.injectedAt ?? null;
+    }
+  }
+  return state;
+}
+
 export function saveState(state, file = statePath(), now = Date.now()) {
+  const existing = readJsonFile(file, { retryDelays: [5, 15] });
+  if (existing.status === 'ok' && existing.data && typeof existing.data === 'object') {
+    mergeConcurrentHookState(state, existing.data);
+  }
   state.updatedAt = new Date(now).toISOString();
   writeJsonAtomic(file, state, { backup: true });
   return state;
@@ -298,6 +322,7 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     nextPingAt: null,
     pings: 0,
     validPingsInWindow: 0,
+    coldPingsInWindow: 0,
     consecutiveCacheMisses: 0,
     lastPingAt: null,
     lastValidPingAt: null,
@@ -324,6 +349,8 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     handoffAt: null,
     handoffFiles: 0,
     compactAt: null,
+    compactFailedAtStepIndex: null,
+    mutationInFlightUntil: null,
     injectedAtStepIndex: null,
     injectedAt: null,
   };

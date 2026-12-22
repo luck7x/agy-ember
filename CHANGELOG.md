@@ -3,6 +3,27 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.2] — 2026-12-22
+
+Root-cause architectural fixes for multi-replica cold-ping thrash, concurrent `PreInvocation` handoff races, compaction pool starvation, background-task wakeup protection, and running-state capsule display:
+
+- **Stop 2-replica alternating cold-ping thrash & keep `marginal_cost` active (`src/scheduler.mjs`, `src/state.mjs`)**:
+  - Previously `consecutiveCacheMisses` reset to `0` on every single warm hit, so an alternating `98% -> 15% -> 98% -> 15%` 2-replica routing pattern kept `evictionRewarmed` forgiving full-price cold reads indefinitely while explicitly skipping `pendingQuotaCheck`.
+  - Added window-scoped `coldPingsInWindow` accounting: at most ONE isolated eviction miss is forgiven per warm window on a proven-warm session; any second cold ping in the same window immediately trips `cache_miss`.
+  - Kept `pendingQuotaCheck` enabled on `evictionRewarmed` pings (settling `budget_floor` and `marginal_cost` without re-tripping the already-accounted single `cache_miss`), ensuring an expensive cold read still trips `marginal_cost`.
+- **Race-free `PreInvocation` ledger & post-checkpoint-only handoff arming (`hooks/pre-invocation.mjs`, `src/state.mjs`, `src/scheduler.mjs`)**:
+  - `saveState()` now merges concurrent `injectedAtStepIndex` markers from disk for the same `handoffAt` cycle, and `PreInvocation` records consumption in the per-conversation `handoff/<cid>.json` ledger as well as `state.json`, eliminating duplicate injections across multi-step tool loops.
+  - Added `mutationInFlightUntil` guards around `pingConversation` / `compactConversation` so Ember's own pings or `/compact` calls never trigger `PreInvocation`.
+  - `runCompact()` captures pre-compaction file anchors in memory before `/compact` (including >1000-step tail pages) and only persists/arms injection after a real `CHECKPOINT` succeeds; automatic hibernation writes disk breakpoints with `armed: false` on uncompacted trajectories so raw uncompacted chats never receive spurious `[ember] restored ...` banners.
+- **Interruptible `/compact` & anti-starvation pool scheduling (`src/compact.mjs`, `src/scheduler.mjs`)**:
+  - `compactConversation()` now detects user messages and async `CORTEX_STEP_SOURCE_SYSTEM` wakeups immediately (`user_interrupted`) and fails fast when a session sits `IDLE` without producing a checkpoint instead of blocking for 180 s.
+  - `runCompact()` transitions cleanly to `ACTIVE` on `user_interrupted`, records `compactFailedAtStepIndex` on `no_checkpoint` / `compact_error` to prevent infinite 5-minute retry loops, and keeps still-hot `heavy_hot_compaction` sessions `WARM` instead of hibernating early.
+  - `tick()` now executes fast non-compaction pool work (`ping` / `settle` / `hibernate`) before slow 40–60 s `compact` operations so sibling conversations are never starved past their TTL.
+- **Protect async background-task / subagent wakeups in `pingConversation` (`src/ping.mjs`)**:
+  - `isExternalInterruption()` now treats asynchronous `CORTEX_STEP_SOURCE_SYSTEM` steps (background command completions, subagent callbacks, timers) as live interruptions and re-checks before revert retries, preventing `RevertToCascadeStep` from deleting task wakeup notifications.
+- **Honest running-state capsule pill (`src/ui-state.mjs`)**:
+  - Fixed `capsuleOf()` showing `333K · 余温 00:00` while a long turn was actively running (`CASCADE_RUN_STATUS_RUNNING`); running sessions now display `对话中 · 333K · 99%` and `warmthWarm` requires `warmth.warm` so `余温 00:00` can never render.
+
 ## [3.6.1] — 2026-12-22
 
 Harden Team mixed-pool quota handling alongside the new Team 5h + weekly quota windows:

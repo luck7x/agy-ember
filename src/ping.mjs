@@ -25,18 +25,38 @@ function userStepText(step) {
   return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
 }
 
+function systemStepText(step) {
+  const msg = step?.systemMessage?.systemMessage ?? step?.systemMessage?.message ?? '';
+  return typeof msg === 'string' ? msg.trim() : '';
+}
+
+function isAsyncSystemWakeup(step) {
+  if (step?.type !== STEP.SYSTEM_MESSAGE) return false;
+  const source = step?.metadata?.source ?? '';
+  if (source === 'CORTEX_STEP_SOURCE_SYSTEM') return true;
+  if (source === 'CORTEX_STEP_SOURCE_SYSTEM_SDK') return false;
+  const text = systemStepText(step);
+  return Boolean(text) && !text.startsWith('[ember] handoff');
+}
+
 /**
- * True when the user sent a real message after `stepCountBefore` while our ping was in flight.
- * Reverting in that situation would delete the user's own message.
+ * True when the user sent a real message or an asynchronous runtime wakeup (background task,
+ * subagent, timer `CORTEX_STEP_SOURCE_SYSTEM`) landed after `stepCountBefore` while our ping was
+ * in flight. Reverting in either situation would destroy live conversation steps.
  */
-function isUserInterrupted(steps, pingText) {
-  const inputs = (steps ?? []).filter((step) => step?.type === STEP.USER_INPUT);
+export function isExternalInterruption(steps, pingText) {
+  const list = steps ?? [];
+  const inputs = list.filter((step) => step?.type === STEP.USER_INPUT);
   if (inputs.length > 1) return true;
   if (inputs.length === 1) {
     const text = userStepText(inputs[0]);
     if (text && text !== String(pingText ?? '').trim()) return true;
   }
-  return false;
+  return list.some(isAsyncSystemWakeup);
+}
+
+function isUserInterrupted(steps, pingText) {
+  return isExternalInterruption(steps, pingText);
 }
 
 export function pingItems(config) {
@@ -171,6 +191,20 @@ export async function pingConversation({
   }
 
   const revert = await revertTail({ ls, cascadeId, cascadeConfig, targetStepIndex, stepCountBefore, config, now, sleepImpl, log });
+  if (revert.interrupted) {
+    return {
+      ok: false,
+      reason: 'user_interrupted',
+      error: null,
+      usage: null,
+      completedAt: null,
+      reverted: false,
+      dirtyTail: 0,
+      stepCountBefore,
+      stepCountAfter: revert.stepCountAfter,
+      gapMs,
+    };
+  }
 
   if (failed) {
     return {
@@ -229,6 +263,22 @@ async function revertTail({
   const attempts = 1 + Math.max(0, config.revertRetries);
 
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0 && typeof ls.getTrajectorySteps === 'function') {
+      try {
+        const latest = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
+        const latestSteps = latest?.steps ?? [];
+        if (isExternalInterruption(latestSteps, config.pingText)) {
+          return {
+            reverted: false,
+            interrupted: true,
+            dirtyTail: 0,
+            stepCountAfter: stepCountBefore + latestSteps.length,
+          };
+        }
+      } catch {
+        // proceed with revert verification
+      }
+    }
     try {
       await ls.revertToCascadeStep(revertRequest({ cascadeId, targetStepIndex, cascadeConfig }));
     } catch (error) {

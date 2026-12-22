@@ -427,3 +427,40 @@ test('Team mixed pools render 5h + weekly windows for Gemini and Team托管 for 
   });
   assert.equal(singleWindowUi.view.modelText, 'Gemini Neon High · 额度 54% (5h 54%)');
 });
+
+test('running conversation renders 对话中 instead of 余温 00:00 even when prior warmth timer reached 0', () => {
+  const ui = buildUiState({
+    state: {
+      armed: true,
+      viewCascadeId: 'cid-run',
+      learners: {},
+      conversations: {
+        'cid-run': record({
+          cascadeId: 'cid-run',
+          contextTokens: 333000,
+          state: 'ACTIVE',
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          turnHitRate: 0.99,
+          lastHitRate: null,
+          lastResponseAt: new Date(NOW - 5 * 60000).toISOString(),
+          ttlMs: 165000,
+        }),
+        'cid-bg': record({
+          cascadeId: 'cid-bg',
+          contextTokens: 210000,
+          state: 'WARM',
+          windowEndsAt: new Date(NOW + 20 * 60000).toISOString(),
+        }),
+      },
+    },
+    config,
+    audit: [],
+    now: NOW,
+  });
+  assert.equal(ui.view.running, true);
+  assert.equal(ui.view.warmthMs, 0);
+  assert.equal(ui.view.warmthWarm, false);
+  assert.equal(ui.capsule.text, '对话中 · 333K · 99%');
+  assert.equal(ui.capsule.badge, '+1');
+  assert.equal(ui.capsule.tone, 'warm');
+});

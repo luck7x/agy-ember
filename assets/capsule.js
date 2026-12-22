@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.6.1';
+  const VERSION = '3.6.2';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -1620,7 +1620,7 @@
           <div class="audit" data-f="audit"></div>
         </div>
         <div class="line" style="margin-top:8px;margin-bottom:2px">
-          <span class="lbl" data-f="ver">版本 v3.6.1</span>
+          <span class="lbl" data-f="ver">版本 v3.6.2</span>
           <span class="ctl"><button class="pillbtn" data-f="upd-check">检查更新</button></span>
         </div>
         <div class="note" data-f="note"></div>

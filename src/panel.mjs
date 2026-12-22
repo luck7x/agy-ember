@@ -181,7 +181,7 @@ const SCRIPT = `
     }
     const verEl = $('#ver');
     if (verEl) {
-      const cur = upd.currentVersion || s.pluginVersion || '3.6.1';
+      const cur = upd.currentVersion || s.pluginVersion || '3.6.2';
       const suffix = upd.hasUpdate
         ? (' · 有新版 v' + upd.latestVersion)
         : upd.status === 'error' && upd.error
@@ -601,7 +601,7 @@ export function renderPanelHtml() {
       <div class="audit" id="audit"></div>
     </section>
     <div class="line" style="margin-top:8px;margin-bottom:2px">
-      <span class="lbl" id="ver">版本 v3.6.1</span>
+      <span class="lbl" id="ver">版本 v3.6.2</span>
       <span class="ctl"><button class="pillbtn" id="upd-check">检查更新</button></span>
     </div>
     <div class="note" id="note"></div>

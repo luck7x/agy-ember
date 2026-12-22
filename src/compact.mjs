@@ -16,8 +16,8 @@
  * never retry blind.
  */
 
-import { STEP, hasCheckpoint, errorStep } from './trajectory.mjs';
-import { pollUntil, sleep } from './util.mjs';
+import { errorStep, hasCheckpoint, isRunning, RUN_STATUS, STEP } from './trajectory.mjs';
+import { sleep } from './util.mjs';
 
 export const COMPACT_COMMAND = 'compact';
 
@@ -54,6 +54,37 @@ export function findCompactCommand(json) {
   return list.find((entry) => entry?.info?.name === COMPACT_COMMAND) ?? null;
 }
 
+function userStepText(step) {
+  const items = step?.userInput?.items;
+  if (!Array.isArray(items)) return '';
+  return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
+}
+
+function isAsyncSystemWakeup(step) {
+  if (step?.type !== STEP.SYSTEM_MESSAGE) return false;
+  const source = step?.metadata?.source ?? '';
+  if (source === 'CORTEX_STEP_SOURCE_SYSTEM') return true;
+  if (source === 'CORTEX_STEP_SOURCE_SYSTEM_SDK') return false;
+  const msg = step?.systemMessage?.systemMessage ?? step?.systemMessage?.message ?? '';
+  const text = typeof msg === 'string' ? msg.trim() : '';
+  return Boolean(text) && !text.startsWith('[ember] handoff');
+}
+
+/**
+ * True when the user sent a real message or an async runtime wakeup arrived while `/compact`
+ * was running. Continuing to wait 180 s would freeze the pool and overwrite active state.
+ */
+export function isCompactInterrupted(steps) {
+  const list = steps ?? [];
+  const inputs = list.filter((step) => step?.type === STEP.USER_INPUT);
+  if (inputs.length > 1) return true;
+  if (inputs.length === 1) {
+    const text = userStepText(inputs[0]);
+    if (text && text !== '/compact') return true;
+  }
+  return list.some(isAsyncSystemWakeup);
+}
+
 export async function compactConversation({
   ls,
   cascadeId,
@@ -67,31 +98,54 @@ export async function compactConversation({
 }) {
   await ls.sendUserCascadeMessage(compactRequest({ cascadeId, cascadeConfig, template }));
 
-  const settled = await pollUntil(async () => {
+  const timeoutMs = Math.max(1000, config.compactTimeoutMs);
+  const intervalMs = Math.max(2000, Math.round(config.pollIntervalMs));
+  const idleGraceMs = Math.min(15000, Math.max(4000, Math.round(timeoutMs / 4)));
+  const start = now();
+  let consecutiveIdle = 0;
+
+  while (true) {
+    const current = now();
+    const elapsed = current - start;
     const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
     const steps = tail?.steps ?? [];
-    if (!steps.length) return null;
-    if (hasCheckpoint(steps)) return { steps, checkpoint: true, failed: null };
-    const failed = errorStep(steps);
-    if (failed) return { steps, checkpoint: false, failed };
-    return null;
-  }, {
-    timeoutMs: config.compactTimeoutMs,
-    intervalMs: Math.max(2000, Math.round(config.pollIntervalMs)),
-    now,
-    sleepImpl,
-  });
+    if (steps.length) {
+      if (hasCheckpoint(steps)) {
+        return { ok: true, reason: 'compacted', checkpoint: true, steps: steps.map((step) => step.type) };
+      }
+      if (isCompactInterrupted(steps)) {
+        log('info', 'compact interrupted by external activity', { cascadeId });
+        return { ok: false, reason: 'user_interrupted', checkpoint: false };
+      }
+      const failed = errorStep(steps);
+      if (failed) {
+        log('warn', 'compact produced an error step', { cascadeId, error: failed.shortError });
+        return { ok: false, reason: 'compact_error', error: failed.shortError, checkpoint: false };
+      }
+    }
 
-  const value = settled.value ?? {};
-  if (value.failed) {
-    log('warn', 'compact produced an error step', { cascadeId, error: value.failed.shortError });
-    return { ok: false, reason: 'compact_error', error: value.failed.shortError, checkpoint: false };
+    if (elapsed >= idleGraceMs && typeof ls.getAllCascadeTrajectories === 'function') {
+      let status = null;
+      try {
+        const all = await ls.getAllCascadeTrajectories();
+        status = all?.trajectorySummaries?.[cascadeId]?.status ?? null;
+      } catch {
+        status = null;
+      }
+      if (status === RUN_STATUS.IDLE) {
+        consecutiveIdle += 1;
+        if (consecutiveIdle >= 2) break;
+      } else if (isRunning(status)) {
+        consecutiveIdle = 0;
+      }
+    }
+
+    if (elapsed >= timeoutMs) break;
+    await sleepImpl(intervalMs);
   }
-  if (!settled.ok) {
-    log('warn', 'compact did not produce a checkpoint step', { cascadeId });
-    return { ok: false, reason: 'no_checkpoint', checkpoint: false };
-  }
-  return { ok: true, reason: 'compacted', checkpoint: true, steps: value.steps?.map((step) => step.type) ?? [] };
+
+  log('warn', 'compact did not produce a checkpoint step', { cascadeId });
+  return { ok: false, reason: 'no_checkpoint', checkpoint: false };
 }
 
 export function isCheckpointStep(step) {

@@ -239,3 +239,71 @@ test('user message arriving mid-ping aborts cleanly without reverting the user t
   assert.equal(result.reverted, false);
   assert.equal(ls.reverted.length, 0, 'must never revert when the user spoke mid-ping');
 });
+
+test('async CORTEX_STEP_SOURCE_SYSTEM background task wakeup aborts without reverting the wakeup step', async () => {
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2100', cacheReadTokens: '111000' } } },
+          {
+            type: STEP.SYSTEM_MESSAGE,
+            metadata: { source: 'CORTEX_STEP_SOURCE_SYSTEM' },
+            systemMessage: { systemMessage: '[Message] Task id "cid-1/task-99" finished with result...' },
+          },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': { stepCount: 8 } } }; },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(result.reverted, false);
+  assert.equal(ls.reverted.length, 0, 'must never delete an async task completion notification');
+});
+
+test('SDK PreInvocation system message does not falsely abort ping revert, while late retry wakeup does', async () => {
+  let stepCalls = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      stepCalls += 1;
+      if (stepCalls === 1) {
+        return {
+          steps: [
+            { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+            { type: STEP.SYSTEM_MESSAGE, metadata: { source: 'CORTEX_STEP_SOURCE_SYSTEM_SDK' }, systemMessage: { systemMessage: '[ember] handoff' } },
+            { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2100', cacheReadTokens: '111000' } } },
+          ],
+        };
+      }
+      // On retry attempt > 0, an async task wakeup arrived while first revert failed to truncate.
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.SYSTEM_MESSAGE, metadata: { source: 'CORTEX_STEP_SOURCE_SYSTEM' }, systemMessage: { systemMessage: '[Message] subagent finished' } },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { 'cid-1': { stepCount: 8 } } }; },
+  };
+  const result = await pingConversation({
+    ls, cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(ls.reverted.length, 1, 'stops retrying revert as soon as late async system wakeup appears');
+});

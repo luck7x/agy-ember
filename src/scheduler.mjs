@@ -119,7 +119,10 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   // "Idle" for the heavy-compaction rule means the *user* has stopped, not that our own pings paused.
   const userTouch = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0);
   const userIdleMs = userTouch > 0 ? Math.max(0, nowMs - userTouch) : null;
-  const compactAllowed = config.hotCompactEnabled && !record.compactAt && contextSize >= config.hotCompactMinTokens;
+  const compactAllowed = config.hotCompactEnabled
+    && !record.compactAt
+    && (record.compactFailedAtStepIndex === null || record.compactFailedAtStepIndex === undefined || record.compactFailedAtStepIndex !== record.stepCount)
+    && contextSize >= config.hotCompactMinTokens;
 
   // Heavy conversations are compacted as soon as the user has been idle a few minutes (our pings kept
   // the cache warm), instead of burning a dozen 390K pings for 45 minutes.
@@ -279,8 +282,11 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     tripReason: null,
     activityPending: running,
     validPingsInWindow: 0,
+    coldPingsInWindow: 0,
     consecutiveCacheMisses: 0,
     consecutivePingErrors: 0,
+    compactFailedAtStepIndex: null,
+    mutationInFlightUntil: null,
     attachedAt: iso(now),
   }, now);
   return record;
@@ -306,11 +312,14 @@ export function applyConversationRunning({ state, record, summary, now = Date.no
     awaitingAccountWarm: false,
     contextOverCacheLimit: false,
     compactAt: null,
+    compactFailedAtStepIndex: null,
+    mutationInFlightUntil: null,
     lastHitRate: null,
     lastPingOk: null,
     lastPingReason: null,
     lastPingErrorKind: null,
     lastPingError: null,
+    coldPingsInWindow: 0,
     consecutiveCacheMisses: 0,
     consecutivePingErrors: 0,
     lastSeenAt: iso(now),
@@ -338,6 +347,7 @@ export function applyUserReturn({ state, record, summary, config, now = Date.now
     // The user spoke: whatever account warm-up we were waiting for just happened.
     settledAfterAccountSwitch: wasAwaiting,
     validPingsInWindow: 0,
+    coldPingsInWindow: 0,
   });
   state.activeCascadeId = record.cascadeId;
   return record;
@@ -631,35 +641,68 @@ export function quotaWithGroups(quota, state) {
     ? mergeQuotaGroups(quota, saved.groups) : quota;
 }
 
-/** Write the handoff index and re-arm the one-shot injection. */
-export async function writeHandoff({ ls, state, cascadeId, config, now = Date.now(), reason = 'hibernate' }) {
-  const record = getConversation(state, cascadeId, now);
+/** Capture pre-compaction / hibernation file & command anchors in memory before mutating. */
+export async function captureHandoffSnapshot({ ls, cascadeId, cwd = null }) {
   const json = await ls.getCascadeTrajectory(cascadeId);
   const trajectory = json?.trajectory ?? {};
-  const index = extractIndex(trajectory, { cwd: record.cwd ?? null });
+  let steps = Array.isArray(trajectory.steps) ? trajectory.steps : [];
+  const totalSteps = numSteps(json);
+  if (totalSteps > steps.length && typeof ls.getTrajectorySteps === 'function') {
+    const tailOffset = Math.max(steps.length, totalSteps - 60);
+    try {
+      const tail = await ls.getTrajectorySteps(cascadeId, tailOffset);
+      if (tail?.steps?.length) steps = [...steps, ...tail.steps];
+    } catch { /* keep available steps */ }
+  }
+  const mergedTrajectory = steps === trajectory.steps ? trajectory : { ...trajectory, steps };
+  const index = extractIndex(mergedTrajectory, { cwd });
+  return {
+    index,
+    model: modelOf(mergedTrajectory),
+    contextTokens: contextTokens(mergedTrajectory),
+    stepCount: Math.max(totalSteps, steps.length),
+  };
+}
+
+/** Persist a captured handoff snapshot and optionally arm one-shot `PreInvocation` injection. */
+export function commitHandoff({ state, cascadeId, snapshot, config, now = Date.now(), reason = 'hibernate', armInjection = true }) {
+  const record = getConversation(state, cascadeId, now);
+  const createdAt = iso(now);
+  const message = renderSystemMessage(snapshot.index, { budget: config.handoffBudget, now, reason });
   const payload = {
     cascadeId,
-    createdAt: iso(now),
+    createdAt,
     reason,
-    model: modelOf(trajectory),
-    contextTokens: contextTokens(trajectory),
-    stepCount: trajectory.steps?.length ?? 0,
-    files: index.files,
-    commands: index.commands,
+    armed: Boolean(armInjection),
+    injectedAt: null,
+    injectedAtStepIndex: null,
+    model: snapshot.model,
+    contextTokens: snapshot.contextTokens,
+    stepCount: snapshot.stepCount,
+    files: snapshot.index.files,
+    commands: snapshot.index.commands,
+    message,
   };
   writeJsonAtomic(handoffPath(cascadeId), payload);
   const markdownFile = handoffMarkdownPath(cascadeId);
   ensureDir(path.dirname(markdownFile));
-  fs.writeFileSync(markdownFile, renderMarkdown(index, { cascadeId, now }), 'utf8');
+  fs.writeFileSync(markdownFile, renderMarkdown(snapshot.index, { cascadeId, now }), 'utf8');
 
   Object.assign(record, {
-    handoffAt: iso(now),
-    handoffFiles: index.files.length,
-    handoffMessage: renderSystemMessage(index, { budget: config.handoffBudget, now, reason }),
-    injectedAtStepIndex: null,
-    injectedAt: null,
+    handoffAt: createdAt,
+    handoffFiles: snapshot.index.files.length,
+    handoffMessage: armInjection ? message : '',
+    injectedAtStepIndex: armInjection ? null : (record.injectedAtStepIndex ?? null),
+    injectedAt: armInjection ? null : (record.injectedAt ?? null),
   });
-  return { index, message: record.handoffMessage };
+  return { index: snapshot.index, message: record.handoffMessage };
+}
+
+/** Write the handoff index and (when `armInjection` is true) arm the one-shot injection. */
+export async function writeHandoff({ ls, state, cascadeId, config, now = Date.now(), reason = 'hibernate', armInjection = true }) {
+  const record = getConversation(state, cascadeId, now);
+  const snapshot = await captureHandoffSnapshot({ ls, cascadeId, cwd: record.cwd ?? null });
+  return commitHandoff({ state, cascadeId, snapshot, config, now, reason, armInjection });
 }
 
 /**
@@ -837,10 +880,24 @@ export async function tick({
     }
   }
   const pool = selectPool(state, summaries, config, tickNow);
-  const results = [];
+  // Run fast non-compaction passes (pings, settles, hibernations) before any slow 40–60 s hot
+  // compaction so a heavy compaction on Conversation A never starves Conversation B past its TTL.
+  const fastPool = [];
+  const compactPool = [];
   for (const summary of pool) {
+    const candidate = state.conversations?.[summary.cascadeId] ?? null;
+    const willCompact = Boolean(candidate)
+      && !isUnattached(candidate)
+      && !isRunning(summary.status)
+      && decide({ record: candidate, config, nowMs: tickNow, quotaPercent: candidate.budgetPercent }).action === 'compact';
+    if (willCompact) compactPool.push(summary);
+    else fastPool.push(summary);
+  }
+  const orderedPool = [...fastPool, ...compactPool];
+  const results = [];
+  for (const summary of orderedPool) {
     try {
-      results.push(await tickConversation({ ls, state, config, quota, upstreamOffline, upstreamError, summary, summaries, now: clock, log, audit }));
+      results.push(await tickConversation({ ls, state, config, quota, upstreamOffline, upstreamError, summary, summaries, now: clock, log, audit, save }));
     } catch (error) {
       log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
       results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
@@ -860,7 +917,7 @@ export async function tick({
 }
 
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
-export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true } = {}) {
+export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true, save = false } = {}) {
   const clock = typeof now === 'function' ? now : () => now;
   const nowMs = clock();
   const active = summary;
@@ -977,6 +1034,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
       record.lastPingError = null;
       record.settledAfterAccountSwitch = false;
       record.validPingsInWindow = 0;
+      record.coldPingsInWindow = 0;
       record.consecutiveCacheMisses = 0;
       record.consecutivePingErrors = 0;
 
@@ -1112,7 +1170,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
         log('warn', 'upstream offline; deferring ping without mutating trajectory', { cascadeId: active.cascadeId, remainingHotMs });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit, save })), cascadeId: active.cascadeId };
     }
     case 'compact': {
       if (upstreamOffline) {
@@ -1140,7 +1198,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
         log('warn', 'upstream offline; deferring hot compaction', { cascadeId: active.cascadeId, remainingHotMs });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit })), cascadeId: active.cascadeId };
+      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit, decisionReason: decision.reason, save })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
       return { ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
@@ -1204,7 +1262,7 @@ async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, lo
   return { ok: true };
 }
 
-async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit }) {
+async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit, save = false }) {
   const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
   if (!liveGuard.ok) return liveGuard.result;
 
@@ -1233,20 +1291,28 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const startNow = clock();
   const gapMs = pingAnchorGapMs(record, startNow);
 
-  const outcome = await pingConversation({
-    ls,
-    cascadeId: record.cascadeId,
-    config,
-    cascadeConfig: record.cascadeConfig,
-    // The renderer's own request template wins: replaying it keeps the system prompt, tools and
-    // thinking tier byte-identical, which is the whole cache-hit story.
-    template: record.requestTemplate ?? null,
-    stepCountBefore: record.stepCount,
-    gapMs,
-    // Polling must use the real clock: a frozen `now` would make the settle timeout unreachable.
-    now: Date.now,
-    log: (level, message, extra) => log(level, message, extra),
-  });
+  record.mutationInFlightUntil = iso(startNow + Math.max(190000, (config.pingSettleTimeoutMs ?? 120000) + 15000));
+  if (save) saveState(state, undefined, startNow);
+
+  let outcome;
+  try {
+    outcome = await pingConversation({
+      ls,
+      cascadeId: record.cascadeId,
+      config,
+      cascadeConfig: record.cascadeConfig,
+      // The renderer's own request template wins: replaying it keeps the system prompt, tools and
+      // thinking tier byte-identical, which is the whole cache-hit story.
+      template: record.requestTemplate ?? null,
+      stepCountBefore: record.stepCount,
+      gapMs,
+      // Polling must use the real clock: a frozen `now` would make the settle timeout unreachable.
+      now: Date.now,
+      log: (level, message, extra) => log(level, message, extra),
+    });
+  } finally {
+    record.mutationInFlightUntil = null;
+  }
 
   // Always read the true post-I/O clock after pingConversation returns (which may take 60-100 s
   // under server congestion). Using pre-ping `now` would anchor `lastTouchAt` a minute too early
@@ -1298,6 +1364,9 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const provenWarm = (record.validPingsInWindow ?? 0) > 0
     || (Number.isFinite(record.turnHitRate) && record.turnHitRate >= config.hitRateThreshold);
   const validPingsInWindow = validHit ? (record.validPingsInWindow ?? 0) + 1 : (record.validPingsInWindow ?? 0);
+  const coldPingsInWindow = validHit
+    ? (record.coldPingsInWindow ?? 0)
+    : (hasUsage ? (record.coldPingsInWindow ?? 0) + 1 : (record.coldPingsInWindow ?? 0));
   const consecutiveCacheMisses = validHit
     ? 0
     : (hasUsage ? (record.consecutiveCacheMisses ?? 0) + 1 : (record.consecutiveCacheMisses ?? 0));
@@ -1333,12 +1402,12 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       hitRateThreshold: config.hitRateThreshold,
     });
     if (verdict.tripped) {
-      // On a conversation that already proved it caches cleanly, an isolated single miss is
-      // typically a stochastic server-side LRU eviction — and this very ping just re-populated the
-      // prefix cache on the server. Keep warming once at the tightened interval; trip immediately
-      // if a second consecutive miss occurs or if the session was never proven warm.
+      // On a conversation that already proved it caches cleanly, at most ONE isolated miss per
+      // warm window is forgiven as a stochastic server-side LRU eviction. A second cold ping in
+      // the same window — whether consecutive or Hit->Miss->Hit->Miss 2-replica round-robin thrash
+      // where 2×interval exceeds replica TTL — proves keep-warm is unprofitable and trips immediately.
       const onlyCacheMiss = verdict.reasons.length === 1 && verdict.reasons[0] === 'cache_miss';
-      if (onlyCacheMiss && provenWarm && consecutiveCacheMisses === 1) {
+      if (onlyCacheMiss && provenWarm && consecutiveCacheMisses === 1 && coldPingsInWindow === 1) {
         evictionRewarmed = true;
       } else {
         tripped = verdict.reasons[0];
@@ -1358,6 +1427,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   Object.assign(record, {
     pings: outcome.ok ? (record.pings ?? 0) + 1 : (record.pings ?? 0),
     validPingsInWindow,
+    coldPingsInWindow,
     consecutiveCacheMisses,
     lastPingAt: iso(doneNow),
     lastValidPingAt: validHit || (outcome.ok && !hasUsage) ? iso(touchAt) : record.lastValidPingAt ?? null,
@@ -1377,10 +1447,13 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     lastHitRate: hasUsage ? hitRate : (record.lastHitRate ?? null),
     consecutivePingErrors,
     // Quota settles late; the check runs on a later tick instead of blocking this one for 50-75 s.
-    pendingQuotaCheck: beforeFraction !== null && outcome.ok && !overlapping && !evictionRewarmed && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
+    // Never skip marginal-cost verification on an evictionRewarmed cold ping: if that single cold
+    // read exceeded costPerPingThreshold, settled quota still trips marginal_cost cleanly.
+    pendingQuotaCheck: !tripped && beforeFraction !== null && outcome.ok && !overlapping && !isCacheHitPing(outcome.usage, config.hitRateThreshold)
       && !summaries.some((summary) => isRunning(summary.status))
       ? {
         beforeFraction, dueAt: iso(doneNow + config.quotaSettleMs), firstSample: null, usage: outcome.usage ?? null,
+        evictionRewarmed: Boolean(evictionRewarmed),
         accountHash: state.accountHash ?? null,
         totalStepsAtPing: summaries.reduce((total, summary) => total + summary.stepCount, 0),
         stepsAtPing: Object.fromEntries(summaries.map(({ cascadeId, stepCount }) => [cascadeId, stepCount])),
@@ -1475,7 +1548,9 @@ export async function processPendingQuotaCheck({ ls, state, record, config, summ
     afterFraction: fraction,
     costPerPingThreshold: config.costPerPingThreshold,
     usage: pending.usage ?? null,
-    hitRateThreshold: config.hitRateThreshold,
+    // If this ping was already granted its one-time isolated eviction forgiveness, settle only
+    // budget_floor and marginal_cost rather than re-tripping the already-accounted cache_miss.
+    hitRateThreshold: pending.evictionRewarmed ? 0 : config.hitRateThreshold,
   });
   if (verdict.tripped) {
     Object.assign(record, { state: SCHEDULER_STATE.TRIPPED, tripReason: verdict.reasons[0] });
@@ -1487,51 +1562,138 @@ export async function processPendingQuotaCheck({ ls, state, record, config, summ
   return { stage: 'settled', verdict };
 }
 
-export async function runCompact({ ls, state, record, config, now = Date.now(), clock = () => now, log = () => {}, audit = true }) {
+export async function runCompact({
+  ls,
+  state,
+  record,
+  config,
+  now = Date.now(),
+  clock = () => now,
+  log = () => {},
+  audit = true,
+  decisionReason = 'manual',
+  save = false,
+}) {
   const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
   if (!liveGuard.ok) return liveGuard.result;
   clearPendingQuotaChecks(state);
+  const stepBeforeCompact = record.stepCount;
   Object.assign(record, { state: SCHEDULER_STATE.PREHEAT_COMPACT });
 
-  // Write the handoff BEFORE compacting. A future language server may prune old steps once a
-  // checkpoint exists, and the pre-compaction file/line anchors are the entire point of the
-  // index — so they are captured while the steps are still there.
-  let handoff = null;
+  // Capture pre-compaction file/command anchors in memory BEFORE sending `/compact` (so anchors are
+  // preserved if the LS prunes pre-checkpoint steps), but ONLY persist & arm PreInvocation injection
+  // after `/compact` confirms a real CHECKPOINT step.
+  let snapshot = null;
   try {
-    handoff = await writeHandoff({ ls, state, cascadeId: record.cascadeId, config, now, reason: 'pre-compact' });
+    snapshot = await captureHandoffSnapshot({ ls, cascadeId: record.cascadeId, cwd: record.cwd ?? null });
   } catch (error) {
-    log('warn', 'pre-compact handoff failed', { message: error?.message });
+    log('warn', 'pre-compact handoff capture failed', { message: error?.message });
   }
 
-  const outcome = await compactConversation({
-    ls,
-    cascadeId: record.cascadeId,
-    config,
-    cascadeConfig: record.cascadeConfig,
-    template: record.requestTemplate ?? null,
-    stepCountBefore: record.stepCount,
-    now: Date.now,
-    log: (level, message, extra) => log(level, message, extra),
-  });
+  const startNow = clock();
+  record.mutationInFlightUntil = iso(startNow + Math.max(195000, (config.compactTimeoutMs ?? 180000) + 15000));
+  if (save) saveState(state, undefined, startNow);
+
+  let outcome;
+  try {
+    outcome = await compactConversation({
+      ls,
+      cascadeId: record.cascadeId,
+      config,
+      cascadeConfig: record.cascadeConfig,
+      template: record.requestTemplate ?? null,
+      stepCountBefore: stepBeforeCompact,
+      now: Date.now,
+      log: (level, message, extra) => log(level, message, extra),
+    });
+  } finally {
+    record.mutationInFlightUntil = null;
+  }
 
   const doneNow = clock();
+  if (outcome.reason === 'user_interrupted') {
+    applyConversationRunning({ state, record, summary: { status: 'CASCADE_RUN_STATUS_RUNNING' }, now: doneNow });
+    if (audit) {
+      appendAudit(auditEvent('compact', {
+        cascadeId: record.cascadeId,
+        ok: false,
+        reason: 'user_interrupted',
+        checkpoint: false,
+        handoffFiles: 0,
+      }, { now: doneNow }));
+    }
+    return {
+      action: 'compact',
+      ok: false,
+      reason: 'compact_interrupted',
+      waitMs: config.pollIntervalMs,
+    };
+  }
+
+  let handoff = null;
   if (outcome.ok) {
+    if (snapshot) {
+      try {
+        handoff = commitHandoff({
+          state,
+          cascadeId: record.cascadeId,
+          snapshot,
+          config,
+          now: doneNow,
+          reason: 'pre-compact',
+          armInjection: true,
+        });
+      } catch (error) {
+        log('warn', 'post-compact handoff write failed', { message: error?.message });
+      }
+    }
     try {
-      await refreshConversation({ ls, record, now: doneNow, tailOnly: true });
+      await refreshConversation({ ls, record, config, now: doneNow, tailOnly: true });
     } catch (error) {
       log('warn', 'post-compact refresh failed', { message: error?.message });
       record.contextTokens = null;
       record.contextSource = null;
     }
     record.compactedRecently = true;
+    Object.assign(record, {
+      state: SCHEDULER_STATE.HIBERNATING,
+      nextPingAt: null,
+      compactAt: iso(doneNow),
+      compactFailedAtStepIndex: null,
+      compactReason: outcome.reason ?? null,
+      handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
+    });
+  } else {
+    // Compaction failed without producing a checkpoint: never arm a bogus pre-compact handoff on an
+    // uncompacted conversation, and mark this stepCount so decide() does not loop every 5 minutes.
+    record.compactFailedAtStepIndex = record.stepCount;
+    const windowEndsAt = parseTime(record.windowEndsAt);
+    const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+    const interval = Number.isFinite(record.pingIntervalMs) && record.pingIntervalMs > 0
+      ? record.pingIntervalMs
+      : Math.max(30000, Math.round(ttl * config.pingIntervalRatio));
+    const touch = lastTouchOf(record);
+    const stillHot = touch > 0 && (doneNow - touch) <= ttl * 1.1;
+    const keepWarming = decisionReason === 'heavy_hot_compaction'
+      && windowEndsAt !== null
+      && windowEndsAt > doneNow + 5000
+      && stillHot;
+
+    if (keepWarming) {
+      Object.assign(record, {
+        state: SCHEDULER_STATE.WARM,
+        nextPingAt: iso(Math.max(doneNow + 5000, touch + interval)),
+        compactReason: outcome.reason ?? null,
+      });
+    } else {
+      Object.assign(record, {
+        state: SCHEDULER_STATE.HIBERNATING,
+        hibernateReason: 'compact_failed',
+        nextPingAt: null,
+        compactReason: outcome.reason ?? null,
+      });
+    }
   }
-  Object.assign(record, {
-    state: SCHEDULER_STATE.HIBERNATING,
-    nextPingAt: null,
-    compactAt: outcome.ok ? iso(doneNow) : record.compactAt ?? null,
-    compactReason: outcome.reason ?? null,
-    handoffFiles: handoff?.index?.files?.length ?? record.handoffFiles ?? 0,
-  });
 
   if (audit) {
     appendAudit(auditEvent('compact', {
@@ -1539,7 +1701,7 @@ export async function runCompact({ ls, state, record, config, now = Date.now(), 
       ok: outcome.ok,
       reason: outcome.reason ?? null,
       checkpoint: outcome.checkpoint ?? false,
-      handoffFiles: record.handoffFiles,
+      handoffFiles: outcome.ok ? (record.handoffFiles ?? 0) : 0,
     }, { now: doneNow }));
   }
 
@@ -1559,7 +1721,17 @@ async function runHibernate({ ls, state, record, config, now, clock = () => now,
   }
   let handoff = null;
   try {
-    handoff = await writeHandoff({ ls, state, cascadeId: record.cascadeId, config, now, reason });
+    // Automatic hibernation saves the lossless breakpoint files to disk, without arming a
+    // `SYSTEM_MESSAGE` injection on an uncompacted trajectory whose raw steps are still intact.
+    handoff = await writeHandoff({
+      ls,
+      state,
+      cascadeId: record.cascadeId,
+      config,
+      now,
+      reason,
+      armInjection: Boolean(record.compactAt || record.compactedRecently),
+    });
   } catch (error) {
     log('warn', 'handoff failed', { message: error?.message });
   }

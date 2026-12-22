@@ -150,6 +150,7 @@ export const HIBERNATE_REASON_TEXT = {
   network_offline: '断网冷却休眠',
   ping_timeout: '续命超时休眠',
   ping_error: '续命异常休眠',
+  compact_failed: '压缩未成休眠',
   manual: '已手动休眠',
   hibernate: '已手动休眠',
 };
@@ -351,6 +352,11 @@ export function capsuleOf({ status, armed, enabled, view, pool, config, update =
   }
   if (!view) return withUpdate({ text: '暂无会话', tone: 'idle', badge: null });
 
+  if (view.running) {
+    const suffix = view.hitText && view.hitText !== '—' ? ` · ${view.hitText}` : '';
+    return withUpdate({ text: `对话中 · ${view.contextText}${suffix}`, tone: 'warm', badge: others ? `+${others}` : null });
+  }
+
   if (view.warming) {
     const minutes = Number.isFinite(view.remainingMs) ? Math.max(0, Math.round(view.remainingMs / 60000)) : null;
     const head = minutes === null ? '保温中' : `保温 ${minutes}分`;
@@ -518,6 +524,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
                 : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
       compactedRecently: record.compactedRecently === true,
       contextSource: record.contextSource ?? null,
+      running,
       warming,
       nextPingMs,
       canHotCompact: Boolean(armed && enabled && warming && physicallyHot && !running
@@ -546,7 +553,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
           : (record.awaitingAccountWarm === true ? '待发言预热' : '')),
       warmthMs: warmth.ms,
       warmthText: warmth.text,
-      warmthWarm: physicallyHot,
+      warmthWarm: physicallyHot && warmth.warm,
       physicallyHot,
       sinceTouchMs,
       cacheTone: physicallyHot ? 'hot' : 'cold',

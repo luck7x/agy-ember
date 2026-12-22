@@ -125,3 +125,64 @@ test('hooks.json declares exactly one PreInvocation handler', () => {
   const declared = path.join(import.meta.dirname, '..', declaredPath);
   assert.ok(fs.existsSync(declared), `declared hook command does not exist: ${declared}`);
 });
+
+test('PreInvocation skips injection during Ember mutationInFlightUntil and on warm uncompacted sessions', () => {
+  const inFlight = sandbox(baseState({
+    mutationInFlightUntil: new Date(Date.now() + 60000).toISOString(),
+  }));
+  assert.equal(runHook(inFlight, { conversationId: 'cid-1', initialNumSteps: 42 }).stdout, '{}');
+
+  const warmUncompacted = sandbox(baseState({
+    state: 'WARM',
+    compactAt: null,
+    compactedRecently: false,
+  }));
+  assert.equal(runHook(warmUncompacted, { conversationId: 'cid-1', initialNumSteps: 42 }).stdout, '{}');
+});
+
+test('PreInvocation honors handoff/<cid>.json ledger and never duplicates after a stale sidecar saveState', async () => {
+  const { saveState } = await import('../src/state.mjs');
+  const staleInMemory = baseState();
+  const dir = sandbox(staleInMemory);
+  const handoffDir = path.join(dir, 'handoff');
+  fs.mkdirSync(handoffDir, { recursive: true });
+  const ledgerPath = path.join(handoffDir, 'cid-1.json');
+  fs.writeFileSync(ledgerPath, JSON.stringify({
+    cascadeId: 'cid-1',
+    createdAt: '2026-12-08T07:40:00.000Z',
+    reason: 'pre-compact',
+    armed: true,
+    injectedAt: null,
+    injectedAtStepIndex: null,
+    message: staleInMemory.conversations['cid-1'].handoffMessage,
+  }, null, 2));
+
+  // 1st invocation injects once and writes both handoff/<cid>.json and state.json.
+  const first = runHook(dir, { conversationId: 'cid-1', initialNumSteps: 939 });
+  assert.equal(JSON.parse(first.stdout).injectSteps.length, 1);
+
+  // Simulate sidecar finishing an older tick and saving its stale pre-hook memory snapshot!
+  const staleClone = JSON.parse(JSON.stringify(staleInMemory));
+  assert.equal(staleClone.conversations['cid-1'].injectedAtStepIndex, null);
+  saveState(staleClone, path.join(dir, 'state.json'));
+
+  const mergedDisk = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+  assert.equal(mergedDisk.conversations['cid-1'].injectedAtStepIndex, 939, 'saveState must preserve concurrent hook injection');
+
+  // Even if state.json were somehow reset externally, the independent handoff/<cid>.json ledger still blocks duplicates.
+  const second = runHook(dir, { conversationId: 'cid-1', initialNumSteps: 943 });
+  assert.equal(second.stdout, '{}', 'second PreInvocation in the same tool loop must stay silent');
+
+  // Unarmed disk breakpoint (from automatic hibernation on an uncompacted session) must never inject.
+  const dirUnarmed = sandbox(baseState());
+  fs.mkdirSync(path.join(dirUnarmed, 'handoff'), { recursive: true });
+  fs.writeFileSync(path.join(dirUnarmed, 'handoff', 'cid-1.json'), JSON.stringify({
+    cascadeId: 'cid-1',
+    createdAt: '2026-12-08T07:40:00.000Z',
+    reason: 'window_closed',
+    armed: false,
+    injectedAt: null,
+    injectedAtStepIndex: null,
+  }, null, 2));
+  assert.equal(runHook(dirUnarmed, { conversationId: 'cid-1', initialNumSteps: 100 }).stdout, '{}');
+});

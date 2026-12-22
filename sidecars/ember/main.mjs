@@ -151,7 +151,14 @@ async function runOnce() {
     return sampling;
   };
 
-  const hibernate = (cascadeId, state) => writeHandoff({ ls, state, cascadeId, config: readConfig(), reason: 'manual' });
+  const hibernate = (cascadeId, state) => writeHandoff({
+    ls,
+    state,
+    cascadeId,
+    config: readConfig(),
+    reason: 'manual',
+    armInjection: Boolean(state.conversations?.[cascadeId]?.compactAt || state.conversations?.[cascadeId]?.compactedRecently),
+  });
   const compact = async (cascadeId, state) => {
     const config = readConfig();
     const record = state.conversations[cascadeId];
@@ -165,7 +172,7 @@ async function runOnce() {
     if (reconcileAccount({ state, quota, log })) persist(state);
     if (!summary || isRunning(summary.status) || summary.stepCount !== record.stepCount
       || !quota || !eligible(quotaWithGroups(quota, state))) return blocked;
-    const result = await runCompact({ ls, state, record, config, log });
+    const result = await runCompact({ ls, state, record, config, log, decisionReason: 'manual', save: true });
     persist(state);
     return result.ok ? result : { ...result, error: '热压缩未成功，已停止保活' };
   };
