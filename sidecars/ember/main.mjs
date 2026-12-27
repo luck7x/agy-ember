@@ -66,7 +66,7 @@ async function runOnce() {
     uiStateModule,
     auditModule,
     panelModule,
-    { listSummaries, isRunning },
+    { listSummaries, isRunning, isWaitingOnBackground },
     { pluginVersion },
     updateModule,
   ] = await Promise.all([
@@ -162,7 +162,7 @@ async function runOnce() {
   const compact = async (cascadeId, state) => {
     const config = readConfig();
     const record = state.conversations[cascadeId];
-    const blocked = { ok: false, error: '缓存已冷却、会话有新活动或额度不足，请改用休眠存断点' };
+    const blocked = { ok: false, error: '后台任务运行中、缓存已冷却、会话有新活动或额度不足，请待任务结束后再压缩' };
     const eligible = (quota) => uiStateModule.buildUiState({
       state: { ...state, viewCascadeId: cascadeId }, config, quota,
     }).view?.canHotCompact;
@@ -170,7 +170,7 @@ async function runOnce() {
     const summary = listSummaries(await ls.getAllCascadeTrajectories()).find((entry) => entry.cascadeId === cascadeId);
     const quota = await readQuota(ls);
     if (reconcileAccount({ state, quota, log })) persist(state);
-    if (!summary || isRunning(summary.status) || summary.stepCount !== record.stepCount
+    if (!summary || isRunning(summary.status) || isWaitingOnBackground(summary) || summary.stepCount !== record.stepCount
       || !quota || !eligible(quotaWithGroups(quota, state))) return blocked;
     const result = await runCompact({ ls, state, record, config, log, decisionReason: 'manual', save: true });
     persist(state);

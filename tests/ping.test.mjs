@@ -307,3 +307,119 @@ test('SDK PreInvocation system message does not falsely abort ping revert, while
   assert.equal(result.reason, 'user_interrupted');
   assert.equal(ls.reverted.length, 1, 'stops retrying revert as soon as late async system wakeup appears');
 });
+
+test('waits for postInvocationHooks (status RUNNING -> IDLE) before RevertToCascadeStep and aborts revert when message_continue_check chains a background wakeup', async () => {
+  let statusPolls = 0;
+  let stepPolls = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      stepPolls += 1;
+      if (stepPolls === 1) {
+        // Ping PLANNER_RESPONSE just attached modelUsage while executor is still RUNNING postInvocationHooks.
+        return {
+          steps: [
+            { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+            { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2162', cacheReadTokens: '331839' } } },
+          ],
+        };
+      }
+      // 250 ms later, message_continue_check chained into message_delivery and appended task_notification!
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2162', cacheReadTokens: '331839' } } },
+          {
+            type: STEP.SYSTEM_MESSAGE,
+            metadata: { source: 'CORTEX_STEP_SOURCE_SYSTEM' },
+            systemMessage: { message: '[Message] Task id "cid-1/task-3235" finished with result: # R43 review' },
+          },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() {
+      statusPolls += 1;
+      return {
+        trajectorySummaries: {
+          'cid-1': { stepCount: statusPolls === 1 ? 7 : 8, status: 'CASCADE_RUN_STATUS_RUNNING' },
+        },
+      };
+    },
+  };
+
+  const result = await pingConversation({
+    ls,
+    cascadeId: 'cid-1',
+    config,
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5,
+    wasWaitingOnBackground: true,
+    backgroundTaskCountBefore: 2,
+    now: fakeClock(),
+    sleepImpl: async () => {},
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(result.reverted, false);
+  assert.equal(ls.reverted.length, 0, 'must NEVER fire RevertToCascadeStep while postInvocationHooks chains a background wakeup');
+});
+
+test('holds revert briefly when backgroundTaskCount drops mid-ping so incoming reactive wakeup is not killed', async () => {
+  let stepPolls = 0;
+  let trajPolls = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async getTrajectorySteps() {
+      stepPolls += 1;
+      // On poll 1 & 2 only the ping answer exists; on poll 3 the reactive wakeup lands!
+      if (stepPolls < 3) {
+        return {
+          steps: [
+            { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+            { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2100', cacheReadTokens: '320000' } } },
+          ],
+        };
+      }
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '2100', cacheReadTokens: '320000' } } },
+          { type: STEP.SYSTEM_MESSAGE, metadata: { source: 'CORTEX_STEP_SOURCE_SYSTEM' }, systemMessage: { message: '[Message] Timer fired' } },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() {
+      trajPolls += 1;
+      // Background task exited during the ping (`backgroundTaskCount: 1 -> 0`, `notFullyIdle: false`),
+      // briefly showing IDLE before the wakeup goroutine appends SYSTEM_MESSAGE on poll 2.
+      return {
+        trajectorySummaries: {
+          'cid-1': { stepCount: trajPolls < 2 ? 7 : 8, status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: false, backgroundTaskCount: 0 },
+        },
+      };
+    },
+  };
+
+  const result = await pingConversation({
+    ls,
+    cascadeId: 'cid-1',
+    config,
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5,
+    wasWaitingOnBackground: true,
+    backgroundTaskCountBefore: 1,
+    now: fakeClock(),
+    sleepImpl: async () => {},
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'user_interrupted');
+  assert.equal(ls.reverted.length, 0, 'grace window after mid-ping background task completion catches incoming wakeup');
+});

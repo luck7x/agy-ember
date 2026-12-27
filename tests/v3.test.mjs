@@ -2211,3 +2211,139 @@ test('failed heavy compaction does not arm bogus handoff or loop, and fast pool 
     'decide() skips automatic compact while stepCount matches compactFailedAtStepIndex',
   );
 });
+
+test('heavy conversation waiting on background task (notFullyIdle / backgroundTaskCount > 0) keeps warming via pings, never auto-compacts mid-wait, guards post-exit wakeup grace, and compacts only after true idle', async () => {
+  const cfg = normalizeConfig({
+    targetWarmMinutes: 45,
+    warmMinTokens: 100000,
+    hotCompactEnabled: true,
+    hotCompactMinTokens: 160000,
+    heavyCompactMinTokens: 260000,
+    heavyCompactIdleMinutes: 5,
+    compactTimeoutMs: 4000,
+    pingSettleTimeoutMs: 4000,
+    pollIntervalMs: 1000,
+  });
+  const state = {
+    version: 9,
+    armed: true,
+    accountHash: null,
+    config: cfg,
+    learners: { MODEL_PLACEHOLDER_M535: { ttlMs: 190000, samples: 20, label: 'Gemini Neon (XHigh)', history: [] } },
+    conversations: {
+      'cid-bg-wait': rec({
+        cascadeId: 'cid-bg-wait',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        state: SCHEDULER_STATE.WARM,
+        model: 'MODEL_PLACEHOLDER_M535',
+        modelLabel: 'Gemini Neon (XHigh)',
+        stepCount: 3243,
+        lastUserInputStepIndex: 3144,
+        // User last spoke 20 min ago; agent parked 8 min ago waiting on background review (well past 5m heavyCompactIdleMinutes).
+        lastUserInputTime: new Date(NOW - 20 * 60000).toISOString(),
+        settledAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
+        lastValidPingAt: new Date(NOW - 165000).toISOString(),
+        lastTouchAt: new Date(NOW - 165000).toISOString(),
+        ttlMs: 190000,
+        pingIntervalMs: 161500,
+        nextPingAt: new Date(NOW - 2000).toISOString(),
+        windowEndsAt: new Date(NOW + 2 * 60000).toISOString(), // even inside last_hot_slot!
+        expiringAt: new Date(NOW + 60000).toISOString(),
+        contextTokens: 333888,
+        cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', toolConfig: {} } },
+      }),
+    },
+  };
+
+  let bgRunning = true;
+  const sentActions = [];
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini Neon (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' }, quotaInfo: { remainingFraction: 0.95 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-bg-wait': {
+            stepCount: 3243,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            notFullyIdle: bgRunning,
+            hasActivity: bgRunning,
+            backgroundTaskCount: bgRunning ? 2 : 0,
+            lastUserInputStepIndex: 3144,
+            lastUserInputTime: new Date(NOW - 20 * 60000).toISOString(),
+          },
+        },
+      };
+    },
+    async getCascadeTrajectory() {
+      return { trajectory: { steps: [] } };
+    },
+    async sendUserCascadeMessage(body) {
+      const isCompact = Boolean(body?.items?.[0]?.item?.slashCommand);
+      sentActions.push(isCompact ? 'compact' : 'ping');
+    },
+    async getTrajectorySteps() {
+      const last = sentActions[sentActions.length - 1];
+      if (last === 'compact') {
+        return { steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }, { type: 'CORTEX_STEP_TYPE_CHECKPOINT', metadata: { modelUsage: { inputTokens: '333888', outputTokens: '6000' } } }] };
+      }
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: cfg.pingText }] } },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadata: { modelUsage: { inputTokens: '2162', cacheReadTokens: '331839', outputTokens: '25' } } },
+        ],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  // 1. While background task is running (`notFullyIdle: true`, `backgroundTaskCount: 2`):
+  //    Even though `settledAt` was 8 min ago (>= 5 min) AND `remaining` is 2 min (<= last_hot_slot),
+  //    it MUST NOT compact — it sends a normal keep-warm ping so the 333K KV cache stays hot!
+  const r1 = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  const conv = state.conversations['cid-bg-wait'];
+  assert.equal(r1.action, 'ping');
+  assert.equal(r1.reason, 'ping_ok');
+  assert.deepEqual(sentActions, ['ping']);
+  assert.equal(conv.waitingOnBackground, true);
+  assert.equal(conv.backgroundTaskCount, 2);
+
+  // 2. Background task exits at NOW + 165 s (`notFullyIdle: false`, `backgroundTaskCount: 0`),
+  //    and window still has 30 min left: during the 12 s post-background wakeup grace window,
+  //    neither ping nor compact fires so the reactive wakeup executor is never raced!
+  conv.windowEndsAt = new Date(NOW + 30 * 60000).toISOString();
+  bgRunning = false;
+  const tExit = Date.parse(conv.nextPingAt) + 1000;
+  const r2 = await tick({ ls, state, config: cfg, now: tExit, save: false, reload: false, audit: false });
+  assert.equal(r2.action, 'idle');
+  assert.equal(r2.reason, 'background_settling');
+  assert.equal(conv.waitingOnBackground, false);
+  assert.equal(sentActions.length, 1, 'must hold off during post-background wakeup settle grace');
+
+  // 3. 30 s after background exit (still < 5 min since `lastBackgroundActiveAt`): still does NOT
+  //    heavy-compact prematurely; keeps cache warm via ping.
+  const t30s = tExit + 30000;
+  const r3 = await tick({ ls, state, config: cfg, now: t30s, save: false, reload: false, audit: false });
+  assert.equal(r3.action, 'ping');
+  assert.deepEqual(sentActions, ['ping', 'ping']);
+
+  // 4. Once 5 full minutes of TRUE full idleness have elapsed after background tasks ended (while cache
+  //    was kept hot by pings), `heavy_hot_compaction` finally compacts cleanly!
+  conv.lastValidPingAt = new Date(tExit + 5 * 60000 - 30000).toISOString();
+  conv.lastTouchAt = conv.lastValidPingAt;
+  const tTrueIdle = tExit + 5 * 60000 + 5000;
+  const r4 = await tick({ ls, state, config: cfg, now: tTrueIdle, save: false, reload: false, audit: false });
+  assert.equal(r4.action, 'compact');
+  assert.equal(r4.ok, true);
+  assert.deepEqual(sentActions, ['ping', 'ping', 'compact']);
+  assert.equal(conv.state, SCHEDULER_STATE.HIBERNATING);
+});

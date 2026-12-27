@@ -15,7 +15,7 @@
  */
 
 import {
-  errorStep, isRunning, lastStepTimestamp, lastUsage, lastUsageTimestamp, RUN_STATUS, STEP,
+  errorStep, isRunning, isWaitingOnBackground, lastStepTimestamp, lastUsage, lastUsageTimestamp, RUN_STATUS, STEP,
 } from './trajectory.mjs';
 import { pollUntil, sleep } from './util.mjs';
 
@@ -51,6 +51,11 @@ export function isExternalInterruption(steps, pingText) {
   if (inputs.length === 1) {
     const text = userStepText(inputs[0]);
     if (text && text !== String(pingText ?? '').trim()) return true;
+  }
+  const responses = list.filter((step) => step?.type === STEP.PLANNER_RESPONSE);
+  if (responses.length > 1) return true;
+  if (responses.some((step) => Array.isArray(step?.plannerResponse?.toolCalls) && step.plannerResponse.toolCalls.length > 0)) {
+    return true;
   }
   return list.some(isAsyncSystemWakeup);
 }
@@ -95,6 +100,8 @@ export async function pingConversation({
   template = null,
   stepCountBefore,
   gapMs = null,
+  wasWaitingOnBackground = false,
+  backgroundTaskCountBefore = 0,
   now = () => Date.now(),
   sleepImpl = sleep,
   log = () => {},
@@ -188,6 +195,37 @@ export async function pingConversation({
       stepCountAfter: stepCountBefore + steps.length,
       gapMs,
     };
+  }
+
+  // Wait for the cascade executor to finish `postInvocationHooks` (`message_continue_check`) and
+  // transition out of `CASCADE_RUN_STATUS_RUNNING` (plus a brief settle grace when a background
+  // task finished mid-ping). Firing `RevertToCascadeStep` 10 ms after `PLANNER_RESPONSE` finishes
+  // kills `message_continue_check` mid-flight and strands background-task wakeup messages in inbox.
+  if (settled.ok || failed) {
+    const postIdle = await awaitExecutorIdleBeforeRevert({
+      ls,
+      cascadeId,
+      stepCountBefore,
+      config,
+      wasWaitingOnBackground,
+      backgroundTaskCountBefore,
+      sleepImpl,
+    });
+    if (postIdle.interrupted) {
+      const finalSteps = postIdle.steps?.length ? postIdle.steps : steps;
+      return {
+        ok: false,
+        reason: 'user_interrupted',
+        error: null,
+        usage: null,
+        completedAt: null,
+        reverted: false,
+        dirtyTail: 0,
+        stepCountBefore,
+        stepCountAfter: stepCountBefore + finalSteps.length,
+        gapMs,
+      };
+    }
   }
 
   const revert = await revertTail({ ls, cascadeId, cascadeConfig, targetStepIndex, stepCountBefore, config, now, sleepImpl, log });
@@ -303,4 +341,79 @@ async function revertTail({
   const dirty = lastCount === null ? null : Math.max(0, lastCount - stepCountBefore);
   log('warn', 'revert did not truncate the tail', { cascadeId, stepCountBefore, stepCountAfter: lastCount });
   return { reverted: false, dirtyTail: dirty, stepCountAfter: lastCount };
+}
+
+async function awaitExecutorIdleBeforeRevert({
+  ls,
+  cascadeId,
+  stepCountBefore,
+  config,
+  wasWaitingOnBackground = false,
+  backgroundTaskCountBefore = 0,
+  sleepImpl = sleep,
+}) {
+  if (typeof ls?.getAllCascadeTrajectories !== 'function') return { interrupted: false, steps: null };
+
+  const checkIntervalMs = 250;
+  const maxRunningPolls = 12;
+  const maxDropGracePolls = 5;
+  let dropPolls = 0;
+
+  for (let poll = 0; poll < maxRunningPolls; poll += 1) {
+    let summary = null;
+    try {
+      const all = await ls.getAllCascadeTrajectories();
+      summary = all?.trajectorySummaries?.[cascadeId] ?? null;
+    } catch {
+      return { interrupted: false, steps: null };
+    }
+    if (!summary) return { interrupted: false, steps: null };
+
+    const running = isRunning(summary.status);
+    const liveBgCount = Number(summary.backgroundTaskCount) || 0;
+    const liveWaitingBg = isWaitingOnBackground(summary);
+    const bgDroppedMidPing = !running && (
+      (wasWaitingOnBackground && !liveWaitingBg)
+      || (backgroundTaskCountBefore > 0 && liveBgCount < backgroundTaskCountBefore)
+    );
+
+    if (!running && !bgDroppedMidPing) {
+      return { interrupted: false, steps: null };
+    }
+
+    if (typeof ls.getTrajectorySteps === 'function') {
+      try {
+        const latest = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
+        const latestSteps = latest?.steps ?? [];
+        if (isExternalInterruption(latestSteps, config.pingText)) {
+          return { interrupted: true, steps: latestSteps };
+        }
+      } catch {
+        // keep polling
+      }
+    }
+
+    if (!running && bgDroppedMidPing) {
+      dropPolls += 1;
+      if (dropPolls >= maxDropGracePolls) {
+        return { interrupted: false, steps: null };
+      }
+    }
+
+    if (poll + 1 < maxRunningPolls) {
+      await sleepImpl(checkIntervalMs);
+    } else if (running) {
+      let latestSteps = [];
+      if (typeof ls.getTrajectorySteps === 'function') {
+        try {
+          latestSteps = (await ls.getTrajectorySteps(cascadeId, stepCountBefore))?.steps ?? [];
+        } catch {
+          // ignore
+        }
+      }
+      return { interrupted: true, steps: latestSteps };
+    }
+  }
+
+  return { interrupted: false, steps: null };
 }

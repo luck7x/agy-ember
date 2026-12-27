@@ -434,6 +434,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   );
   const sinceTouchMs = touchMs > 0 ? Math.max(0, now - touchMs) : null;
   const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
+  const waitingOnBackground = !running && record?.waitingOnBackground === true;
   const physicallyHot = record?.awaitingAccountWarm !== true
     && (running || (record?.compactedRecently !== true && sinceTouchMs !== null && sinceTouchMs < ttlMs));
 
@@ -513,21 +514,24 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
       contextText: formatTokens(contextTokens),
       contextLabel: record.status === 'CASCADE_RUN_STATUS_RUNNING' && aboveGate
         ? '对话运行中（缓存实时热）'
-        : record.compactedRecently === true
-          ? '已压缩 · 免保活'
-          : warming
-            ? '已达标 · 保活中'
-            : record.paused === true || record.state === 'TRIPPED'
-              ? (aboveGate ? '已达标 · 已暂停' : '已暂停')
-              : hibernatedAboveGate
-                ? '已达标 · 已休眠'
-                : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
+        : waitingOnBackground
+          ? (warming ? '后台等待中 · 仅保活' : '后台等待中 · 免保活')
+          : record.compactedRecently === true
+            ? '已压缩 · 免保活'
+            : warming
+              ? '已达标 · 保活中'
+              : record.paused === true || record.state === 'TRIPPED'
+                ? (aboveGate ? '已达标 · 已暂停' : '已暂停')
+                : hibernatedAboveGate
+                  ? '已达标 · 已休眠'
+                  : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
       compactedRecently: record.compactedRecently === true,
       contextSource: record.contextSource ?? null,
       running,
+      waitingOnBackground,
       warming,
       nextPingMs,
-      canHotCompact: Boolean(armed && enabled && warming && physicallyHot && !running
+      canHotCompact: Boolean(armed && enabled && warming && physicallyHot && !running && !waitingOnBackground
         && record.state !== 'PREHEAT_COMPACT' && !record.compactAt && config.hotCompactEnabled
         && Number.isFinite(contextTokens) && contextTokens >= config.hotCompactMinTokens
         && !(Number.isFinite(budget) && budget < config.minQuotaPercent)),
@@ -592,9 +596,11 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
           ? { kind: 'context', text: '上下文已超后端缓存上限（~330K），建议 /compact' }
           : networkDegraded
             ? { kind: 'network', text: '网络/上游暂时不可达，正在等待恢复并自动续命' }
-            : hibernatedAboveGate && hibernateNotice
-              ? { kind: 'hibernate', text: hibernateNotice }
-              : null,
+            : waitingOnBackground && warming && Number.isFinite(contextTokens) && contextTokens >= config.hotCompactMinTokens
+              ? { kind: 'background', text: '后台进程等待中 · 仅续命保活，待任务完成后再压缩' }
+              : hibernatedAboveGate && hibernateNotice
+                ? { kind: 'hibernate', text: hibernateNotice }
+                : null,
       handoffText: record.handoffFiles ? `已存断点：${record.handoffFiles} 个文件锚点` : '暂无冬眠断点',
     }
     : null;

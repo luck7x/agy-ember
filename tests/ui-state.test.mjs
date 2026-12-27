@@ -464,3 +464,28 @@ test('running conversation renders 对话中 instead of 余温 00:00 even when p
   assert.equal(ui.capsule.badge, '+1');
   assert.equal(ui.capsule.tone, 'warm');
 });
+
+test('conversation waiting on background task disables hot compact and explains keep-warm-only protection', () => {
+  const ui = buildUiState({
+    state: stateWith({
+      contextTokens: 331000,
+      state: 'WARM',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      waitingOnBackground: true,
+      backgroundTaskCount: 1,
+      lastResponseAt: new Date(NOW - 30000).toISOString(),
+      windowEndsAt: new Date(NOW + 40 * 60000).toISOString(),
+      ttlMs: 190000,
+    }),
+    config,
+    audit: [],
+    now: NOW,
+  });
+
+  assert.equal(ui.view.waitingOnBackground, true);
+  assert.equal(ui.view.warming, true);
+  assert.equal(ui.view.canHotCompact, false, 'manual/auto hot compact must be blocked while background task is active');
+  assert.equal(ui.view.contextLabel, '后台等待中 · 仅保活');
+  assert.equal(ui.view.notice?.kind, 'background');
+  assert.match(ui.view.notice?.text ?? '', /仅续命保活/);
+});

@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.3] — 2026-12-27
+
+Root-cause protection for conversations parked waiting on asynchronous background processes, timers, and subagents:
+
+- **First-class background-wait protocol awareness (`src/trajectory.mjs`, `src/state.mjs`, `src/scheduler.mjs`)**:
+  - When an agent delegates work to a background `run_command`, `schedule` timer, or `invoke_subagent`, Antigravity sets `status: CASCADE_RUN_STATUS_IDLE` while marking `notFullyIdle: true` / `backgroundTaskCount > 0` on `GetAllCascadeTrajectories` (and `CORTEX_STEP_STATUS_RUNNING` on the background step). During that wait, zero LLM requests reach Gemini, so the upstream KV cache still cools on its normal TTL.
+  - `agy-ember` now tracks `waitingOnBackground`, `backgroundTaskCount`, and `lastBackgroundActiveAt`: keep-warm pings continue refreshing the KV cache on schedule during the warm budget window, while **automatic `/compact` (`heavy_hot_compaction` and `last_hot_slot`) is strictly suppressed** until all background work finishes and the post-wakeup turn has genuinely been idle for `heavyCompactIdleMinutes`.
+  - Added a `POST_BACKGROUND_GRACE_MS` (12 s) quiet settle window when `waitingOnBackground` transitions `true -> false` (plus pre-flight live verification before `runPing` / `runCompact`) so incoming reactive wakeup executors never race a keep-warm ping or compaction.
+- **Eliminate post-ping `RevertToCascadeStep` race with `postInvocationHooks` (`message_continue_check`) (`src/ping.mjs`)**:
+  - Previously `pingConversation()` fired `RevertToCascadeStep` within ~10 ms of `PLANNER_RESPONSE` attaching `modelUsage` — while the Language Server executor was still `CASCADE_RUN_STATUS_RUNNING` inside `postInvocationHooks` (`message_continue_check`), aborting chained background-task wakeups that completed mid-ping and stranding their notifications in the inbox.
+  - `pingConversation()` now waits for the executor to leave `CASCADE_RUN_STATUS_RUNNING` (and holds a brief settle grace when `backgroundTaskCount` drops mid-ping) while checking `isExternalInterruption()` before reverting, preserving mid-ping wakeups seamlessly.
+- **Transparent UI state & manual compact guard (`src/ui-state.mjs`, `sidecars/ember/main.mjs`)**:
+  - Blocks `canHotCompact` / `compact-now` while `waitingOnBackground` is active and surfaces `后台等待中 · 仅保活` + explanatory notice on heavy conversations waiting for background tasks.
+
 ## [3.6.2] — 2026-12-22
 
 Root-cause architectural fixes for multi-replica cold-ping thrash, concurrent `PreInvocation` handoff races, compaction pool starvation, background-task wakeup protection, and running-state capsule display:

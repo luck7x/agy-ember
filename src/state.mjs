@@ -351,6 +351,9 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     compactAt: null,
     compactFailedAtStepIndex: null,
     mutationInFlightUntil: null,
+    waitingOnBackground: false,
+    backgroundTaskCount: 0,
+    lastBackgroundActiveAt: null,
     injectedAtStepIndex: null,
     injectedAt: null,
   };

@@ -28,15 +28,22 @@ import { budgetPercent, mergeQuotaGroups, modelQuota, parseUserStatus } from './
 import { evaluateGuard, cacheHitRate, isCacheHitPing } from './guard.mjs';
 import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
 import {
-  cascadeConfigFor, contextTokens, hasUserConfig, isRunning, lastCheckpointIndex, lastStepTimestamp, lastUsage,
-  lastUsageTimestamp, lastUserInputIndex, listSummaries, measureContext, modelOf, numSteps,
-  plannerConfigFromTrajectory, isRichPlannerConfig,
+  cascadeConfigFor, contextTokens, hasRunningBackgroundStep, hasUserConfig, isRunning, isWaitingOnBackground,
+  lastCheckpointIndex, lastStepTimestamp, lastUsage, lastUsageTimestamp, lastUserInputIndex, listSummaries,
+  measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
 import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, minTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
 
 /** Above this the server stops serving the prefix from cache, even for the user's own turns. */
 export const SERVER_CACHE_LIMIT_TOKENS = 300000;
+
+/**
+ * Quiet grace window right after a background task/timer/subagent finishes (`waitingOnBackground`
+ * transitions `true -> false`) so the Language Server's reactive wakeup executor can enqueue its
+ * `SYSTEM_MESSAGE` and start running without colliding with an incoming ping or hot compaction.
+ */
+export const POST_BACKGROUND_GRACE_MS = 12000;
 
 export const SCHEDULER_STATE = {
   ACTIVE: 'ACTIVE',
@@ -116,10 +123,23 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   const touch = lastTouchOf(record);
   const sinceTouch = touch > 0 ? Math.max(0, nowMs - touch) : null;
   const physicallyHot = sinceTouch === null || sinceTouch < ttlMs * 0.95;
-  // "Idle" for the heavy-compaction rule means the *user* has stopped, not that our own pings paused.
-  const userTouch = Math.max(parseTime(record.settledAt) ?? 0, parseTime(record.lastResponseAt) ?? 0);
+  const waitingBg = record.waitingOnBackground === true;
+  const bgActiveAt = parseTime(record.lastBackgroundActiveAt) ?? 0;
+  const sinceBgActiveMs = !waitingBg && bgActiveAt > 0 ? Math.max(0, nowMs - bgActiveAt) : null;
+  const inPostBgGrace = sinceBgActiveMs !== null && sinceBgActiveMs < POST_BACKGROUND_GRACE_MS;
+
+  // "Idle" for the heavy-compaction rule means BOTH the user AND any background task/timer/subagent
+  // have stopped — never fire `/compact` (`TERMINAL_CUSTOM_HOOK`) while the conversation is parked
+  // waiting on an asynchronous background wakeup.
+  const userTouch = Math.max(
+    parseTime(record.settledAt) ?? 0,
+    parseTime(record.lastResponseAt) ?? 0,
+    bgActiveAt,
+  );
   const userIdleMs = userTouch > 0 ? Math.max(0, nowMs - userTouch) : null;
   const compactAllowed = config.hotCompactEnabled
+    && !waitingBg
+    && !inPostBgGrace
     && !record.compactAt
     && (record.compactFailedAtStepIndex === null || record.compactFailedAtStepIndex === undefined || record.compactFailedAtStepIndex !== record.stepCount)
     && contextSize >= config.hotCompactMinTokens;
@@ -144,6 +164,13 @@ export function decide({ record, config, nowMs = Date.now(), quotaPercent = null
   const nextPingAt = parseTime(record.nextPingAt);
   if (nextPingAt !== null && nowMs < nextPingAt) {
     return { action: 'idle', reason: 'not_yet', waitMs: Math.max(1000, nextPingAt - nowMs) };
+  }
+  if (inPostBgGrace) {
+    return {
+      action: 'idle',
+      reason: 'background_settling',
+      waitMs: Math.min(2500, Math.max(1000, POST_BACKGROUND_GRACE_MS - sinceBgActiveMs)),
+    };
   }
   return { action: 'ping', reason: 'keep_warm' };
 }
@@ -250,9 +277,14 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
     nowMs: anchor,
   });
   const userTime = summary?.lastUserInputTime ?? existing?.lastUserInputTime ?? null;
+  const waitingBg = isWaitingOnBackground(summary) || (!running && hasRunningBackgroundStep(steps));
+  const bgCount = Math.max(0, Number(summary?.backgroundTaskCount) || (waitingBg ? 1 : 0));
   const record = updateConversation(state, cascadeId, {
     title: summary?.title || existing?.title || '',
     status: summary?.status ?? existing?.status ?? null,
+    waitingOnBackground: waitingBg,
+    backgroundTaskCount: bgCount,
+    lastBackgroundActiveAt: waitingBg ? iso(now) : (existing?.lastBackgroundActiveAt ?? null),
     lastUserInputStepIndex: userIdx,
     lastUserInputTime: userTime,
     model,
@@ -306,6 +338,8 @@ export function applyConversationRunning({ state, record, summary, now = Date.no
 
   Object.assign(record, {
     status: summary?.status ?? record.status,
+    waitingOnBackground: false,
+    backgroundTaskCount: 0,
     state: keepTrip ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.ACTIVE,
     tripReason: keepTrip ? trip : null,
     activityPending: true,
@@ -886,10 +920,13 @@ export async function tick({
   const compactPool = [];
   for (const summary of pool) {
     const candidate = state.conversations?.[summary.cascadeId] ?? null;
-    const willCompact = Boolean(candidate)
-      && !isUnattached(candidate)
+    const candidateForOrder = candidate && isWaitingOnBackground(summary)
+      ? { ...candidate, waitingOnBackground: true, lastBackgroundActiveAt: iso(tickNow) }
+      : candidate;
+    const willCompact = Boolean(candidateForOrder)
+      && !isUnattached(candidateForOrder)
       && !isRunning(summary.status)
-      && decide({ record: candidate, config, nowMs: tickNow, quotaPercent: candidate.budgetPercent }).action === 'compact';
+      && decide({ record: candidateForOrder, config, nowMs: tickNow, quotaPercent: candidateForOrder.budgetPercent }).action === 'compact';
     if (willCompact) compactPool.push(summary);
     else fastPool.push(summary);
   }
@@ -916,6 +953,37 @@ export async function tick({
   return { ...(busy ?? results[0] ?? { action: 'idle', reason: 'no_conversations' }), pool: results.length, results, waitMs: wait };
 }
 
+/**
+ * Synchronize background-process wait state (`notFullyIdle` / `backgroundTaskCount > 0`) from the
+ * latest `GetAllCascadeTrajectories` summary onto the persisted conversation record.
+ */
+export function syncBackgroundWaitState(record, summary, nowMs, steps = null) {
+  if (!record) return false;
+  const summaryHasBgFields = Boolean(summary) && ('notFullyIdle' in summary || 'backgroundTaskCount' in summary);
+  const waitingFromSummary = isWaitingOnBackground(summary);
+  const waitingFromSteps = !isRunning(summary?.status ?? record.status) && hasRunningBackgroundStep(steps);
+  const waiting = waitingFromSummary || (!summaryHasBgFields && waitingFromSteps);
+  const bgCount = Math.max(0, Number(summary?.backgroundTaskCount) || (waiting ? 1 : 0));
+
+  if (waiting) {
+    record.waitingOnBackground = true;
+    record.backgroundTaskCount = bgCount;
+    record.lastBackgroundActiveAt = iso(nowMs);
+    return true;
+  }
+  if (record.waitingOnBackground === true) {
+    // Background work just exited: stamp exit time so `POST_BACKGROUND_GRACE_MS` protects the
+    // reactive wakeup executor before any ping or compaction can race it.
+    record.waitingOnBackground = false;
+    record.backgroundTaskCount = 0;
+    record.lastBackgroundActiveAt = iso(nowMs);
+    return false;
+  }
+  record.waitingOnBackground = false;
+  record.backgroundTaskCount = 0;
+  return false;
+}
+
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
 export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true, save = false } = {}) {
   const clock = typeof now === 'function' ? now : () => now;
@@ -924,6 +992,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
   let record = getConversation(state, active.cascadeId, nowMs);
   record.status = active.status;
   record.title = active.title || record.title;
+  syncBackgroundWaitState(record, active, nowMs);
 
   // First observation of a conversation must attach from its real trajectory history BEFORE any
   // user_return comparison. Otherwise opening a 13-day-old chat sees `lastUserInputStepIndex: null`
@@ -1226,16 +1295,16 @@ export function pingAnchorGapMs(record, now = Date.now()) {
  * have started typing. Re-check live LS status & stepCount right before sending so we NEVER inject
  * `"Reply OK only"` into an actively running conversation.
  */
-async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, log, audit }) {
-  if (typeof ls?.getAllCascadeTrajectories !== 'function') return { ok: true };
+async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, log, audit, forCompact = false }) {
+  if (typeof ls?.getAllCascadeTrajectories !== 'function') return { ok: true, live: null };
   let live;
   try {
     const all = await ls.getAllCascadeTrajectories();
     live = listSummaries(all).find((entry) => entry.cascadeId === record.cascadeId) ?? null;
   } catch {
-    return { ok: true };
+    return { ok: true, live: null };
   }
-  if (!live) return { ok: true };
+  if (!live) return { ok: true, live: null };
 
   const userMoved = live.lastUserInputStepIndex !== null
     && live.lastUserInputStepIndex !== undefined
@@ -1256,14 +1325,30 @@ async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, lo
   if (Number.isFinite(live.stepCount) && Number.isFinite(record.stepCount) && live.stepCount > record.stepCount) {
     record.activityPending = true;
     record.stepCount = live.stepCount;
+    syncBackgroundWaitState(record, live, now);
     log('info', 'aborted mutation before send: step count advanced', { cascadeId: record.cascadeId, stepCount: live.stepCount });
     return { ok: false, result: { action: 'idle', reason: 'pre_flight_step_changed', waitMs: config.pollIntervalMs } };
   }
-  return { ok: true };
+  const liveWaitingBg = isWaitingOnBackground(live);
+  if (forCompact && liveWaitingBg) {
+    syncBackgroundWaitState(record, live, now);
+    log('info', 'aborted compact before send: background task active', {
+      cascadeId: record.cascadeId,
+      backgroundTaskCount: live.backgroundTaskCount ?? 0,
+    });
+    return { ok: false, result: { action: 'idle', reason: 'pre_flight_background_active', waitMs: config.pollIntervalMs } };
+  }
+  if (record.waitingOnBackground === true && !liveWaitingBg) {
+    syncBackgroundWaitState(record, live, now);
+    log('info', 'aborted mutation before send: background task just finished; awaiting wakeup', { cascadeId: record.cascadeId });
+    return { ok: false, result: { action: 'idle', reason: 'pre_flight_background_settling', waitMs: Math.min(2500, config.pollIntervalMs) } };
+  }
+  syncBackgroundWaitState(record, live, now);
+  return { ok: true, live };
 }
 
 async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit, save = false }) {
-  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
+  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit, forCompact: false });
   if (!liveGuard.ok) return liveGuard.result;
 
   // If the stored cascadeConfig was flagged stale (e.g. after client/plugin update or account
@@ -1306,6 +1391,8 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
       template: record.requestTemplate ?? null,
       stepCountBefore: record.stepCount,
       gapMs,
+      wasWaitingOnBackground: Boolean(liveGuard.live ? isWaitingOnBackground(liveGuard.live) : record.waitingOnBackground),
+      backgroundTaskCountBefore: Number(liveGuard.live?.backgroundTaskCount ?? record.backgroundTaskCount ?? 0),
       // Polling must use the real clock: a frozen `now` would make the settle timeout unreachable.
       now: Date.now,
       log: (level, message, extra) => log(level, message, extra),
@@ -1574,7 +1661,7 @@ export async function runCompact({
   decisionReason = 'manual',
   save = false,
 }) {
-  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit });
+  const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit, forCompact: true });
   if (!liveGuard.ok) return liveGuard.result;
   clearPendingQuotaChecks(state);
   const stepBeforeCompact = record.stepCount;

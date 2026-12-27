@@ -52,6 +52,9 @@ export function listSummaries(json) {
     title: summary?.summary ?? '',
     stepCount: numeric(summary?.stepCount) ?? 0,
     status: summary?.status ?? '',
+    notFullyIdle: summary?.notFullyIdle === true,
+    hasActivity: summary?.hasActivity === true,
+    backgroundTaskCount: numeric(summary?.backgroundTaskCount) ?? 0,
     lastUserInputStepIndex: numeric(summary?.lastUserInputStepIndex),
     lastUserInputTime: summary?.lastUserInputTime ?? null,
     workspace: summary?.workspaceUri ?? summary?.workspace ?? null,
@@ -60,6 +63,22 @@ export function listSummaries(json) {
 
 export function isRunning(status) {
   return status === RUN_STATUS.RUNNING;
+}
+
+/**
+ * True when the foreground LLM executor is IDLE, yet the conversation still has live
+ * background processes, timers, or subagents (`notFullyIdle: true` / `backgroundTaskCount > 0`)
+ * waiting to deliver an asynchronous wakeup.
+ */
+export function isWaitingOnBackground(entry) {
+  if (!entry || isRunning(entry.status)) return false;
+  return entry.notFullyIdle === true || (Number(entry.backgroundTaskCount) > 0);
+}
+
+/** True when any step in a page is still an actively running background tool/task step. */
+export function hasRunningBackgroundStep(steps) {
+  return (steps ?? []).some((step) => step?.status === 'CORTEX_STEP_STATUS_RUNNING'
+    && Boolean(step?.taskDetails || step?.runCommand || step?.invokeSubagent || step?.generic));
 }
 
 export function stepsOf(trajectory) {
