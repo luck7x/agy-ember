@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.4] — 2026-12-28
+
+First-class `/btw` side-question (`CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION`) pane recognition, focus tracking, and title resolution:
+
+- **Detect `/btw` side-question panes alongside main tiling panes (`assets/capsule.js`, `src/ui-state.mjs`, `sidecars/ember/main.mjs`, `src/api.mjs`)**:
+  - Antigravity mounts `/btw` side-branch conversations inside the right Aux Side Panel (`[data-side-panel-focus-scope]` / `[data-testid="side-question-tab-content"]` -> `[data-testid="side-question-tab-conversation"][data-cascade-id]`) rather than `[data-tiling-pane]`.
+  - `detectPanes()`, `paneIdAt()`, and `focusedPaneOf()` now discover visible `/btw` side-question panes alongside main tiling panes, render the `主窗 · XXK | 支线 · XXK` (or `左窗 / 右窗 / 支线`) switcher bar automatically, follow focus/clicks into the `/btw` panel or tab strip immediately, and keep manual `[data-pane]` selections pinned until the user interacts with another pane.
+- **Resolve real `/btw` titles from parent `annotations.sideQuestionTitles` (`src/trajectory.mjs`, `src/scheduler.mjs`, `src/state.mjs`)**:
+  - Side-question summaries in `GetAllCascadeTrajectories` carry the parent conversation's raw initial prompt in `summary` while storing their real generated title on the parent trajectory's `annotations.sideQuestionTitles[sideCascadeId]`.
+  - `listSummaries()` now parses `annotations` across all summaries, resolves `支线 · <title>` for `CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION` trajectories (plus custom `annotations.title` renames on regular conversations), and automatically heals any previously stored raw-prompt title on the next tick.
+
 ## [3.6.3] — 2026-12-27
 
 Root-cause protection for conversations parked waiting on asynchronous background processes, timers, and subagents:

@@ -343,26 +343,44 @@ async function runOnce() {
             .slice(0, 4)
             .map((pane) => ({
               cascadeId: pane.cascadeId,
+              kind: pane.kind === 'side_question' ? 'side_question' : 'tiling',
               title: typeof pane.title === 'string' ? pane.title.slice(0, 120) : '',
               focused: pane.cascadeId === cascadeId,
             }));
         }
-        const record = stateModule.getConversation(state, cascadeId, Date.now());
+        const paneIds = [cascadeId, ...(state.viewPanes ?? []).map((p) => p.cascadeId)];
+        const uniquePaneIds = [...new Set(paneIds)];
         try {
-          if (isUnattached(record) || record.lastUserInputStepIndex === null) {
-            const summary = listSummaries(await ls.getAllCascadeTrajectories()).find((entry) => entry.cascadeId === cascadeId) ?? null;
-            await attachConversation({
-              ls,
-              state,
-              cascadeId,
-              config: readConfig(),
-              quota: currentQuota(state),
-              summary,
-              lastActiveAt: summary?.lastUserInputTime ?? null,
-              now: Date.now(),
-            });
-          } else {
-            await refreshConversation({ ls, record, now: Date.now() });
+          let summariesById = null;
+          const loadSummaries = async () => {
+            if (!summariesById) {
+              summariesById = new Map(listSummaries(await ls.getAllCascadeTrajectories()).map((entry) => [entry.cascadeId, entry]));
+            }
+            return summariesById;
+          };
+          for (const paneId of uniquePaneIds) {
+            const paneMeta = (state.viewPanes ?? []).find((p) => p.cascadeId === paneId) ?? null;
+            const paneRecord = stateModule.getConversation(state, paneId, Date.now());
+            if (paneMeta?.kind === 'side_question') paneRecord.isSideQuestion = true;
+            if (isUnattached(paneRecord) || paneRecord.lastUserInputStepIndex === null) {
+              const summary = (await loadSummaries()).get(paneId) ?? null;
+              await attachConversation({
+                ls,
+                state,
+                cascadeId: paneId,
+                config: readConfig(),
+                quota: currentQuota(state),
+                summary,
+                lastActiveAt: summary?.lastUserInputTime ?? null,
+                now: Date.now(),
+              });
+            } else if (paneId === cascadeId) {
+              await refreshConversation({ ls, record: paneRecord, now: Date.now() });
+            }
+            const updated = state.conversations?.[paneId];
+            if (updated && paneMeta?.title && (!updated.title || updated.title === '支线提问')) {
+              updated.title = paneMeta.title;
+            }
           }
         } catch (error) {
           write(`view refresh failed ${safe({ cascadeId, message: error?.message })}`);

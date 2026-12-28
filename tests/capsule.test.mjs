@@ -13,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.6\.3'/);
+  assert.match(asset, /const VERSION = '3\.6\.4'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -68,7 +68,7 @@ test('the view follows the focused pane, not the pathname', () => {
   assert.match(asset, /setInterval\(fire, 350\)/);
   // The first fire() must announce the window and every visible pane.
   assert.match(asset, /let last = null;/);
-  assert.match(asset, /panes: panes\.map\(\(pane\) => \(\{ cascadeId: pane\.cascadeId, title: pane\.title \}\)\)/);
+  assert.match(asset, /panes: panes\.map\(\(pane\) => \(\{ cascadeId: pane\.cascadeId, title: pane\.title, kind: pane\.kind \}\)\)/);
 });
 
 test('the local ticker never re-expands the short cache text', () => {
@@ -81,9 +81,10 @@ test('the split bar only renders in split view', () => {
   assert.match(asset, /r\.panes\.hidden = marked\.length < 2/);
   assert.match(asset, /data-f="panes"/);
   assert.match(asset, /data-pane', pane\.cascadeId/);
-  assert.match(asset, /sideLabel\(index, localPanes\.length\)/);
+  assert.match(asset, /sideLabel\(index, localPanes\.length, pane, localPanes\)/);
   assert.match(asset, /paneIdFromEvent/);
   assert.match(asset, /data-tiling-pane/);
+  assert.match(asset, /side-question-tab-conversation/);
   assert.match(asset, /paneStick/);
   assert.match(asset, /pendingView/);
 });
@@ -156,7 +157,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.6.3');
+  assert.equal(capsuleVersion(), '3.6.4');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
@@ -308,4 +309,136 @@ test('capsule hydrates open/pos/view from sidecar state.ui when localStorage is 
   assert.equal(cap.refs.panel.hidden, true);
   assert.equal(sent.at(-1).method, 'ui');
   assert.deepEqual(sent.at(-1).payload, { open: false });
+});
+
+test('capsule DOM helpers detect /btw side-question panes, track focus, and label 主窗 / 支线 cleanly', () => {
+  const docState = {
+    body: { tag: 'BODY' },
+    documentElement: { tag: 'HTML' },
+    activeElement: null,
+    tilingPanes: [],
+    sideViews: [],
+    tabs: new Map(),
+  };
+
+  const sandbox = {
+    globalThis: null,
+    console,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    document: {
+      get body() { return docState.body; },
+      get documentElement() { return docState.documentElement; },
+      get activeElement() { return docState.activeElement; },
+      getElementById: () => null,
+      createElement: () => { throw new Error('headless mount skipped'); },
+      querySelector: (sel) => {
+        const tabMatch = /^\[data-tab-id="([^"]+)"\]$/.exec(sel);
+        if (tabMatch) return docState.tabs.get(tabMatch[1]) ?? null;
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel === '[data-tiling-pane]') return docState.tilingPanes;
+        if (sel.includes('side-question-tab-conversation')) return docState.sideViews;
+        return [];
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(asset, sandbox);
+  const { detectPanes, focusedPaneOf, paneIdAt, sideLabel, cleanSideTitle } = sandbox.__emberCapsule.dom;
+
+  assert.equal(cleanSideTitle('支线提问：单窗口推理讲解策略'), '支线 · 单窗口推理讲解策略');
+  assert.equal(cleanSideTitle('支线提问：'), '支线提问');
+
+  const leftInput = { id: 'left-input' };
+  const leftView = {
+    getAttribute: (k) => (k === 'data-cascade-id' ? 'cid-main' : null),
+    getBoundingClientRect: () => ({ x: 256, y: 46, width: 1050, height: 1300 }),
+  };
+  const leftPaneEl = {
+    getBoundingClientRect: () => ({ x: 256, y: 46, width: 1050, height: 1300 }),
+    contains: (node) => node === leftInput || node === leftView,
+    querySelector: (sel) => {
+      if (sel.includes('data-cascade-id')) return leftView;
+      if (sel === '[data-testid="pane-title-bar"]') return { textContent: '主课题讨论' };
+      return null;
+    },
+  };
+  leftInput.closest = (sel) => (sel.includes('[data-tiling-pane]') ? leftPaneEl : null);
+
+  const btwInput = { id: 'btw-input' };
+  let sideRect = { x: 1314, y: 46, width: 1238, height: 1300 };
+  let sideView = null;
+  const sideScope = {
+    getBoundingClientRect: () => sideRect,
+    contains: (node) => node === btwInput || node === sideView,
+    querySelector: (sel) => {
+      if (sel === '[data-testid="side-question-tab-header-title"]') {
+        return { textContent: '支线提问：单窗口推理讲解策略' };
+      }
+      if (sel.includes('side-question-tab-conversation')) return sideView;
+      return null;
+    },
+  };
+  sideView = {
+    getAttribute: (k) => (k === 'data-cascade-id' ? 'cid-btw' : null),
+    getBoundingClientRect: () => sideRect,
+    closest: (sel) => {
+      if (sel.includes('data-tiling-pane')) return null;
+      if (sel.includes('data-side-panel-focus-scope')) return sideScope;
+      return null;
+    },
+  };
+  btwInput.closest = (sel) => (sel.includes('data-side-panel-focus-scope') ? sideScope : null);
+
+  const btwTabBtn = {
+    getAttribute: (k) => (k === 'data-tab-id' ? 'side_question__cid-btw' : null),
+    closest: (sel) => {
+      if (sel === '[data-tab-id]') return btwTabBtn;
+      if (sel.includes('data-side-panel-focus-scope')) return sideScope;
+      return null;
+    },
+  };
+  const otherTabBtn = {
+    getAttribute: (k) => (k === 'data-tab-id' ? 'sidecar__other-plugin/panel__/' : null),
+    closest: (sel) => {
+      if (sel === '[data-tab-id]') return otherTabBtn;
+      if (sel.includes('data-side-panel-focus-scope')) return sideScope;
+      return null;
+    },
+  };
+
+  docState.tilingPanes = [leftPaneEl];
+  docState.sideViews = [sideView];
+
+  const panes = detectPanes();
+  assert.equal(panes.length, 2);
+  assert.deepEqual(
+    Array.from(panes, (p) => ({ id: p.cascadeId, kind: p.kind, title: p.title, label: sideLabel(p.index, panes.length, p, panes) })),
+    [
+      { id: 'cid-main', kind: 'tiling', title: '主课题讨论', label: '主窗' },
+      { id: 'cid-btw', kind: 'side_question', title: '支线 · 单窗口推理讲解策略', label: '支线' },
+    ],
+  );
+
+  // Clicking/focusing inside `/btw` composer or its tab button resolves immediately; non-btw tab returns null.
+  assert.equal(paneIdAt(btwInput), 'cid-btw');
+  assert.equal(paneIdAt(btwTabBtn), 'cid-btw');
+  assert.equal(paneIdAt(otherTabBtn), null);
+  assert.equal(paneIdAt(leftInput), 'cid-main');
+
+  // Focus follows activeElement into `/btw`, and stays sticky when activeElement blurs to document.body.
+  docState.activeElement = btwInput;
+  assert.equal(focusedPaneOf(panes, 'cid-main')?.cascadeId, 'cid-btw');
+  docState.activeElement = docState.body;
+  assert.equal(focusedPaneOf(panes, 'cid-btw')?.cascadeId, 'cid-btw');
+
+  // When the user switches the Aux Pane to a non-`/btw` tab (0x0 rect), only the main pane remains.
+  sideRect = { x: 0, y: 0, width: 0, height: 0 };
+  const collapsed = detectPanes();
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].cascadeId, 'cid-main');
 });

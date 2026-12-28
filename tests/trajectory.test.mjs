@@ -86,3 +86,49 @@ test('fileUriToPath handles the absolutePathUri form seen on Windows', () => {
   assert.equal(fileUriToPath('file:///d:/repo/.ai-state/INDEX.md'), 'd:\\repo\\.ai-state\\INDEX.md');
   assert.equal(fileUriToPath(null), null);
 });
+
+test('listSummaries resolves /btw side-question titles from parent annotations instead of raw forked prompts', () => {
+  const summaries = listSummaries({
+    trajectorySummaries: {
+      'cid-parent': {
+        summary: '初始长摘要',
+        stepCount: 156,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        trajectoryType: 'CORTEX_TRAJECTORY_TYPE_CASCADE',
+        annotations: JSON.stringify({
+          title: '主课题讨论',
+          sideQuestionCascadeIds: ['cid-btw-1', 'cid-btw-pending'],
+          sideQuestionTitles: {
+            'cid-btw-1': '单窗口推理讲解策略',
+          },
+        }),
+      },
+      'cid-btw-1': {
+        summary: '"D:\\workspace\\very_long_raw_first_user_prompt.docx" 请协助检查文档结构与细节',
+        stepCount: 184,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        trajectoryType: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+      },
+      'cid-btw-pending': {
+        summary: '"D:\\workspace\\very_long_raw_first_user_prompt.docx" 请协助检查文档结构与细节',
+        stepCount: 158,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        trajectoryType: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+      },
+    },
+  });
+
+  const parent = summaries.find((s) => s.cascadeId === 'cid-parent');
+  assert.equal(parent.title, '主课题讨论');
+  assert.equal(parent.isSideQuestion, false);
+
+  const btw = summaries.find((s) => s.cascadeId === 'cid-btw-1');
+  assert.equal(btw.isSideQuestion, true);
+  assert.equal(btw.parentCascadeId, 'cid-parent');
+  assert.equal(btw.title, '支线 · 单窗口推理讲解策略');
+
+  const pending = summaries.find((s) => s.cascadeId === 'cid-btw-pending');
+  assert.equal(pending.isSideQuestion, true);
+  assert.equal(pending.parentCascadeId, 'cid-parent');
+  assert.equal(pending.title, '', 'pending /btw without generated title must not leak raw parent prompt');
+});

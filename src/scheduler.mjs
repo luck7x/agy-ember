@@ -279,8 +279,12 @@ export async function attachConversation({ ls, state, cascadeId, config, quota =
   const userTime = summary?.lastUserInputTime ?? existing?.lastUserInputTime ?? null;
   const waitingBg = isWaitingOnBackground(summary) || (!running && hasRunningBackgroundStep(steps));
   const bgCount = Math.max(0, Number(summary?.backgroundTaskCount) || (waitingBg ? 1 : 0));
+  const isSideQuestion = Boolean(summary?.isSideQuestion ?? existing?.isSideQuestion);
+  const fallbackExistingTitle = isSideQuestion && !existing?.isSideQuestion ? '' : (existing?.title || '');
   const record = updateConversation(state, cascadeId, {
-    title: summary?.title || existing?.title || '',
+    title: summary?.title || fallbackExistingTitle,
+    isSideQuestion,
+    parentCascadeId: summary?.parentCascadeId ?? existing?.parentCascadeId ?? null,
     status: summary?.status ?? existing?.status ?? null,
     waitingOnBackground: waitingBg,
     backgroundTaskCount: bgCount,
@@ -990,8 +994,12 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
   const nowMs = clock();
   const active = summary;
   let record = getConversation(state, active.cascadeId, nowMs);
+  const wasSideQuestion = record.isSideQuestion === true;
+  if (active.isSideQuestion !== undefined) record.isSideQuestion = Boolean(active.isSideQuestion);
+  if (active.parentCascadeId) record.parentCascadeId = active.parentCascadeId;
   record.status = active.status;
-  record.title = active.title || record.title;
+  if (active.title) record.title = active.title;
+  else if (record.isSideQuestion && !wasSideQuestion) record.title = '';
   syncBackgroundWaitState(record, active, nowMs);
 
   // First observation of a conversation must attach from its real trajectory history BEFORE any

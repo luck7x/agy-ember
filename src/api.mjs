@@ -17,7 +17,7 @@ import { effectiveWarmMinutes } from './ttl.mjs';
 import { buildUiState, formatClock } from './ui-state.mjs';
 import { startWindow } from './scheduler.mjs';
 
-export const VERSION = '3.6.3';
+export const VERSION = '3.6.4';
 
 /** Config keys the UI is allowed to write. Anything else is rejected, not silently ignored. */
 export const WRITABLE_CONFIG = new Set([
@@ -340,9 +340,16 @@ export function createActions({
             .slice(0, 4)
             .map((pane) => ({
               cascadeId: pane.cascadeId,
+              kind: pane.kind === 'side_question' ? 'side_question' : 'tiling',
               title: typeof pane.title === 'string' ? pane.title.slice(0, 120) : '',
               focused: pane.cascadeId === target,
             }));
+          for (const pane of state.viewPanes) {
+            const conv = state.conversations?.[pane.cascadeId];
+            if (!conv) continue;
+            if (pane.kind === 'side_question') conv.isSideQuestion = true;
+            if (pane.title && (!conv.title || conv.title === '支线提问')) conv.title = pane.title;
+          }
         }
         persist(state);
         return { ok: true, cascadeId: target, panes: state.viewPanes?.length ?? 0 };

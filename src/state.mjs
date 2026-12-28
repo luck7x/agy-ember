@@ -302,6 +302,8 @@ export function getConversation(state, cascadeId, now = Date.now()) {
   const created = {
     cascadeId,
     title: '',
+    isSideQuestion: false,
+    parentCascadeId: null,
     model: null,
     modelLabel: null,
     status: null,

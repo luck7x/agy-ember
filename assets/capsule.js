@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.6.3';
+  const VERSION = '3.6.4';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -339,58 +339,136 @@
     } catch { return null; }
   }
 
+  function rectOf(node) {
+    if (!node || typeof node.getBoundingClientRect !== 'function') {
+      return { x: 0, y: 0, width: 1, height: 1 };
+    }
+    return node.getBoundingClientRect();
+  }
+
+  function cleanSideTitle(raw) {
+    const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    const stripped = text
+      .replace(/^(?:支线提问|侧边提问|Side\s+Question)\s*[：:]\s*/i, '')
+      .replace(/^支线\s*·\s*/, '')
+      .trim();
+    if (!stripped || /^(?:支线提问|侧边提问|Side\s+Question)$/i.test(stripped)) return '支线提问';
+    return `支线 · ${stripped}`.slice(0, 80);
+  }
+
   /**
-   * Every visible conversation pane (single view = 1, split view = 2+).
+   * Every visible conversation pane (single view = 1, split view or `/btw` side question = 2+).
    *
-   * Measured structure: `div[data-tiling-pane]` per pane, each containing exactly one
-   * `[data-testid="conversation-view"][data-cascade-id]`; the app marks the *un*focused pane with
-   * `data-pane-unfocused` on its inner `group/pane` div. Geometry gives the visual order.
+   * Measured structures:
+   *   1. Tiling panes: `div[data-tiling-pane]` containing `[data-testid="conversation-view"][data-cascade-id]`;
+   *      the app marks unfocused sibling tiling panes with `data-pane-unfocused`.
+   *   2. `/btw` Side-Question tabs: mounted inside the right Aux Side Panel (`[data-side-panel-focus-scope]`
+   *      / `[data-testid="side-question-tab-content"]`) as `[data-testid="side-question-tab-conversation"][data-cascade-id]`.
    */
   function detectPanes() {
     try {
-      const nodes = [...document.querySelectorAll('[data-tiling-pane]')];
-      if (!nodes.length) return [];
       const rows = [];
-      for (const el of nodes) {
+      for (const el of [...document.querySelectorAll('[data-tiling-pane]')]) {
         const view = el.querySelector('[data-testid="conversation-view"][data-cascade-id]')
           ?? el.querySelector('[data-cascade-id]');
         const cascadeId = view?.getAttribute?.('data-cascade-id') ?? null;
         if (!cascadeId) continue;
+        const rect = rectOf(el);
+        if (!(rect.width > 0 && rect.height > 0)) continue;
         if (rows.some((row) => row.cascadeId === cascadeId)) continue;
-        const rect = el.getBoundingClientRect();
         const titleBar = el.querySelector('[data-testid="pane-title-bar"]');
         rows.push({
           el,
           cascadeId,
+          kind: 'tiling',
           title: String(titleBar?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
-          x: Math.round(rect.x),
+          x: Math.round(rect.x ?? 0),
           unfocused: Boolean(el.querySelector('[data-pane-unfocused]')),
         });
       }
+
+      const sideViews = [
+        ...document.querySelectorAll(
+          '[data-testid="side-question-tab-conversation"][data-cascade-id], [data-testid="side-question-tab-content"] [data-cascade-id]',
+        ),
+      ];
+      for (const view of sideViews) {
+        const cascadeId = view?.getAttribute?.('data-cascade-id') ?? null;
+        if (!cascadeId) continue;
+        if (view.closest?.('[data-tiling-pane], [data-testid="conversation-list-sidebar"]')) continue;
+        const viewRect = rectOf(view);
+        if (!(viewRect.width > 0 && viewRect.height > 0)) continue;
+        if (rows.some((row) => row.cascadeId === cascadeId)) continue;
+        const scope = view.closest?.('[data-side-panel-focus-scope]')
+          ?? view.closest?.('[data-testid="side-question-tab-content"]')
+          ?? view;
+        const scopeRect = rectOf(scope);
+        if (!(scopeRect.width > 0 && scopeRect.height > 0)) continue;
+        const headerTitle = scope.querySelector?.('[data-testid="side-question-tab-header-title"]')?.textContent
+          ?? document.querySelector?.(`[data-tab-id="side_question__${cascadeId}"]`)?.textContent
+          ?? '';
+        rows.push({
+          el: scope,
+          cascadeId,
+          kind: 'side_question',
+          title: cleanSideTitle(headerTitle),
+          x: Math.round(scopeRect.x ?? viewRect.x ?? 0),
+          unfocused: false,
+        });
+      }
+
       rows.sort((a, b) => a.x - b.x);
       rows.forEach((row, index) => { row.index = index; });
       return rows;
     } catch { return []; }
   }
 
-  /** Which pane has the caret — the app's own marker first, geometry/activeElement as fallback. */
-  function focusedPaneOf(panes) {
+  /** Which pane has the caret — activeElement containment first, tiling markers / sticky hint next. */
+  function focusedPaneOf(panes, hintId = null) {
     if (!panes.length) return null;
-    const unfocusedCount = panes.filter((pane) => pane.unfocused).length;
-    if (panes.length > 1 && unfocusedCount === panes.length - 1) return panes.find((pane) => !pane.unfocused) ?? null;
     if (panes.length === 1) return panes[0];
     const active = document.activeElement;
-    return panes.find((pane) => pane.el?.contains?.(active)) ?? panes[0];
+    if (active && active !== document.body && active !== document.documentElement) {
+      const byActive = panes.find((pane) => pane.el?.contains?.(active));
+      if (byActive) return byActive;
+    }
+    const hinted = hintId ? panes.find((pane) => pane.cascadeId === hintId) : null;
+    const tiling = panes.filter((pane) => pane.kind !== 'side_question');
+    const unfocusedCount = tiling.filter((pane) => pane.unfocused).length;
+    if (tiling.length > 1 && unfocusedCount === tiling.length - 1 && hinted?.kind !== 'side_question') {
+      return tiling.find((pane) => !pane.unfocused) ?? hinted ?? panes[0];
+    }
+    return hinted ?? panes[0];
   }
 
-  /** The pane a DOM node belongs to, straight from the tree. */
+  /** The pane a DOM node belongs to, across both main tiling panes and `/btw` side-question panels. */
   function paneIdAt(node) {
     try {
-      const scope = node?.closest?.('[data-tiling-pane]') ?? null;
-      if (!scope) return null;
-      const view = scope.querySelector('[data-testid="conversation-view"][data-cascade-id]')
-        ?? scope.querySelector('[data-cascade-id]');
-      return view?.getAttribute?.('data-cascade-id') ?? null;
+      const direct = node?.closest?.('[data-testid="side-question-tab-content"], [data-tiling-pane]') ?? null;
+      if (direct) {
+        const view = direct.querySelector('[data-testid="conversation-view"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]')
+          ?? direct.querySelector('[data-cascade-id]');
+        const rect = view ? rectOf(view) : null;
+        if (view && rect.width > 0 && rect.height > 0) {
+          return view.getAttribute?.('data-cascade-id') ?? null;
+        }
+      }
+      const sideScope = node?.closest?.('[data-side-panel-focus-scope]') ?? null;
+      if (sideScope) {
+        const tabBtn = node?.closest?.('[data-tab-id]');
+        if (tabBtn) {
+          const tabId = tabBtn.getAttribute?.('data-tab-id') ?? '';
+          const match = /^side_question__([^\s]+)$/.exec(tabId);
+          return match ? match[1] : null;
+        }
+        const view = sideScope.querySelector('[data-testid="side-question-tab-conversation"][data-cascade-id], [data-testid="side-question-tab-content"] [data-cascade-id]');
+        const rect = view ? rectOf(view) : null;
+        if (view && rect.width > 0 && rect.height > 0) {
+          return view.getAttribute?.('data-cascade-id') ?? null;
+        }
+      }
+      return null;
     } catch { return null; }
   }
 
@@ -406,8 +484,20 @@
     } catch { return null; }
   }
 
-  /** 左窗 / 中窗 / 右窗, or 第 N 窗 when there are more than three. */
-  function sideLabel(index, total) {
+  /** 左窗 / 中窗 / 右窗 (or 主窗 / 支线 when `/btw` is open). */
+  function sideLabel(index, total, pane = null, panes = null) {
+    if (pane?.kind === 'side_question') {
+      const sidePanes = Array.isArray(panes) ? panes.filter((p) => p?.kind === 'side_question') : [pane];
+      if (sidePanes.length <= 1) return '支线';
+      const pos = sidePanes.findIndex((p) => p?.cascadeId === pane.cascadeId);
+      return `支线${pos >= 0 ? pos + 1 : ''}`;
+    }
+    if (Array.isArray(panes) && panes.some((p) => p?.kind === 'side_question')) {
+      const tiling = panes.filter((p) => p?.kind !== 'side_question');
+      if (tiling.length === 1) return '主窗';
+      const tilingIdx = tiling.findIndex((p) => p?.cascadeId === pane?.cascadeId);
+      if (tilingIdx >= 0) return sideLabel(tilingIdx, tiling.length);
+    }
     if (total === 2) return index === 0 ? '左窗' : '右窗';
     if (total === 3) return ['左窗', '中窗', '右窗'][index] ?? `第 ${index + 1} 窗`;
     return `第 ${index + 1} 窗`;
@@ -661,40 +751,76 @@
     watchFocus() {
       if (this.locWatch) return;
       let last = null;
+      let booted = false;
+      const knownSideIds = new Set();
 
-      const announce = (id, { sticky = false } = {}) => {
+      const announce = (id, { sticky = false, manual = false } = {}) => {
         const panes = detectPanes();
         this.localPanes = panes;
-        if (sticky) {
+        this.lastPaneId = id;
+        if (manual) this.manualPaneId = id;
+        if (sticky || manual) {
           // A deliberate click wins for a moment, so the 350 ms poll cannot undo it while the app is
           // still updating its own focus marker.
           this.paneStick = { id, at: Date.now() };
           this.pendingView = id;
         }
-        const signature = `${id}|${panes.map((pane) => pane.cascadeId).join(',')}`;
+        const signature = `${id}|${panes.map((pane) => `${pane.cascadeId}:${pane.kind}:${pane.title}`).join(',')}`;
         if (signature === last) return;
         last = signature;
         bridge('view', {
           cascadeId: id,
-          panes: panes.map((pane) => ({ cascadeId: pane.cascadeId, title: pane.title })),
+          panes: panes.map((pane) => ({ cascadeId: pane.cascadeId, title: pane.title, kind: pane.kind })),
         });
         try { this.paint(); } catch { /* ignore */ }
+      };
+
+      this.selectPane = (id) => {
+        if (!id) return;
+        announce(id, { sticky: true, manual: true });
       };
 
       const fire = () => {
         const panes = detectPanes();
         this.localPanes = panes;
+        let newlyOpenedSide = null;
+        for (const pane of panes) {
+          if (pane.kind !== 'side_question') continue;
+          if (!knownSideIds.has(pane.cascadeId)) {
+            knownSideIds.add(pane.cascadeId);
+            if (booted) newlyOpenedSide = pane;
+          }
+        }
+        for (const id of [...knownSideIds]) {
+          if (!panes.some((pane) => pane.cascadeId === id)) knownSideIds.delete(id);
+        }
+        booted = true;
+
+        if (newlyOpenedSide) {
+          this.manualPaneId = null;
+          announce(newlyOpenedSide.cascadeId, { sticky: true });
+          return;
+        }
+
+        if (this.manualPaneId) {
+          if (panes.some((pane) => pane.cascadeId === this.manualPaneId)) {
+            announce(this.manualPaneId);
+            return;
+          }
+          this.manualPaneId = null;
+        }
+
         const stick = this.paneStick;
         if (stick && panes.some((pane) => pane.cascadeId === stick.id)) {
           // A deliberate click keeps the view until the app's own focus marker agrees (or 2.5 s pass).
-          const markerSays = focusedPaneOf(panes)?.cascadeId;
+          const markerSays = focusedPaneOf(panes, this.lastPaneId)?.cascadeId;
           if (markerSays === stick.id || Date.now() - stick.at < 2500) {
             announce(stick.id);
             return;
           }
           this.paneStick = null;
         }
-        const focused = focusedPaneOf(panes);
+        const focused = focusedPaneOf(panes, this.lastPaneId);
         const id = focused?.cascadeId ?? windowCascadeId();
         if (id) announce(id);
       };
@@ -708,9 +834,13 @@
       const onFocus = (event) => {
         if (fromHost(event)) return;
         // Fast path: the pane the event landed in, read from the tree. This is what makes a click in
-        // the right pane switch the view immediately, before the app even updates its focus marker.
+        // the right pane or `/btw` side question switch the view immediately.
         const id = paneIdFromEvent(event);
-        if (id) { announce(id, { sticky: true }); return; }
+        if (id) {
+          this.manualPaneId = null;
+          announce(id, { sticky: true });
+          return;
+        }
         fire();
       };
 
@@ -1061,11 +1191,15 @@
         if (pane) {
           const id = pane.getAttribute('data-pane');
           if (!id) return;
-          const panes = detectPanes();
-          bridge('view', {
-            cascadeId: id,
-            panes: panes.map((row) => ({ cascadeId: row.cascadeId, title: row.title })),
-          });
+          if (typeof this.selectPane === 'function') {
+            this.selectPane(id);
+          } else {
+            const panes = detectPanes();
+            bridge('view', {
+              cascadeId: id,
+              panes: panes.map((row) => ({ cascadeId: row.cascadeId, title: row.title, kind: row.kind })),
+            });
+          }
           return;
         }
 
@@ -1299,7 +1433,8 @@
         const local = localPanes.map((pane, index) => remote.find((row) => row.cascadeId === pane.cascadeId) ?? {
           cascadeId: pane.cascadeId,
           title: pane.title,
-          side: sideLabel(index, localPanes.length),
+          kind: pane.kind,
+          side: sideLabel(index, localPanes.length, pane, localPanes),
           contextText: '—',
           focused: pane.cascadeId === s.viewCascadeId,
           statusText: '',
@@ -1447,6 +1582,7 @@
     },
 
     geometry: { normalizeAnchor, solvePopoverLayout },
+    dom: { detectPanes, focusedPaneOf, paneIdAt, paneIdFromEvent, sideLabel, cleanSideTitle },
 
     dispose() {
       clearInterval(this.quotaTicker);
@@ -1620,7 +1756,7 @@
           <div class="audit" data-f="audit"></div>
         </div>
         <div class="line" style="margin-top:8px;margin-bottom:2px">
-          <span class="lbl" data-f="ver">版本 v3.6.3</span>
+          <span class="lbl" data-f="ver">版本 v3.6.4</span>
           <span class="ctl"><button class="pillbtn" data-f="upd-check">检查更新</button></span>
         </div>
         <div class="note" data-f="note"></div>

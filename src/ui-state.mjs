@@ -286,7 +286,7 @@ function poolOf(state, config, now, viewId) {
 
     rows.push({
       cascadeId: record.cascadeId,
-      title: record.title || '未命名会话',
+      title: record.title || (record.isSideQuestion ? '支线提问' : '未命名会话'),
       state: record.state,
       contextText: formatTokens(record.contextTokens),
       remainingText: formatCountdown(remainingMs),
@@ -300,11 +300,29 @@ function poolOf(state, config, now, viewId) {
   return rows;
 }
 
-/** Side label for a split pane: 左窗 / 右窗 / 中窗 / 第 N 窗. */
+/** Side label for a split pane: 左窗 / 右窗 / 中窗 / 第 N 窗 (or 主窗 / 支线 when `/btw` is open). */
 export function sideOf(index, total) {
   if (total === 2) return index === 0 ? '左窗' : '右窗';
   if (total === 3) return ['左窗', '中窗', '右窗'][index] ?? `第 ${index + 1} 窗`;
   return `第 ${index + 1} 窗`;
+}
+
+export function paneLabelOf(pane, index, panes, record = null) {
+  const isSide = pane?.kind === 'side_question' || record?.isSideQuestion === true;
+  if (isSide) {
+    const sidePanes = panes.filter((entry) => entry?.isSide);
+    if (sidePanes.length <= 1) return '支线';
+    const pos = sidePanes.findIndex((entry) => entry.cascadeId === pane?.cascadeId);
+    return `支线${pos >= 0 ? pos + 1 : ''}`;
+  }
+  const hasSide = panes.some((entry) => entry?.isSide);
+  if (hasSide) {
+    const tilingPanes = panes.filter((entry) => !entry?.isSide);
+    if (tilingPanes.length === 1) return '主窗';
+    const tilingIdx = tilingPanes.findIndex((entry) => entry.cascadeId === pane?.cascadeId);
+    if (tilingIdx >= 0) return sideOf(tilingIdx, tilingPanes.length);
+  }
+  return sideOf(index, panes.length);
 }
 
 /**
@@ -312,25 +330,30 @@ export function sideOf(index, total) {
  * `state.viewPanes` is written by the sidecar when the capsule reports a `view`.
  */
 export function panesOf(state, viewId, now = Date.now()) {
-  const raw = Array.isArray(state?.viewPanes) ? state.viewPanes : [];
-  return raw
+  const raw = (Array.isArray(state?.viewPanes) ? state.viewPanes : [])
     .filter((pane) => pane && typeof pane.cascadeId === 'string')
-    .map((pane, index) => {
+    .map((pane) => {
       const record = state.conversations?.[pane.cascadeId] ?? null;
-      const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
-      return {
-        cascadeId: pane.cascadeId,
-        index,
-        side: sideOf(index, raw.length),
-        focused: pane.cascadeId === viewId || pane.focused === true,
-        title: record?.title || pane.title || '未命名会话',
-        modelShort: modelShortOf(record?.modelLabel ?? ''),
-        contextText: formatTokens(record?.contextTokens ?? null),
-        statusText: running ? '对话运行中' : (STATUS_TEXT[record?.state] ?? '待命中'),
-        running,
-        remainingMs: record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : 0,
-      };
+      const isSide = pane.kind === 'side_question' || record?.isSideQuestion === true;
+      return { ...pane, record, isSide };
     });
+  return raw.map((pane, index) => {
+    const { record, isSide } = pane;
+    const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
+    return {
+      cascadeId: pane.cascadeId,
+      index,
+      kind: isSide ? 'side_question' : 'tiling',
+      side: paneLabelOf(pane, index, raw, record),
+      focused: pane.cascadeId === viewId || pane.focused === true,
+      title: record?.title || pane.title || (isSide ? '支线提问' : '未命名会话'),
+      modelShort: modelShortOf(record?.modelLabel ?? ''),
+      contextText: formatTokens(record?.contextTokens ?? null),
+      statusText: running ? '对话运行中' : (STATUS_TEXT[record?.state] ?? '待命中'),
+      running,
+      remainingMs: record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : 0,
+    };
+  });
 }
 
 /** The one line the pill shows, computed once so both surfaces agree. */
@@ -502,7 +525,8 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   const view = record
     ? {
       cascadeId: record.cascadeId,
-      title: record.title || '未命名会话',
+      title: record.title || (record.isSideQuestion ? '支线提问' : '未命名会话'),
+      isSideQuestion: record.isSideQuestion === true,
       model: modelTextOf({ label, model: record.model }),
       modelLabel: label ? modelTextOf({ label }) : modelTextOf({ model: record.model }),
       modelShort: modelShortOf(label ?? modelTextOf({ model: record.model })),

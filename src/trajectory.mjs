@@ -33,6 +33,11 @@ export const RUN_STATUS = {
   CANCELLED: 'CASCADE_RUN_STATUS_CANCELLED',
 };
 
+export const TRAJECTORY_TYPE = {
+  CASCADE: 'CORTEX_TRAJECTORY_TYPE_CASCADE',
+  SIDE_QUESTION: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
+};
+
 export function stepTypeName(step) {
   return String(step?.type ?? '').replace('CORTEX_STEP_TYPE_', '');
 }
@@ -46,19 +51,82 @@ export function pickSummary(json, cascadeId) {
   return summary ?? null;
 }
 
+function parseAnnotations(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function formatSideQuestionTitle(raw) {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const stripped = text
+    .replace(/^(?:支线提问|侧边提问|Side\s+Question)\s*[：:]\s*/i, '')
+    .replace(/^支线\s*·\s*/, '')
+    .trim();
+  if (!stripped || /^(?:支线提问|侧边提问|Side\s+Question)$/i.test(stripped)) return '';
+  return `支线 · ${stripped}`;
+}
+
 export function listSummaries(json) {
-  return Object.entries(summaryMap(json)).map(([cascadeId, summary]) => ({
-    cascadeId,
-    title: summary?.summary ?? '',
-    stepCount: numeric(summary?.stepCount) ?? 0,
-    status: summary?.status ?? '',
-    notFullyIdle: summary?.notFullyIdle === true,
-    hasActivity: summary?.hasActivity === true,
-    backgroundTaskCount: numeric(summary?.backgroundTaskCount) ?? 0,
-    lastUserInputStepIndex: numeric(summary?.lastUserInputStepIndex),
-    lastUserInputTime: summary?.lastUserInputTime ?? null,
-    workspace: summary?.workspaceUri ?? summary?.workspace ?? null,
-  }));
+  const entries = Object.entries(summaryMap(json));
+  const annotationsById = new Map();
+  const sideTitles = new Map();
+  const sideParents = new Map();
+
+  for (const [cascadeId, summary] of entries) {
+    const ann = parseAnnotations(summary?.annotations);
+    if (!ann) continue;
+    annotationsById.set(cascadeId, ann);
+    if (Array.isArray(ann.sideQuestionCascadeIds)) {
+      for (const sideId of ann.sideQuestionCascadeIds) {
+        if (typeof sideId === 'string' && sideId) sideParents.set(sideId, cascadeId);
+      }
+    }
+    if (ann.sideQuestionTitles && typeof ann.sideQuestionTitles === 'object') {
+      for (const [sideId, sideTitle] of Object.entries(ann.sideQuestionTitles)) {
+        if (!sideId) continue;
+        sideParents.set(sideId, sideParents.get(sideId) ?? cascadeId);
+        if (typeof sideTitle === 'string' && sideTitle.trim()) {
+          sideTitles.set(sideId, sideTitle.trim());
+        }
+      }
+    }
+  }
+
+  return entries.map(([cascadeId, summary]) => {
+    const trajectoryType = summary?.trajectoryType ?? '';
+    const isSideQuestion = trajectoryType === TRAJECTORY_TYPE.SIDE_QUESTION
+      || sideTitles.has(cascadeId)
+      || sideParents.has(cascadeId);
+    const ann = annotationsById.get(cascadeId);
+    const annTitle = typeof ann?.title === 'string' ? ann.title.trim() : '';
+    const title = isSideQuestion
+      ? formatSideQuestionTitle(sideTitles.get(cascadeId) || annTitle)
+      : (annTitle || (summary?.summary ?? ''));
+    return {
+      cascadeId,
+      title,
+      isSideQuestion,
+      parentCascadeId: sideParents.get(cascadeId) ?? null,
+      stepCount: numeric(summary?.stepCount) ?? 0,
+      status: summary?.status ?? '',
+      notFullyIdle: summary?.notFullyIdle === true,
+      hasActivity: summary?.hasActivity === true,
+      backgroundTaskCount: numeric(summary?.backgroundTaskCount) ?? 0,
+      lastUserInputStepIndex: numeric(summary?.lastUserInputStepIndex),
+      lastUserInputTime: summary?.lastUserInputTime ?? null,
+      workspace: summary?.workspaceUri ?? summary?.workspace ?? null,
+    };
+  });
 }
 
 export function isRunning(status) {

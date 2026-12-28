@@ -489,3 +489,46 @@ test('conversation waiting on background task disables hot compact and explains 
   assert.equal(ui.view.notice?.kind, 'background');
   assert.match(ui.view.notice?.text ?? '', /仅续命保活/);
 });
+
+test('panesOf labels main + /btw side-question panes as 主窗 / 支线 and preserves normal 左窗 / 右窗 splits', () => {
+  const uiWithBtw = buildUiState({
+    state: {
+      armed: true,
+      viewCascadeId: 'cid-btw',
+      viewPanes: [
+        { cascadeId: 'cid-main', kind: 'tiling', title: '主课题讨论', focused: false },
+        { cascadeId: 'cid-btw', kind: 'side_question', title: '支线 · 单窗口推理讲解策略', focused: true },
+      ],
+      learners: {},
+      conversations: {
+        'cid-main': record({
+          cascadeId: 'cid-main',
+          title: '主课题讨论',
+          contextTokens: 84000,
+          state: 'WARM',
+        }),
+        'cid-btw': record({
+          cascadeId: 'cid-btw',
+          title: '',
+          isSideQuestion: true,
+          contextTokens: 124320,
+          state: 'WARM',
+          windowEndsAt: new Date(NOW + 41 * 60000).toISOString(),
+        }),
+      },
+    },
+    config,
+    audit: [],
+    now: NOW,
+  });
+
+  assert.equal(uiWithBtw.panes.length, 2);
+  assert.equal(uiWithBtw.panes[0].side, '主窗');
+  assert.equal(uiWithBtw.panes[0].contextText, '84K');
+  assert.equal(uiWithBtw.panes[1].side, '支线');
+  assert.equal(uiWithBtw.panes[1].contextText, '124K');
+  assert.equal(uiWithBtw.panes[1].focused, true);
+  assert.equal(uiWithBtw.panes[1].title, '支线 · 单窗口推理讲解策略');
+  assert.equal(uiWithBtw.view.title, '支线提问');
+  assert.equal(uiWithBtw.pool[0].title, '支线提问');
+});
