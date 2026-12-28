@@ -532,3 +532,39 @@ test('panesOf labels main + /btw side-question panes as 主窗 / 支线 and pres
   assert.equal(uiWithBtw.view.title, '支线提问');
   assert.equal(uiWithBtw.pool[0].title, '支线提问');
 });
+
+test('buildUiState exposes active in-flight ping and compact mutations plus config.pingText for scroll protection', () => {
+  const ui = buildUiState({
+    state: {
+      armed: true,
+      viewCascadeId: 'cid-ping',
+      learners: {},
+      conversations: {
+        'cid-ping': record({
+          cascadeId: 'cid-ping',
+          state: 'WARM',
+          mutationInFlightUntil: new Date(NOW + 45000).toISOString(),
+        }),
+        'cid-compact': record({
+          cascadeId: 'cid-compact',
+          state: 'PREHEAT_COMPACT',
+          mutationInFlightUntil: new Date(NOW + 90000).toISOString(),
+        }),
+        'cid-expired': record({
+          cascadeId: 'cid-expired',
+          state: 'WARM',
+          mutationInFlightUntil: new Date(NOW - 1000).toISOString(),
+        }),
+      },
+    },
+    config,
+    audit: [],
+    now: NOW,
+  });
+
+  assert.equal(ui.config.pingText, config.pingText);
+  assert.deepEqual(ui.mutations, [
+    { cascadeId: 'cid-ping', kind: 'ping', untilMs: NOW + 45000 },
+    { cascadeId: 'cid-compact', kind: 'compact', untilMs: NOW + 90000 },
+  ]);
+});

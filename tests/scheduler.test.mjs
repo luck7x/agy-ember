@@ -1134,3 +1134,106 @@ test('the tick sleeps until the soonest conversation, not the first one', async 
   assert.equal(result.waitMs, 10000, 'wakes for the conversation that needs attention first');
   assert.equal(result.pool, 2);
 });
+
+test('runPing emits pre-flight start and post-revert end mutation events strictly bracketing SendUserCascadeMessage and RevertToCascadeStep', async () => {
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  const events = [];
+  const rec = getConversation(state, 'cid-scroll', NOW);
+  Object.assign(rec, {
+    title: 'Scroll Guard Check',
+    state: SCHEDULER_STATE.WARM,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    model: 'MODEL_PLACEHOLDER_M532',
+    modelLabel: 'Gemini 4 Neon (High)',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', promptSectionConfig: {} } },
+    cascadeConfigStepIndex: 10,
+    cascadeConfigStale: false,
+    lastUserInputStepIndex: 10,
+    lastUserInputTime: new Date(NOW - 180000).toISOString(),
+    lastTouchAt: new Date(NOW - 180000).toISOString(),
+    lastResponseAt: new Date(NOW - 180000).toISOString(),
+    settledAt: new Date(NOW - 180000).toISOString(),
+    stepCount: 12,
+    contextTokens: 185000,
+    ttlMs: 240000,
+    pingIntervalMs: 170000,
+    windowEndsAt: new Date(NOW + 25 * 60000).toISOString(),
+    expiringAt: new Date(NOW + 24 * 60000).toISOString(),
+    nextPingAt: new Date(NOW - 1000).toISOString(),
+  });
+
+  let sent = false;
+  const ls = {
+    async getUserStatus() {
+      return {
+        userStatus: {
+          cascadeModelConfigData: {
+            clientModelConfigs: [{
+              label: 'Gemini 4 Neon (High)',
+              modelOrAlias: { model: 'MODEL_PLACEHOLDER_M532' },
+              quotaInfo: { remainingFraction: 0.9 },
+            }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-scroll': {
+            summary: 'Scroll Guard Check',
+            stepCount: sent ? 14 : 12,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastUserInputTime: new Date(NOW - 180000).toISOString(),
+            lastUserInputStepIndex: 10,
+          },
+        },
+      };
+    },
+    async sendUserCascadeMessage() {
+      events.push('ls:send');
+      sent = true;
+      return {};
+    },
+    async getTrajectorySteps(_id, offset) {
+      if (!sent || offset >= 14) return { steps: [] };
+      return {
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: config.pingText }] } },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            plannerResponse: { response: 'OK' },
+            metadata: { modelUsage: { inputTokens: '1200', cacheReadTokens: '183800', outputTokens: '12' } },
+          },
+        ],
+      };
+    },
+    async revertToCascadeStep() {
+      events.push('ls:revert');
+      sent = false;
+      return {};
+    },
+  };
+
+  const res = await tick({
+    ls,
+    state,
+    config,
+    now: NOW,
+    save: false,
+    audit: false,
+    reload: false,
+    onMutation: async (evt) => {
+      events.push(`mutation:${evt.kind}:${evt.phase}`);
+    },
+  });
+
+  assert.equal(res.action, 'ping');
+  assert.deepEqual(events, [
+    'mutation:ping:start',
+    'ls:send',
+    'ls:revert',
+    'mutation:ping:end',
+  ], 'scroll guard must be armed BEFORE SendUserCascadeMessage and released AFTER RevertToCascadeStep');
+});

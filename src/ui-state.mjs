@@ -195,7 +195,23 @@ function pickConfig(config = {}) {
     hitRateThreshold: config.hitRateThreshold,
     showCapsule: config.showCapsule !== false,
     autoUpdateCheck: config.autoUpdateCheck !== false,
+    pingText: config.pingText,
   };
+}
+
+function activeMutationsOf(state, now) {
+  const out = [];
+  for (const record of Object.values(state?.conversations ?? {})) {
+    if (!record?.cascadeId) continue;
+    const untilMs = parseClock(record.mutationInFlightUntil);
+    if (!Number.isFinite(untilMs) || untilMs <= now) continue;
+    out.push({
+      cascadeId: record.cascadeId,
+      kind: record.state === 'PREHEAT_COMPACT' ? 'compact' : 'ping',
+      untilMs,
+    });
+  }
+  return out;
 }
 
 function pickLearners(state, config) {
@@ -649,6 +665,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     },
     view,
     panes: panesOf(state, viewId, now),
+    mutations: activeMutationsOf(state, now),
     capsule,
     pool,
     poolLimit: config.maxConcurrentSessions ?? 3,

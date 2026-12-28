@@ -12,7 +12,7 @@
  * updates the capsule in well under a second.
  */
 (() => {
-  const VERSION = '3.6.4';
+  const VERSION = '3.6.5';
   const HOST_ID = 'ember-capsule-host';
   const BINDING = '__emberHost';
   const LS = { pos: 'ember.capsule.pos', min: 'ember.capsule.min', open: 'ember.capsule.open', view: 'ember.capsule.view' };
@@ -536,6 +536,667 @@
     try { fn(JSON.stringify({ id: `c${++seq}`, method, payload: payload ?? {} })); return true; } catch { return false; }
   }
 
+  const DEFAULT_PING_TEXT = 'Reply OK only. Do not call any tools.';
+  const SCROLL_FOLLOW_THRESHOLD_PX = 70;
+  const SCROLL_SETTLE_GRACE_MS = 850;
+  const LOCAL_SEND_BYPASS_MS = 8000;
+  const USER_SCROLL_INTENT_MS = 650;
+  const NAV_ACTION_BYPASS_MS = 280;
+  const VIEWPORT_ROOT_SELECTOR = '[data-testid="conversation-view"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]';
+  const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
+  const deferMicrotask = typeof queueMicrotask === 'function' ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+
+  function findAutoScrollControls(vp) {
+    try {
+      if (!vp || typeof vp !== 'object') return null;
+      const fiberKey = Object.keys(vp).find((key) => key.startsWith('__reactFiber$'));
+      if (!fiberKey) return null;
+      const start = vp[fiberKey];
+      if (!start) return null;
+
+      const stack = start.child ? [start.child] : [];
+      let visited = 0;
+      while (stack.length && visited < 80) {
+        visited += 1;
+        const cur = stack.pop();
+        if (!cur) continue;
+        const props = cur.memoizedProps;
+        if (props && typeof props.stopAutoScroll === 'function') {
+          return {
+            stopAutoScroll: props.stopAutoScroll,
+            isFollowingBottom: typeof props.isFollowingBottom === 'function' ? props.isFollowingBottom : null,
+          };
+        }
+        if (cur.sibling) stack.push(cur.sibling);
+        if (cur.child) stack.push(cur.child);
+      }
+
+      let anc = start;
+      let depth = 0;
+      while (anc && depth < 10) {
+        depth += 1;
+        const handle = anc.memoizedProps?.autoScrollRef?.current;
+        if (handle && typeof handle.stopAutoScroll === 'function') {
+          return {
+            stopAutoScroll: handle.stopAutoScroll,
+            isFollowingBottom: typeof handle.isFollowingBottom === 'function' ? handle.isFollowingBottom : null,
+          };
+        }
+        anc = anc.return;
+      }
+    } catch { /* host internals optional */ }
+    return null;
+  }
+
+  function measureDistanceFromBottom(vp, rawGet = null) {
+    try {
+      const latest = vp?.querySelector?.('[data-turn-content="latest"]');
+      if (latest && typeof latest.getBoundingClientRect === 'function' && typeof vp.getBoundingClientRect === 'function') {
+        const vpRect = vp.getBoundingClientRect();
+        const latestRect = latest.getBoundingClientRect();
+        if (vpRect.height > 0 && latestRect.height > 0) {
+          return latestRect.bottom - vpRect.bottom;
+        }
+      }
+    } catch { /* fall through */ }
+    const top = typeof rawGet === 'function' ? rawGet() : (Number(vp?.scrollTop) || 0);
+    return Math.max(0, (Number(vp?.scrollHeight) || 0) - (Number(vp?.clientHeight) || 0) - top);
+  }
+
+  function measureViewportFollowing(vp, controls = null, rawGet = null) {
+    if (typeof controls?.isFollowingBottom === 'function') {
+      try { return Boolean(controls.isFollowingBottom()); } catch { /* fall through */ }
+    }
+    return measureDistanceFromBottom(vp, rawGet) <= SCROLL_FOLLOW_THRESHOLD_PX;
+  }
+
+  function isPingTurnNode(turnNode, pingText) {
+    if (!turnNode || typeof turnNode.querySelector !== 'function') return false;
+    const msg = turnNode.querySelector('[data-testid="user-message-content"]')
+      ?? turnNode.querySelector('[data-testid="user-input-step"]');
+    const text = String(msg?.textContent ?? '').trim();
+    if (!text) return false;
+    return text === pingText || text === DEFAULT_PING_TEXT;
+  }
+
+  function parseScrollTargetTop(args, currentTop, isRelative = false) {
+    if (!args || !args.length) return null;
+    const first = args[0];
+    if (first && typeof first === 'object') {
+      if (first.top === undefined || first.top === null) return null;
+      const num = Number(first.top);
+      if (!Number.isFinite(num)) return null;
+      return isRelative ? currentTop + num : num;
+    }
+    if (args.length >= 2) {
+      const num = Number(args[1]);
+      if (!Number.isFinite(num)) return null;
+      return isRelative ? currentTop + num : num;
+    }
+    return null;
+  }
+
+  function findProtoScrollTopDescriptor(vp) {
+    let proto = vp ? Object.getPrototypeOf(vp) : null;
+    while (proto && proto !== Object.prototype) {
+      const desc = Object.getOwnPropertyDescriptor(proto, 'scrollTop');
+      if (desc && typeof desc.get === 'function' && typeof desc.set === 'function') return desc;
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  }
+
+  /**
+   * Zero-jump scroll guard for keep-warm pings and background compactions.
+   *
+   * Antigravity's `AutoScroll` treats every `USER_EXPLICIT` `USER_INPUT` step as an interactive
+   * user send and invokes `forceScrollToBottom()` inside `useLayoutEffect` (flipping internal
+   * `isFollowing = true` and calling `viewport.scrollTo({ top: scrollHeight })`). Locking the
+   * viewport before first paint — and calling `AutoScroll.stopAutoScroll()` when the user was
+   * reading earlier messages — keeps the user's reading position motionless across both main
+   * tiling panes and `/btw` side-question panels while preserving normal user scrolling.
+   */
+  function createScrollGuard({ nowFn = () => Date.now() } = {}) {
+    let currentPingText = DEFAULT_PING_TEXT;
+    const guards = new Map();
+    const localSends = new Map();
+    const viewports = new Map();
+
+    function cascadeIdOfViewport(vp, fallbackRoot = null) {
+      try {
+        const root = vp?.closest?.(VIEWPORT_ROOT_SELECTOR) ?? fallbackRoot;
+        return root?.getAttribute?.('data-cascade-id') ?? null;
+      } catch {
+        return fallbackRoot?.getAttribute?.('data-cascade-id') ?? null;
+      }
+    }
+
+    function clearGuard(cascadeId) {
+      const existing = guards.get(cascadeId);
+      if (!existing) return;
+      if (existing.settleTimer) clearTimeout(existing.settleTimer);
+      guards.delete(cascadeId);
+    }
+
+    function isRecentLocalSend(cascadeId, now = nowFn()) {
+      const until = localSends.get(cascadeId);
+      if (!until) return false;
+      if (now >= until) {
+        localSends.delete(cascadeId);
+        return false;
+      }
+      return true;
+    }
+
+    function findEntryForCascade(cascadeId) {
+      for (const [vp, entry] of viewports) {
+        if (vp.isConnected === false) continue;
+        if (cascadeIdOfViewport(vp, entry.root) === cascadeId) return entry;
+      }
+      return null;
+    }
+
+    function refreshSteadyState(entry) {
+      const { vp, rawGet } = entry;
+      const latestTurn = vp.querySelector?.('[data-turn-content="latest"]') ?? null;
+      if (isPingTurnNode(latestTurn, currentPingText)) return;
+      const controls = findAutoScrollControls(vp);
+      entry.steadyScrollTop = rawGet();
+      entry.steadyMaxScrollTop = Math.max(0, (Number(vp.scrollHeight) || 0) - (Number(vp.clientHeight) || 0));
+      entry.steadyFollowing = measureViewportFollowing(vp, controls, rawGet);
+    }
+
+    function scheduleRestoreNotFollowing(entry, guard) {
+      if (entry.restoreQueued) return;
+      entry.restoreQueued = true;
+      deferMicrotask(() => {
+        entry.restoreQueued = false;
+        try {
+          if (Math.abs(entry.rawGet() - guard.lockedScrollTop) > 1) {
+            entry.rawSet(guard.lockedScrollTop);
+          }
+          findAutoScrollControls(entry.vp)?.stopAutoScroll?.();
+        } catch { /* ignore */ }
+      });
+    }
+
+    function finalizeGuard(cascadeId, expectedGuard) {
+      const current = guards.get(cascadeId);
+      if (!current || current !== expectedGuard) return;
+      clearGuard(cascadeId);
+      const entry = findEntryForCascade(cascadeId);
+      if (!entry) return;
+      try {
+        const controls = findAutoScrollControls(entry.vp);
+        if (current.captured && !current.wasFollowing) {
+          if (Math.abs(entry.rawGet() - current.lockedScrollTop) > 2) {
+            entry.rawSet(current.lockedScrollTop);
+          }
+          controls?.stopAutoScroll?.();
+        }
+        refreshSteadyState(entry);
+      } catch { /* ignore */ }
+    }
+
+    function endMutation({ cascadeId, immediate = false } = {}) {
+      if (!cascadeId) return;
+      const guard = guards.get(cascadeId);
+      if (!guard) return;
+      if (immediate) {
+        clearGuard(cascadeId);
+        return;
+      }
+      if (guard.settlingUntil > 0) return;
+      const now = nowFn();
+      guard.settlingUntil = now + SCROLL_SETTLE_GRACE_MS;
+      guard.settleTimer = setTimeout(() => finalizeGuard(cascadeId, guard), SCROLL_SETTLE_GRACE_MS + 20);
+    }
+
+    function resolveActiveGuard(cascadeId, entry, now = nowFn()) {
+      if (!cascadeId) return null;
+      if (isRecentLocalSend(cascadeId, now)) {
+        clearGuard(cascadeId);
+        return null;
+      }
+      let guard = guards.get(cascadeId) ?? null;
+      if (guard) {
+        if (now > guard.untilMs || (guard.settlingUntil > 0 && now > guard.settlingUntil)) {
+          finalizeGuard(cascadeId, guard);
+          guard = null;
+        } else if (guard.autonomous && guard.settlingUntil === 0) {
+          const latestTurn = entry.vp.querySelector?.('[data-turn-content="latest"]') ?? null;
+          if (!isPingTurnNode(latestTurn, currentPingText)) {
+            endMutation({ cascadeId });
+          }
+        }
+      }
+
+      if (!guard) {
+        const latestTurn = entry.vp.querySelector?.('[data-turn-content="latest"]') ?? null;
+        if (latestTurn && latestTurn !== entry.checkedTurnEl) {
+          entry.checkedTurnEl = latestTurn;
+          if (isPingTurnNode(latestTurn, currentPingText)) {
+            guard = {
+              cascadeId,
+              kind: 'ping',
+              untilMs: now + 45000,
+              settlingUntil: 0,
+              settleTimer: null,
+              wasFollowing: entry.steadyFollowing,
+              lockedScrollTop: entry.rawGet(),
+              preMutationMaxScrollTop: entry.steadyMaxScrollTop,
+              captured: true,
+              mountedMidPing: false,
+              autonomous: true,
+              fromState: false,
+            };
+            guards.set(cascadeId, guard);
+          }
+        }
+      }
+
+      if (guard && !guard.captured) {
+        const controls = findAutoScrollControls(entry.vp);
+        const curTop = entry.rawGet();
+        const maxTop = Math.max(0, (Number(entry.vp.scrollHeight) || 0) - (Number(entry.vp.clientHeight) || 0));
+        guard.lockedScrollTop = curTop;
+        guard.preMutationMaxScrollTop = maxTop;
+        guard.wasFollowing = measureViewportFollowing(entry.vp, controls, entry.rawGet);
+        guard.captured = true;
+        guard.mountedMidPing = true;
+      }
+      return guard;
+    }
+
+    function interceptProgrammatic(entry, targetTop, passThrough, viaSetter = false) {
+      const { vp, rawGet, rawSet } = entry;
+      const now = nowFn();
+      const cascadeId = cascadeIdOfViewport(vp, entry.root);
+      if (!cascadeId) {
+        passThrough();
+        return;
+      }
+      const guard = resolveActiveGuard(cascadeId, entry, now);
+      if (!guard || targetTop === null) {
+        passThrough();
+        if (!guard) refreshSteadyState(entry);
+        return;
+      }
+
+      if (guard.kind === 'compact' && guard.wasFollowing) {
+        passThrough();
+        return;
+      }
+
+      if (now - entry.lastNavActionAt < NAV_ACTION_BYPASS_MS) {
+        passThrough();
+        guard.lockedScrollTop = rawGet();
+        guard.wasFollowing = measureViewportFollowing(vp, findAutoScrollControls(vp), rawGet);
+        return;
+      }
+
+      // When a background conversation is opened mid-ping, allow Antigravity's initial mount
+      // scroll restoration (`vp.scrollTop = storedScrollPosition`) when restoring above the bottom.
+      if (viaSetter && guard.mountedMidPing) {
+        const maxNow = Math.max(0, (Number(vp.scrollHeight) || 0) - (Number(vp.clientHeight) || 0));
+        if (targetTop < maxNow - SCROLL_FOLLOW_THRESHOLD_PX) {
+          passThrough();
+          guard.lockedScrollTop = rawGet();
+          guard.wasFollowing = false;
+          guard.mountedMidPing = false;
+          return;
+        }
+      }
+
+      if (!guard.wasFollowing) {
+        scheduleRestoreNotFollowing(entry, guard);
+        return;
+      }
+
+      const capTop = Math.max(0, guard.preMutationMaxScrollTop);
+      const clampedTop = Math.max(0, Math.min(targetTop, capTop));
+      if (Math.abs(rawGet() - clampedTop) <= 1) return;
+      rawSet(clampedTop);
+    }
+
+    function instrumentViewport(vp, root = null) {
+      if (!vp || typeof vp !== 'object') return null;
+      const existing = viewports.get(vp);
+      if (existing) {
+        if (root) existing.root = root;
+        return existing;
+      }
+
+      const protoDesc = findProtoScrollTopDescriptor(vp);
+      const ownDesc = !protoDesc ? Object.getOwnPropertyDescriptor(vp, 'scrollTop') : null;
+      let backingTop = !protoDesc ? (Number(vp.scrollTop) || 0) : 0;
+      const rawGet = protoDesc
+        ? () => Number(protoDesc.get.call(vp)) || 0
+        : () => backingTop;
+      const rawSet = protoDesc
+        ? (val) => { protoDesc.set.call(vp, Math.max(0, Number(val) || 0)); }
+        : (val) => { backingTop = Math.max(0, Number(val) || 0); };
+
+      const hadOwnScrollTo = Object.prototype.hasOwnProperty.call(vp, 'scrollTo');
+      const hadOwnScroll = Object.prototype.hasOwnProperty.call(vp, 'scroll');
+      const hadOwnScrollBy = Object.prototype.hasOwnProperty.call(vp, 'scrollBy');
+      const origScrollTo = typeof vp.scrollTo === 'function' ? vp.scrollTo : null;
+      const origScroll = typeof vp.scroll === 'function' ? vp.scroll : null;
+      const origScrollBy = typeof vp.scrollBy === 'function' ? vp.scrollBy : null;
+
+      const controls = findAutoScrollControls(vp);
+      const initTop = rawGet();
+      const initMax = Math.max(0, (Number(vp.scrollHeight) || 0) - (Number(vp.clientHeight) || 0));
+      const entry = {
+        vp,
+        root: root ?? vp.closest?.(VIEWPORT_ROOT_SELECTOR) ?? null,
+        rawGet,
+        rawSet,
+        steadyScrollTop: initTop,
+        steadyMaxScrollTop: initMax,
+        steadyFollowing: measureViewportFollowing(vp, controls, rawGet),
+        checkedTurnEl: null,
+        lastUserInputAt: 0,
+        lastNavActionAt: 0,
+        pointerScrolling: false,
+        restoreQueued: false,
+        cleanup: null,
+      };
+
+      const callRawScrollMethod = (fn, args, fallbackTop) => {
+        if (typeof fn === 'function') fn.apply(vp, args);
+        else if (Number.isFinite(fallbackTop)) rawSet(fallbackTop);
+      };
+
+      vp.scrollTo = function emberScrollTo(...args) {
+        const targetTop = parseScrollTargetTop(args, rawGet(), false);
+        interceptProgrammatic(entry, targetTop, () => callRawScrollMethod(origScrollTo, args, targetTop));
+      };
+      vp.scroll = function emberScroll(...args) {
+        const targetTop = parseScrollTargetTop(args, rawGet(), false);
+        interceptProgrammatic(entry, targetTop, () => callRawScrollMethod(origScroll ?? origScrollTo, args, targetTop));
+      };
+      vp.scrollBy = function emberScrollBy(...args) {
+        const targetTop = parseScrollTargetTop(args, rawGet(), true);
+        interceptProgrammatic(entry, targetTop, () => callRawScrollMethod(origScrollBy, args, targetTop));
+      };
+
+      try {
+        Object.defineProperty(vp, 'scrollTop', {
+          configurable: true,
+          enumerable: ownDesc ? ownDesc.enumerable !== false : true,
+          get: rawGet,
+          set(nextVal) {
+            const targetTop = Number(nextVal);
+            if (!Number.isFinite(targetTop)) return;
+            interceptProgrammatic(entry, targetTop, () => rawSet(targetTop), true);
+          },
+        });
+      } catch { /* non-configurable mock */ }
+
+      const onUserWheelOrTouch = () => { entry.lastUserInputAt = nowFn(); };
+      const onPointerDown = (event) => {
+        if (event?.pointerType === 'touch') {
+          entry.pointerScrolling = true;
+          entry.lastUserInputAt = nowFn();
+          return;
+        }
+        if (event?.target === vp) {
+          const scrollbarW = (Number(vp.offsetWidth) || 0) - (Number(vp.clientWidth) || 0);
+          if (scrollbarW > 0) {
+            entry.pointerScrolling = true;
+            entry.lastUserInputAt = nowFn();
+          }
+        }
+      };
+      const onPointerEnd = () => { entry.pointerScrolling = false; };
+      const onKeyDown = (event) => {
+        if (!SCROLL_KEYS.has(event?.key)) return;
+        const tag = String(event?.target?.tagName ?? '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || event?.target?.isContentEditable) return;
+        entry.lastUserInputAt = nowFn();
+      };
+      const onRootNavInteract = (event) => {
+        const target = event?.target;
+        const btn = target?.closest?.('button, [role="button"]');
+        if (!btn) return;
+        const isLoadOlder = btn.getAttribute?.('data-testid') === 'load-older-messages-button';
+        const outsideViewport = typeof vp.contains === 'function' ? !vp.contains(btn) : false;
+        if (isLoadOlder || outsideViewport) {
+          entry.lastNavActionAt = nowFn();
+        }
+      };
+      const onScroll = () => {
+        const now = nowFn();
+        const curTop = rawGet();
+        const cascadeId = cascadeIdOfViewport(vp, entry.root);
+        const guard = cascadeId ? resolveActiveGuard(cascadeId, entry, now) : null;
+        if (!guard) {
+          refreshSteadyState(entry);
+          return;
+        }
+        const userInitiated = entry.pointerScrolling
+          || (now - entry.lastUserInputAt < USER_SCROLL_INTENT_MS)
+          || (now - entry.lastNavActionAt < NAV_ACTION_BYPASS_MS);
+        if (userInitiated) {
+          guard.lockedScrollTop = curTop;
+          guard.mountedMidPing = false;
+          if (curTop < guard.preMutationMaxScrollTop - SCROLL_FOLLOW_THRESHOLD_PX) {
+            guard.wasFollowing = false;
+          } else if (curTop >= guard.preMutationMaxScrollTop - 10) {
+            guard.wasFollowing = true;
+          }
+          return;
+        }
+        if (!guard.wasFollowing && Math.abs(curTop - guard.lockedScrollTop) > 2) {
+          rawSet(guard.lockedScrollTop);
+          findAutoScrollControls(vp)?.stopAutoScroll?.();
+        } else if (guard.wasFollowing && guard.kind === 'ping' && curTop > guard.preMutationMaxScrollTop + 2) {
+          rawSet(guard.preMutationMaxScrollTop);
+        }
+      };
+
+      try { vp.addEventListener?.('wheel', onUserWheelOrTouch, { passive: true }); } catch { /* ignore */ }
+      try { vp.addEventListener?.('touchstart', onUserWheelOrTouch, { passive: true }); } catch { /* ignore */ }
+      try { vp.addEventListener?.('touchmove', onUserWheelOrTouch, { passive: true }); } catch { /* ignore */ }
+      try { vp.addEventListener?.('pointerdown', onPointerDown, { passive: true }); } catch { /* ignore */ }
+      try { globalThis.addEventListener?.('pointerup', onPointerEnd, { passive: true, capture: true }); } catch { /* ignore */ }
+      try { globalThis.addEventListener?.('pointercancel', onPointerEnd, { passive: true, capture: true }); } catch { /* ignore */ }
+      try { document.addEventListener?.('keydown', onKeyDown, { passive: true, capture: true }); } catch { /* ignore */ }
+      try { vp.addEventListener?.('scroll', onScroll, { passive: true }); } catch { /* ignore */ }
+      const navScope = entry.root ?? vp.parentElement ?? null;
+      try { navScope?.addEventListener?.('pointerdown', onRootNavInteract, { passive: true, capture: true }); } catch { /* ignore */ }
+      try { navScope?.addEventListener?.('click', onRootNavInteract, { passive: true, capture: true }); } catch { /* ignore */ }
+
+      entry.onScroll = onScroll;
+      entry.cleanup = () => {
+        try { vp.removeEventListener?.('wheel', onUserWheelOrTouch); } catch { /* ignore */ }
+        try { vp.removeEventListener?.('touchstart', onUserWheelOrTouch); } catch { /* ignore */ }
+        try { vp.removeEventListener?.('touchmove', onUserWheelOrTouch); } catch { /* ignore */ }
+        try { vp.removeEventListener?.('pointerdown', onPointerDown); } catch { /* ignore */ }
+        try { globalThis.removeEventListener?.('pointerup', onPointerEnd, true); } catch { /* ignore */ }
+        try { globalThis.removeEventListener?.('pointercancel', onPointerEnd, true); } catch { /* ignore */ }
+        try { document.removeEventListener?.('keydown', onKeyDown, true); } catch { /* ignore */ }
+        try { vp.removeEventListener?.('scroll', onScroll); } catch { /* ignore */ }
+        try { navScope?.removeEventListener?.('pointerdown', onRootNavInteract, true); } catch { /* ignore */ }
+        try { navScope?.removeEventListener?.('click', onRootNavInteract, true); } catch { /* ignore */ }
+
+        if (hadOwnScrollTo) vp.scrollTo = origScrollTo;
+        else delete vp.scrollTo;
+        if (hadOwnScroll) vp.scroll = origScroll;
+        else delete vp.scroll;
+        if (hadOwnScrollBy) vp.scrollBy = origScrollBy;
+        else delete vp.scrollBy;
+
+        try {
+          const finalTop = rawGet();
+          if (protoDesc) {
+            delete vp.scrollTop;
+          } else if (ownDesc) {
+            Object.defineProperty(vp, 'scrollTop', { ...ownDesc, value: finalTop });
+          }
+        } catch { /* ignore */ }
+      };
+
+      viewports.set(vp, entry);
+      return entry;
+    }
+
+    function scanViewports() {
+      try {
+        for (const [vp, entry] of [...viewports]) {
+          if (vp.isConnected === false) {
+            entry.cleanup?.();
+            viewports.delete(vp);
+          }
+        }
+        if (typeof document?.querySelectorAll !== 'function') return [];
+        const roots = [...document.querySelectorAll(VIEWPORT_ROOT_SELECTOR)];
+        const out = [];
+        for (const root of roots) {
+          const vp = root.querySelector?.('[data-testid="autoscroll-viewport"]');
+          if (!vp) continue;
+          const entry = instrumentViewport(vp, root);
+          if (entry) out.push(entry);
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    }
+
+    function setPingText(text) {
+      if (typeof text === 'string' && text.trim()) currentPingText = text.trim();
+    }
+
+    function noteLocalSend(cascadeId) {
+      if (!cascadeId) return;
+      localSends.set(cascadeId, nowFn() + LOCAL_SEND_BYPASS_MS);
+      clearGuard(cascadeId);
+    }
+
+    function beginMutation({ cascadeId, kind = 'ping', pingText, untilMs, fromState = false } = {}) {
+      if (!cascadeId) return null;
+      if (pingText) setPingText(pingText);
+      const now = nowFn();
+      if (isRecentLocalSend(cascadeId, now)) return null;
+      scanViewports();
+
+      const deadline = Number.isFinite(untilMs) && untilMs > now ? untilMs : (now + 45000);
+      const existing = guards.get(cascadeId);
+      if (existing && now <= existing.untilMs) {
+        if (existing.settleTimer) {
+          clearTimeout(existing.settleTimer);
+          existing.settleTimer = null;
+        }
+        existing.settlingUntil = 0;
+        existing.kind = kind || existing.kind;
+        existing.untilMs = Math.max(existing.untilMs, deadline);
+        if (fromState) existing.fromState = true;
+        return existing;
+      }
+      if (existing) clearGuard(cascadeId);
+
+      const entry = findEntryForCascade(cascadeId);
+      let guard;
+      if (entry) {
+        const latestTurn = entry.vp.querySelector?.('[data-turn-content="latest"]') ?? null;
+        const alreadyInDom = isPingTurnNode(latestTurn, currentPingText);
+        let lockedScrollTop;
+        let preMutationMaxScrollTop;
+        let wasFollowing;
+        if (!alreadyInDom) {
+          const controls = findAutoScrollControls(entry.vp);
+          lockedScrollTop = entry.rawGet();
+          preMutationMaxScrollTop = Math.max(0, (Number(entry.vp.scrollHeight) || 0) - (Number(entry.vp.clientHeight) || 0));
+          wasFollowing = measureViewportFollowing(entry.vp, controls, entry.rawGet);
+          entry.steadyScrollTop = lockedScrollTop;
+          entry.steadyMaxScrollTop = preMutationMaxScrollTop;
+          entry.steadyFollowing = wasFollowing;
+        } else {
+          lockedScrollTop = entry.steadyScrollTop;
+          preMutationMaxScrollTop = entry.steadyMaxScrollTop;
+          wasFollowing = entry.steadyFollowing;
+        }
+        guard = {
+          cascadeId,
+          kind,
+          untilMs: deadline,
+          settlingUntil: 0,
+          settleTimer: null,
+          wasFollowing,
+          lockedScrollTop,
+          preMutationMaxScrollTop,
+          captured: true,
+          mountedMidPing: false,
+          autonomous: false,
+          fromState: Boolean(fromState),
+        };
+      } else {
+        guard = {
+          cascadeId,
+          kind,
+          untilMs: deadline,
+          settlingUntil: 0,
+          settleTimer: null,
+          wasFollowing: false,
+          lockedScrollTop: 0,
+          preMutationMaxScrollTop: 0,
+          captured: false,
+          mountedMidPing: false,
+          autonomous: false,
+          fromState: Boolean(fromState),
+        };
+      }
+      guards.set(cascadeId, guard);
+      return guard;
+    }
+
+    function syncMutations(list, statePingText) {
+      if (statePingText) setPingText(statePingText);
+      if (!Array.isArray(list)) return;
+      const seen = new Set();
+      for (const item of list) {
+        if (!item?.cascadeId) continue;
+        seen.add(item.cascadeId);
+        beginMutation({
+          cascadeId: item.cascadeId,
+          kind: item.kind === 'compact' ? 'compact' : 'ping',
+          untilMs: item.untilMs,
+          fromState: true,
+        });
+      }
+      for (const [id, guard] of [...guards]) {
+        if (guard.fromState && !seen.has(id) && guard.settlingUntil === 0) {
+          endMutation({ cascadeId: id });
+        }
+      }
+    }
+
+    function dispose() {
+      for (const [id] of [...guards]) clearGuard(id);
+      localSends.clear();
+      for (const [, entry] of [...viewports]) {
+        try { entry.cleanup?.(); } catch { /* ignore */ }
+      }
+      viewports.clear();
+    }
+
+    return {
+      beginMutation,
+      endMutation,
+      syncMutations,
+      noteLocalSend,
+      setPingText,
+      scanViewports,
+      instrumentViewport,
+      getGuard: (cascadeId) => guards.get(cascadeId) ?? null,
+      dispose,
+    };
+  }
+
+  const scrollGuard = createScrollGuard();
+
   /** Bodies may arrive as a string, a typed array or an ArrayBuffer; all three are decodable. */
   function bodyToText(body) {
     try {
@@ -554,6 +1215,7 @@
     if (!body || typeof body !== 'object') { if (stats) stats.skipped = 'shape'; return; }
     const cascadeId = body.cascadeId || cascadeIdHint || null;
     if (!cascadeId) { if (stats) stats.skipped = 'no-cascade'; return; }
+    scrollGuard.noteLocalSend(cascadeId);
     const items = Array.isArray(body.items) ? body.items : [];
     if (items.some((item) => item && item.item && item.item.slashCommand)) { if (stats) stats.skipped = 'slash'; return; }
     const template = {};
@@ -690,6 +1352,7 @@
 
     boot(initial) {
       try {
+        scrollGuard.scanViewports();
         this.mount();
         if (initial) this.apply({ type: 'state', state: initial });
         this.requestState();
@@ -781,6 +1444,7 @@
       };
 
       const fire = () => {
+        scrollGuard.scanViewports();
         const panes = detectPanes();
         this.localPanes = panes;
         let newlyOpenedSide = null;
@@ -1344,10 +2008,24 @@
     apply(message) {
       try {
         if (!message || typeof message !== 'object') return;
+        if (message.type === 'mutation' && message.cascadeId) {
+          if (message.phase === 'start') {
+            scrollGuard.beginMutation({
+              cascadeId: message.cascadeId,
+              kind: message.kind === 'compact' ? 'compact' : 'ping',
+              pingText: message.pingText,
+              untilMs: message.untilMs,
+            });
+          } else if (message.phase === 'end') {
+            scrollGuard.endMutation({ cascadeId: message.cascadeId });
+          }
+          return;
+        }
         if (message.type === 'state' && message.state) {
           this.state = message.state;
+          scrollGuard.syncMutations(message.state.mutations, message.state.config?.pingText);
           this.syncRemoteUi(message.state.ui);
-          this.host.dataset.theme = detectTheme();
+          if (this.host) this.host.dataset.theme = detectTheme();
           this.paint();
           return;
         }
@@ -1583,10 +2261,13 @@
 
     geometry: { normalizeAnchor, solvePopoverLayout },
     dom: { detectPanes, focusedPaneOf, paneIdAt, paneIdFromEvent, sideLabel, cleanSideTitle },
+    scrollGuard,
+    createScrollGuard,
 
     dispose() {
       clearInterval(this.quotaTicker);
       this.restoreFetch?.();
+      try { scrollGuard.dispose(); } catch { /* ignore */ }
       try { clearInterval(this.ticker); } catch { /* ignore */ }
       try { clearInterval(this.locWatch); } catch { /* ignore */ }
       try { if (this.onResize) globalThis.removeEventListener('resize', this.onResize); } catch { /* ignore */ }
@@ -1756,7 +2437,7 @@
           <div class="audit" data-f="audit"></div>
         </div>
         <div class="line" style="margin-top:8px;margin-bottom:2px">
-          <span class="lbl" data-f="ver">版本 v3.6.4</span>
+          <span class="lbl" data-f="ver">版本 v3.6.5</span>
           <span class="ctl"><button class="pillbtn" data-f="upd-check">检查更新</button></span>
         </div>
         <div class="note" data-f="note"></div>

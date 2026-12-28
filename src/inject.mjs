@@ -214,6 +214,35 @@ export class CapsuleInjector {
     if (result.exception) throw new Error(`capsule update failed: ${result.exception}`);
   }
 
+  /**
+   * Push a transient event (e.g. pre-ping / post-ping scroll guard lifecycle) to every attached
+   * chat page immediately. Bounded by `timeoutMs` and never throws so a stalled webview can never
+   * delay the keep-warm scheduler.
+   */
+  async broadcast(message, { timeoutMs = 150 } = {}) {
+    if (!message || typeof message !== 'object' || !this.clients.size) return { delivered: 0 };
+    const script = buildApplyScript(message);
+    const live = [...this.clients.values()].filter((entry) => entry.installed && !entry.client.closed);
+    if (!live.length) return { delivered: 0 };
+    let timer = null;
+    try {
+      const deliveries = Promise.allSettled(live.map((entry) => entry.client.evaluate(script)));
+      const raced = Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? await Promise.race([
+          deliveries,
+          new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); timer.unref?.(); }),
+        ])
+        : await deliveries;
+      if (!Array.isArray(raced)) return { delivered: 0, timedOut: true };
+      const delivered = raced.filter((item) => item.status === 'fulfilled' && !item.value?.exception).length;
+      return { delivered };
+    } catch {
+      return { delivered: 0 };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async #onBinding(targetId, payload) {
     const entry = this.clients.get(targetId);
     if (!entry) return;

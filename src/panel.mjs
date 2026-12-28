@@ -601,7 +601,7 @@ export function renderPanelHtml() {
       <div class="audit" id="audit"></div>
     </section>
     <div class="line" style="margin-top:8px;margin-bottom:2px">
-      <span class="lbl" id="ver">版本 v3.6.4</span>
+      <span class="lbl" id="ver">版本 v3.6.5</span>
       <span class="ctl"><button class="pillbtn" id="upd-check">检查更新</button></span>
     </div>
     <div class="note" id="note"></div>

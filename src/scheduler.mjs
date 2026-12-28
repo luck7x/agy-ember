@@ -875,6 +875,7 @@ export async function tick({
   save = true,
   audit = true,
   reload = true,
+  onMutation = null,
 } = {}) {
   // Callers hand us either a timestamp or a clock. Preserve the clock function so long async
   // operations (e.g. a 60–90 s ping under server congestion) and later conversations in the pool
@@ -938,7 +939,7 @@ export async function tick({
   const results = [];
   for (const summary of orderedPool) {
     try {
-      results.push(await tickConversation({ ls, state, config, quota, upstreamOffline, upstreamError, summary, summaries, now: clock, log, audit, save }));
+      results.push(await tickConversation({ ls, state, config, quota, upstreamOffline, upstreamError, summary, summaries, now: clock, log, audit, save, onMutation }));
     } catch (error) {
       log('warn', 'conversation tick failed', { cascadeId: summary.cascadeId, message: error?.message });
       results.push({ action: 'idle', reason: 'error', cascadeId: summary.cascadeId });
@@ -989,7 +990,7 @@ export function syncBackgroundWaitState(record, summary, nowMs, steps = null) {
 }
 
 /** One conversation's slice of a tick. Pure enough to test with a fake client. */
-export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true, save = false } = {}) {
+export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true, save = false, onMutation = null } = {}) {
   const clock = typeof now === 'function' ? now : () => now;
   const nowMs = clock();
   const active = summary;
@@ -1247,7 +1248,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
         log('warn', 'upstream offline; deferring ping without mutating trajectory', { cascadeId: active.cascadeId, remainingHotMs });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit, save })), cascadeId: active.cascadeId };
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit, save, onMutation })), cascadeId: active.cascadeId };
     }
     case 'compact': {
       if (upstreamOffline) {
@@ -1275,7 +1276,7 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
         log('warn', 'upstream offline; deferring hot compaction', { cascadeId: active.cascadeId, remainingHotMs });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit, decisionReason: decision.reason, save })), cascadeId: active.cascadeId };
+      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit, decisionReason: decision.reason, save, onMutation })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
       return { ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
@@ -1355,7 +1356,7 @@ async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, lo
   return { ok: true, live };
 }
 
-async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit, save = false }) {
+async function runPing({ ls, state, record, config, quota, quotaPercent, summaries, now, clock = () => now, log, audit, save = false, onMutation = null }) {
   const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit, forCompact: false });
   if (!liveGuard.ok) return liveGuard.result;
 
@@ -1384,8 +1385,21 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const startNow = clock();
   const gapMs = pingAnchorGapMs(record, startNow);
 
-  record.mutationInFlightUntil = iso(startNow + Math.max(190000, (config.pingSettleTimeoutMs ?? 120000) + 15000));
+  const untilMs = startNow + Math.max(190000, (config.pingSettleTimeoutMs ?? 120000) + 15000);
+  record.mutationInFlightUntil = iso(untilMs);
   if (save) saveState(state, undefined, startNow);
+
+  if (typeof onMutation === 'function') {
+    try {
+      await onMutation({
+        kind: 'ping',
+        phase: 'start',
+        cascadeId: record.cascadeId,
+        pingText: config.pingText,
+        untilMs,
+      });
+    } catch { /* never let UI notification stall a ping */ }
+  }
 
   let outcome;
   try {
@@ -1407,6 +1421,15 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     });
   } finally {
     record.mutationInFlightUntil = null;
+    if (typeof onMutation === 'function') {
+      try {
+        await onMutation({
+          kind: 'ping',
+          phase: 'end',
+          cascadeId: record.cascadeId,
+        });
+      } catch { /* ignore */ }
+    }
   }
 
   // Always read the true post-I/O clock after pingConversation returns (which may take 60-100 s
@@ -1668,6 +1691,7 @@ export async function runCompact({
   audit = true,
   decisionReason = 'manual',
   save = false,
+  onMutation = null,
 }) {
   const liveGuard = await verifyLiveIdleBeforeMutation({ ls, state, record, config, now: clock(), log, audit, forCompact: true });
   if (!liveGuard.ok) return liveGuard.result;
@@ -1686,8 +1710,21 @@ export async function runCompact({
   }
 
   const startNow = clock();
-  record.mutationInFlightUntil = iso(startNow + Math.max(195000, (config.compactTimeoutMs ?? 180000) + 15000));
+  const untilMs = startNow + Math.max(195000, (config.compactTimeoutMs ?? 180000) + 15000);
+  record.mutationInFlightUntil = iso(untilMs);
   if (save) saveState(state, undefined, startNow);
+
+  const notifyCompactGuard = typeof onMutation === 'function' && decisionReason !== 'manual';
+  if (notifyCompactGuard) {
+    try {
+      await onMutation({
+        kind: 'compact',
+        phase: 'start',
+        cascadeId: record.cascadeId,
+        untilMs,
+      });
+    } catch { /* ignore */ }
+  }
 
   let outcome;
   try {
@@ -1703,6 +1740,15 @@ export async function runCompact({
     });
   } finally {
     record.mutationInFlightUntil = null;
+    if (notifyCompactGuard) {
+      try {
+        await onMutation({
+          kind: 'compact',
+          phase: 'end',
+          cascadeId: record.cascadeId,
+        });
+      } catch { /* ignore */ }
+    }
   }
 
   const doneNow = clock();

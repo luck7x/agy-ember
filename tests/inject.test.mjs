@@ -235,3 +235,31 @@ test('a closed client is dropped and re-connected on the next pass', async () =>
   assert.equal(calls, 2, 'a dead socket is replaced');
   injector.stop();
 });
+
+test('broadcast delivers transient mutation events to installed pages and bounds hung pages by timeoutMs', async () => {
+  const fast = fakeClient({ installed: true });
+  const hung = {
+    ...fakeClient({ installed: true }),
+    evaluate: () => new Promise(() => {}),
+  };
+  let idx = 0;
+  const injector = new CapsuleInjector({
+    readPort: () => ({ port: 1, file: 'fake' }),
+    listTargetsImpl: async () => [
+      CHAT_TARGET,
+      { ...CHAT_TARGET, id: 'page-2', webSocketDebuggerUrl: 'ws://127.0.0.1:50709/devtools/page/page-2' },
+    ],
+    connect: async () => (++idx === 1 ? fast : hung),
+  });
+  injector.clients.set('page-1', { client: fast, pushed: null, installed: true, lastErrorAt: null, lastError: null });
+  const okRes = await injector.broadcast({ type: 'mutation', kind: 'ping', phase: 'start', cascadeId: 'cid-1' }, { timeoutMs: 50 });
+  assert.equal(okRes.delivered, 1);
+  assert.equal(fast.calls.filter((c) => c[1] === 'apply').length, 1);
+
+  injector.clients.set('page-2', { client: hung, pushed: null, installed: true, lastErrorAt: null, lastError: null });
+  const started = Date.now();
+  const timedRes = await injector.broadcast({ type: 'mutation', kind: 'ping', phase: 'end', cascadeId: 'cid-1' }, { timeoutMs: 40 });
+  assert.ok(Date.now() - started < 500, 'broadcast must never stall the scheduler when a page hangs');
+  assert.equal(timedRes.timedOut, true);
+  injector.stop();
+});

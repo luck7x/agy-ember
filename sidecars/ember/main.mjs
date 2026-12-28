@@ -427,7 +427,11 @@ async function runOnce() {
       config: readConfig(),
       lockFile: lockPath(),
       shouldStop: () => stopping,
-      runTick: (options) => serialize(() => tick({ ...options, config: readConfig() })),
+      runTick: (options) => serialize(() => tick({
+        ...options,
+        config: readConfig(),
+        onMutation: (event) => injector.broadcast({ type: 'mutation', ...event }, { timeoutMs: 150 }),
+      })),
       log,
     });
   } finally {

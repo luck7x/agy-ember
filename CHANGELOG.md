@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.5] — 2026-12-28
+
+Root-cause fix preventing keep-warm pings (and background compactions) from yanking the user's conversation scroll position to the bottom while reading earlier messages:
+
+- **Pre-flight & synchronous `AutoScroll` viewport lock (`src/scheduler.mjs`, `src/inject.mjs`, `src/ui-state.mjs`, `sidecars/ember/main.mjs`, `assets/capsule.js`)**:
+  - Antigravity's `AutoScroll` (`[data-testid="autoscroll-viewport"]`) treats every `CORTEX_STEP_SOURCE_USER_EXPLICIT` `USER_INPUT` step as an interactive send and invokes `forceScrollToBottom()` inside `useLayoutEffect` (flipping internal `isFollowing = true` and calling `viewport.scrollTo({ top: scrollHeight })`), which dragged users away from earlier messages whenever a scheduled keep-warm ping fired.
+  - The sidecar now broadcasts pre-flight `{ type: 'mutation', kind: 'ping' | 'compact', phase: 'start' | 'end' }` lifecycle signals over CDP before `SendUserCascadeMessage` and after `RevertToCascadeStep` (mirrored via `state.mutations` for mid-ping reloads), while `assets/capsule.js` also provides an autonomous `commitLayoutEffects` DOM-commit fallback for standalone CLI `ember ping` runs.
+  - `scrollGuard` instruments every visible `[data-testid="autoscroll-viewport"]` across main tiling panes, split panes, and `/btw` side-question panels: when the user is scrolled up, programmatic scroll-to-bottom jumps are suppressed before first paint and `AutoScroll.stopAutoScroll()` immediately restores `isFollowing = false` (preventing delayed `ResizeObserver` snaps or Redux `scrollPositions` pollution); when already at the bottom during an ephemeral ping, scroll offset is clamped to the pre-ping floor so the viewport never bounces into the reverted `"Reply OK only..."` turn; real user wheel/trackpad/scrollbar/keyboard scrolling, navigation buttons, and local `SendUserCascadeMessage` turns remain 100% unrestricted.
+
 ## [3.6.4] — 2026-12-28
 
 First-class `/btw` side-question (`CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION`) pane recognition, focus tracking, and title resolution:

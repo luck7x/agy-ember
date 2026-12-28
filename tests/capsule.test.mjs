@@ -13,7 +13,7 @@ const asset = capsuleSource();
 
 test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.6\.4'/);
+  assert.match(asset, /const VERSION = '3\.6\.5'/);
   assert.match(asset, /__emberCapsule/);
   assert.match(asset, /ember\.capsule\.pos/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
@@ -157,7 +157,7 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.6.4');
+  assert.equal(capsuleVersion(), '3.6.5');
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
 });
@@ -441,4 +441,282 @@ test('capsule DOM helpers detect /btw side-question panes, track focus, and labe
   const collapsed = detectPanes();
   assert.equal(collapsed.length, 1);
   assert.equal(collapsed[0].cascadeId, 'cid-main');
+});
+
+function createScrollSandbox({ nowRef = { now: 10000 } } = {}) {
+  const timers = [];
+  const sandbox = {
+    globalThis: null,
+    console,
+    Date: { now: () => nowRef.now },
+    queueMicrotask,
+    setTimeout: (fn, ms) => {
+      const item = { id: timers.length + 1, fn, at: nowRef.now + (Number(ms) || 0), cancelled: false };
+      timers.push(item);
+      return item.id;
+    },
+    clearTimeout: (id) => {
+      const item = timers.find((t) => t.id === id);
+      if (item) item.cancelled = true;
+    },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    fetch: async () => ({ ok: true }),
+    document: {
+      getElementById: () => null,
+      createElement: () => { throw new Error('headless mount skipped'); },
+      views: [],
+      querySelectorAll(sel) {
+        if (sel.includes('conversation-view') || sel.includes('side-question-tab-conversation')) {
+          return this.views;
+        }
+        return [];
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(asset, sandbox);
+  const flushTimers = (advanceMs) => {
+    nowRef.now += advanceMs;
+    for (const item of timers) {
+      if (!item.cancelled && item.at <= nowRef.now) {
+        item.cancelled = true;
+        item.fn();
+      }
+    }
+  };
+  return { sandbox, cap: sandbox.__emberCapsule, flushTimers };
+}
+
+function makeMockViewport({
+  cascadeId = 'cid-1',
+  testId = 'conversation-view',
+  scrollTop = 920,
+  scrollHeight = 4200,
+  clientHeight = 1200,
+  following = scrollHeight - clientHeight - scrollTop <= 70,
+} = {}) {
+  const listeners = new Map();
+  let isFollowing = following;
+  let stopCalls = 0;
+  let latestTurn = null;
+  let root = null;
+
+  const vp = {
+    isConnected: true,
+    scrollTop,
+    scrollHeight,
+    clientHeight,
+    offsetWidth: 812,
+    clientWidth: 800,
+    __reactFiber$mock: {
+      child: {
+        memoizedProps: {
+          stopAutoScroll: () => { isFollowing = false; stopCalls += 1; },
+          isFollowingBottom: () => isFollowing,
+        },
+      },
+    },
+    scrollTo(arg0, arg1) {
+      const next = typeof arg0 === 'object' ? Number(arg0?.top) : Number(arg1);
+      if (Number.isFinite(next)) {
+        const max = Math.max(0, this.scrollHeight - this.clientHeight);
+        this.scrollTop = Math.max(0, Math.min(next, max));
+      }
+    },
+    scrollBy(arg0, arg1) {
+      const dy = typeof arg0 === 'object' ? Number(arg0?.top) : Number(arg1);
+      if (Number.isFinite(dy)) {
+        const max = Math.max(0, this.scrollHeight - this.clientHeight);
+        this.scrollTop = Math.max(0, Math.min(this.scrollTop + dy, max));
+      }
+    },
+    closest: (sel) => (sel.includes(testId) ? root : null),
+    contains: (node) => node === latestTurn,
+    querySelector: (sel) => (sel === '[data-turn-content="latest"]' ? latestTurn : null),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type, event = {}) {
+      for (const fn of listeners.get(type) ?? []) fn(event);
+    },
+    hostForceScrollToBottom() {
+      isFollowing = true;
+      this.scrollTo({ top: this.scrollHeight, behavior: 'instant' });
+    },
+    setLatestUserTurn(text) {
+      latestTurn = text === null ? null : {
+        querySelector: (sel) => (sel === '[data-testid="user-message-content"]' ? { textContent: text } : null),
+      };
+    },
+    get isFollowing() { return isFollowing; },
+    set isFollowing(val) { isFollowing = Boolean(val); },
+    get stopCalls() { return stopCalls; },
+  };
+
+  root = {
+    getAttribute: (k) => (k === 'data-cascade-id' ? cascadeId : (k === 'data-testid' ? testId : null)),
+    querySelector: (sel) => (sel === '[data-testid="autoscroll-viewport"]' ? vp : null),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  return { root, vp };
+}
+
+test('scrollGuard keeps a scrolled-up conversation motionless during keep-warm pings while allowing user wheel scroll', async () => {
+  const nowRef = { now: 10000 };
+  const { cap, flushTimers } = createScrollSandbox({ nowRef });
+  const guard = cap.createScrollGuard({ nowFn: () => nowRef.now });
+  const { root, vp } = makeMockViewport({ cascadeId: 'cid-1', scrollTop: 920, scrollHeight: 4200, clientHeight: 1200, following: false });
+  guard.instrumentViewport(vp, root);
+
+  // 1. Pre-flight ping notification locks at 920 before SendUserCascadeMessage lands.
+  guard.beginMutation({ cascadeId: 'cid-1', kind: 'ping', untilMs: nowRef.now + 30000 });
+  vp.scrollHeight = 5000;
+  vp.setLatestUserTurn('Reply OK only. Do not call any tools.');
+
+  // Host AutoScroll tries to force-scroll to bottom (and flips its internal isFollowing = true).
+  vp.hostForceScrollToBottom();
+  vp.scrollBy({ top: 800 });
+  vp.scrollTop = 5000;
+
+  assert.equal(vp.scrollTop, 920, 'viewport must not jump to the ping turn');
+  await Promise.resolve();
+  assert.equal(vp.isFollowing, false, 'AutoScroll.stopAutoScroll() must reset internal isFollowing');
+  assert.ok(vp.stopCalls >= 1);
+
+  // 2. While the ping is still running, real user mouse-wheel scrolling moves freely.
+  vp.emit('wheel');
+  const rawDesc = Object.getOwnPropertyDescriptor(vp, 'scrollTop');
+  // Simulate native browser wheel scroll updating backing position + firing scroll event:
+  guard.dispose();
+  const { root: root2, vp: vp2 } = makeMockViewport({ cascadeId: 'cid-2', scrollTop: 920, scrollHeight: 4200, clientHeight: 1200, following: false });
+  assert.ok(rawDesc, 'scrollTop accessor was installed and disposed cleanly');
+
+  const guard2 = cap.createScrollGuard({ nowFn: () => nowRef.now });
+  const protoMock = Object.create({
+    get scrollTop() { return this._top; },
+    set scrollTop(v) { this._top = v; },
+  });
+  Object.assign(protoMock, vp2, { _top: 920 });
+  const rootProto = {
+    getAttribute: (k) => (k === 'data-cascade-id' ? 'cid-2' : null),
+    querySelector: () => protoMock,
+  };
+  protoMock.closest = () => rootProto;
+  guard2.instrumentViewport(protoMock, rootProto);
+  guard2.beginMutation({ cascadeId: 'cid-2', kind: 'ping', untilMs: nowRef.now + 30000 });
+  protoMock.scrollHeight = 5000;
+  protoMock.scrollTo({ top: 5000 });
+  assert.equal(protoMock.scrollTop, 920);
+
+  // Native wheel scroll updates C++ backing _top directly without invoking JS setter, then fires scroll:
+  protoMock.emit('wheel');
+  protoMock._top = 640;
+  protoMock.emit('scroll');
+  assert.equal(protoMock.scrollTop, 640, 'user wheel scroll mid-ping is honored');
+
+  // Another streaming chunk arrives after user scrolled to 640 -> stays at 640!
+  protoMock.scrollTo({ top: 5050 });
+  assert.equal(protoMock.scrollTop, 640);
+
+  // 3. Ping revert completes -> post-revert settle grace expires -> stays at 640 with isFollowing=false.
+  protoMock.scrollHeight = 4200;
+  guard2.endMutation({ cascadeId: 'cid-2' });
+  protoMock.scrollTo({ top: 4200 });
+  assert.equal(protoMock.scrollTop, 640, 'still protected during post-revert settle window');
+  flushTimers(1000);
+  assert.equal(protoMock.scrollTop, 640);
+  guard2.dispose();
+});
+
+test('scrollGuard prevents bottom bounce on at-bottom pings and preserves isFollowing=true, plus handles autonomous & user-send bypass', async () => {
+  const nowRef = { now: 20000 };
+  const { sandbox, cap } = createScrollSandbox({ nowRef });
+
+  // A. At-bottom conversation (scrollTop = 3000, max = 3000, following = true):
+  // Ephemeral ping grows scrollHeight to 5000; viewport must NOT bounce to 3800, yet isFollowing stays true!
+  const { root: bottomRoot, vp: bottomVp } = makeMockViewport({
+    cascadeId: 'cid-bottom',
+    scrollTop: 3000,
+    scrollHeight: 4200,
+    clientHeight: 1200,
+    following: true,
+  });
+  sandbox.document.views = [bottomRoot];
+  cap.scrollGuard.scanViewports();
+  cap.apply({ type: 'mutation', kind: 'ping', phase: 'start', cascadeId: 'cid-bottom', untilMs: nowRef.now + 30000 });
+
+  bottomVp.scrollHeight = 5000;
+  bottomVp.hostForceScrollToBottom();
+  await Promise.resolve();
+  assert.equal(bottomVp.scrollTop, 3000, 'clamped to pre-ping bottom so temporary ping turn never shoves content off-screen');
+  assert.equal(bottomVp.stopCalls, 0, 'must NOT disable AutoScroll following when user was at the bottom');
+  assert.equal(bottomVp.isFollowing, true);
+  cap.scrollGuard.endMutation({ cascadeId: 'cid-bottom', immediate: true });
+
+  // B. Autonomous DOM-commit fallback (e.g. CLI `ember ping` with zero prior sidecar notification) on a `/btw` pane:
+  const { root: btwRoot, vp: btwVp } = makeMockViewport({
+    cascadeId: 'cid-btw',
+    testId: 'side-question-tab-conversation',
+    scrollTop: 480,
+    scrollHeight: 3600,
+    clientHeight: 1000,
+    following: false,
+  });
+  sandbox.document.views = [btwRoot];
+  cap.scrollGuard.scanViewports();
+
+  // React commits ping USER_INPUT into DOM, then useLayoutEffect calls hostForceScrollToBottom():
+  btwVp.scrollHeight = 4400;
+  btwVp.setLatestUserTurn('Reply OK only. Do not call any tools.');
+  btwVp.hostForceScrollToBottom();
+  await Promise.resolve();
+  assert.equal(btwVp.scrollTop, 480, 'autonomous fallback locks /btw viewport before first paint');
+  assert.equal(btwVp.isFollowing, false);
+
+  // C. Real user message sent from renderer immediately unlocks and scrolls to bottom:
+  cap.scrollGuard.noteLocalSend('cid-btw');
+  btwVp.setLatestUserTurn('帮我再解释一下公式第三项');
+  btwVp.scrollHeight = 4600;
+  btwVp.hostForceScrollToBottom();
+  assert.equal(btwVp.scrollTop, 3600, 'real user turn scrolls to bottom normally');
+
+  // D. Permanent background `/compact` locks when scrolled up, but follows when at bottom:
+  const { root: cmpUpRoot, vp: cmpUpVp } = makeMockViewport({
+    cascadeId: 'cid-cmp-up',
+    scrollTop: 500,
+    scrollHeight: 4000,
+    clientHeight: 1000,
+    following: false,
+  });
+  const { root: cmpBotRoot, vp: cmpBotVp } = makeMockViewport({
+    cascadeId: 'cid-cmp-bot',
+    scrollTop: 3000,
+    scrollHeight: 4000,
+    clientHeight: 1000,
+    following: true,
+  });
+  sandbox.document.views = [cmpUpRoot, cmpBotRoot];
+  cap.scrollGuard.scanViewports();
+  cap.apply({ type: 'mutation', kind: 'compact', phase: 'start', cascadeId: 'cid-cmp-up', untilMs: nowRef.now + 60000 });
+  cap.apply({ type: 'mutation', kind: 'compact', phase: 'start', cascadeId: 'cid-cmp-bot', untilMs: nowRef.now + 60000 });
+
+  cmpUpVp.scrollHeight = 4500;
+  cmpUpVp.hostForceScrollToBottom();
+  cmpBotVp.scrollHeight = 4500;
+  cmpBotVp.hostForceScrollToBottom();
+  await Promise.resolve();
+
+  assert.equal(cmpUpVp.scrollTop, 500, 'scrolled-up user is not yanked down by background /compact');
+  assert.equal(cmpBotVp.scrollTop, 3500, 'at-bottom user follows permanent /compact checkpoint');
+
+  cap.dispose();
 });
