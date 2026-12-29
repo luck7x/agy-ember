@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [3.6.6] — 2026-12-29
+
+Root-cause upstream connectivity gate, stateful offline flag recovery, transient retry cancellation, and orphaned keep-warm self-healing:
+
+- **Pre-mutation read-only `GetLoadCodeAssist({ forceRefresh: true })` connectivity gate + `state.network.offline` (`0 / 1`) Flag (`src/ls.mjs`, `src/state.mjs`, `src/scheduler.mjs`, `src/ui-state.mjs`)**:
+  - Previously `probeQuota()` relied on `GetUserStatus({})` and `RetrieveUserQuotaSummary({})` without `forceRefresh`, both of which return the Language Server's in-memory cache (`HTTP 200`) even during a total network/proxy drop (`loadCodeAssist: EOF`).
+  - Idle 5-second ticks perform zero upstream network probes; right before an actual trajectory mutation (`runPing` or `runCompact`) while hot cache headroom still exists, Ember executes a zero-token, zero-quota `GetLoadCodeAssist({ forceRefresh: true })` check through the Language Server's own Go HTTP/TLS/proxy client (shared 15 s healthy cache across sibling panes).
+  - Any pre-send probe failure, `GetUserStatus` / `RetrieveUserQuotaSummary` transport error, mid-ping network error, or user turn ending in a terminal network error immediately latches `state.network.offline = true` (`Flag = 1`), blocking all trajectory mutations across all panes and polling read-only inside the remaining hot window until connectivity recovers (`Flag -> 0`) or the cache expires cleanly into `network_offline` hibernation.
+- **Cancel 7-minute transient retry loops (`ERROR_EFFECT_RETRY_TRANSIENT`) & always revert failed pings (`src/ls.mjs`, `src/ping.mjs`)**:
+  - When connectivity drops mid-ping, Antigravity's Language Server appends Attempt 1 `ERROR_EFFECT_RETRY_TRANSIENT` within ~1 s and stays `CASCADE_RUN_STATUS_RUNNING` for ~7 minutes across Attempts 2–8; previously `awaitExecutorIdleBeforeRevert()` timed out after 3 s and misclassified the still-retrying ping as `user_interrupted`, skipping `RevertToCascadeStep`.
+  - Failed or timed-out pings now invoke `CancelCascadeInvocation({ cascadeId })` (`killBackgroundTasks: false`, preserving all background tasks and subagents) to stop the retry loop immediately and execute `RevertToCascadeStep` so zero `"Reply OK only..."` bubbles remain in the conversation.
+- **Eliminate orphaned-ping `user_return` infinite window-reset loop & terminal-error false cache touches (`src/trajectory.mjs`, `src/ping.mjs`, `src/scheduler.mjs`)**:
+  - `tickConversation()` and `verifyLiveIdleBeforeMutation()` now detect and self-heal orphaned Ember ping steps (`absorbOrphanedEmberPing`) rather than mistaking an un-reverted ping for a real human `user_return` that resets the 45-minute keep-warm window.
+  - `inspectTurnTail()` prevents turns ending in a trailing `ERROR_MESSAGE` without fresh `modelUsage` from stamping a phantom `lastTouchAt = now`.
+
 ## [3.6.5] — 2026-12-28
 
 Root-cause fix preventing keep-warm pings (and background compactions) from yanking the user's conversation scroll position to the bottom while reading earlier messages:

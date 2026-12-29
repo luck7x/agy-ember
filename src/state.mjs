@@ -44,6 +44,15 @@ export function normalizeCapsuleUi(raw) {
   };
 }
 
+export function normalizeNetworkState(raw) {
+  return {
+    offline: raw?.offline === true,
+    checkedAt: typeof raw?.checkedAt === 'string' && raw.checkedAt ? raw.checkedAt : null,
+    sinceAt: typeof raw?.sinceAt === 'string' && raw.sinceAt ? raw.sinceAt : null,
+    error: typeof raw?.error === 'string' && raw.error ? raw.error : null,
+  };
+}
+
 export function setCapsuleUi(state, patch = {}) {
   const current = normalizeCapsuleUi(state.ui);
   if (patch.open !== undefined) current.open = Boolean(patch.open);
@@ -65,6 +74,7 @@ export function defaultState(now = Date.now()) {
     armedAt: null,
     accountHash: null,
     quotaGroups: null,
+    network: normalizeNetworkState(null),
     viewCascadeId: null,
     ui: normalizeCapsuleUi(null),
     config: normalizeConfig(DEFAULTS),
@@ -83,6 +93,7 @@ export function normalizeState(raw, now = Date.now()) {
     ...base,
     ...raw,
     version: STATE_VERSION,
+    network: normalizeNetworkState(raw.network),
     ui: normalizeCapsuleUi(raw.ui),
     config: mergeConfig(base.config, raw.config ?? {}),
     update: normalizeUpdateState(raw.update ?? null),
@@ -353,6 +364,7 @@ export function getConversation(state, cascadeId, now = Date.now()) {
     compactAt: null,
     compactFailedAtStepIndex: null,
     mutationInFlightUntil: null,
+    lastPingStepIndex: null,
     waitingOnBackground: false,
     backgroundTaskCount: 0,
     lastBackgroundActiveAt: null,

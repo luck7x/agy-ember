@@ -114,6 +114,16 @@ export class LsClient {
     return this.rpc('RetrieveUserQuotaSummary', {});
   }
 
+  /**
+   * Read-only CloudCode upstream connectivity & tier handshake probe.
+   * With `forceRefresh: true`, the Language Server executes a live `v1internal:loadCodeAssist`
+   * request through its own Go HTTP client, proxy/TUN tunnel, TLS pool, and OAuth token —
+   * spending zero tokens and zero quota without mutating any conversation trajectory.
+   */
+  getLoadCodeAssist({ forceRefresh = false } = {}, { timeoutMs = 8000 } = {}) {
+    return this.rpc('GetLoadCodeAssist', { forceRefresh: Boolean(forceRefresh) }, { timeoutMs });
+  }
+
   getAllCascadeTrajectories() {
     return this.rpc('GetAllCascadeTrajectories', {});
   }
@@ -151,6 +161,16 @@ export class LsClient {
 
   revertToCascadeStep(body) {
     return this.rpc('RevertToCascadeStep', body, { timeoutMs: 30000 });
+  }
+
+  /**
+   * Stop an active foreground LLM invocation / retry loop without killing background tasks.
+   * Used when an Ember keep-warm ping hits a transient network retry storm (`ERROR_EFFECT_RETRY_TRANSIENT`)
+   * so the 7-minute 8-attempt backoff loop is aborted before `RevertToCascadeStep` cleans the tail.
+   */
+  cancelCascadeInvocation({ cascadeId, killBackgroundTasks = false } = {}, { timeoutMs = 10000 } = {}) {
+    const body = killBackgroundTasks ? { cascadeId, killBackgroundTasks: true } : { cascadeId };
+    return this.rpc('CancelCascadeInvocation', body, { timeoutMs });
   }
 }
 

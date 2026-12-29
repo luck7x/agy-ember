@@ -416,10 +416,46 @@ export function errorStep(steps) {
       return {
         shortError: error.shortError ?? error.userErrorMessage ?? 'unknown error',
         userErrorMessage: error.userErrorMessage ?? '',
+        effect: steps[i]?.errorMessage?.effect ?? null,
+        errorCode: numeric(error.errorCode),
       };
     }
   }
   return null;
+}
+
+/**
+ * Inspect the latest turn in a tail page of steps so `settle` never mistakes a network-crashed
+ * turn (`ERROR_EFFECT_TERMINAL` with zero new `modelUsage`) for a fresh KV-cache touch.
+ */
+export function inspectTurnTail(steps, { ignoreText = null } = {}) {
+  if (!Array.isArray(steps) || !steps.length) {
+    return { turnUsage: null, turnUsageTimestamp: null, hasTrailingError: false, trailingError: null };
+  }
+  let turnStart = 0;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i];
+    if (step?.type === STEP.CHECKPOINT) {
+      turnStart = i;
+      break;
+    }
+    if (step?.type === STEP.USER_INPUT && !isIgnoredUserStep(step, ignoreText)) {
+      turnStart = i;
+      break;
+    }
+  }
+  const slice = steps.slice(turnStart);
+  let lastUsageIdx = -1;
+  let lastErrorIdx = -1;
+  for (let i = 0; i < slice.length; i += 1) {
+    if (usageOfStep(slice[i])) lastUsageIdx = i;
+    if (slice[i]?.type === STEP.ERROR_MESSAGE) lastErrorIdx = i;
+  }
+  const turnUsage = lastUsageIdx >= 0 ? usageOfStep(slice[lastUsageIdx]) : null;
+  const turnUsageTimestamp = lastUsageIdx >= 0 ? stepTimestamp(slice[lastUsageIdx]) : null;
+  const hasTrailingError = lastErrorIdx >= 0 && lastErrorIdx > lastUsageIdx;
+  const trailingError = hasTrailingError ? errorStep([slice[lastErrorIdx]]) : null;
+  return { turnUsage, turnUsageTimestamp, hasTrailingError, trailingError };
 }
 
 export function summarizeTrajectory(trajectory) {

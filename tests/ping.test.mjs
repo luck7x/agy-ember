@@ -423,3 +423,64 @@ test('holds revert briefly when backgroundTaskCount drops mid-ping so incoming r
   assert.equal(result.reason, 'user_interrupted');
   assert.equal(ls.reverted.length, 0, 'grace window after mid-ping background task completion catches incoming wakeup');
 });
+
+test('mid-ping ERROR_EFFECT_RETRY_TRANSIENT cancels the 7-minute retry loop without killing background tasks and reverts cleanly instead of misclassifying as user_interrupted', async () => {
+  let canceled = false;
+  const cancels = [];
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(body) { this.sent.push(body); },
+    async cancelCascadeInvocation(body) {
+      cancels.push(body);
+      canceled = true;
+    },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          {
+            type: STEP.ERROR_MESSAGE,
+            errorMessage: {
+              effect: 'ERROR_EFFECT_RETRY_TRANSIENT',
+              error: {
+                shortError: 'API error (attempt 1): failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+              },
+            },
+          },
+        ],
+      };
+    },
+    async revertToCascadeStep(body) { this.reverted.push(body); },
+    async getAllCascadeTrajectories() {
+      // Stays RUNNING until cancelCascadeInvocation stops the retry executor, then truncates to 5 after revert.
+      return {
+        trajectorySummaries: {
+          'cid-1': {
+            stepCount: this.reverted.length > 0 ? 5 : 7,
+            status: canceled ? 'CASCADE_RUN_STATUS_CANCELLED' : 'CASCADE_RUN_STATUS_RUNNING',
+          },
+        },
+      };
+    },
+  };
+
+  const result = await pingConversation({
+    ls,
+    cascadeId: 'cid-1',
+    config,
+    cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5,
+    now: fakeClock(),
+    sleepImpl: async () => {},
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'send_error', 'must NEVER misclassify a retrying transient ping error as user_interrupted');
+  assert.match(result.error, /loadCodeAssist.*EOF/);
+  assert.equal(cancels.length, 1);
+  assert.deepEqual(cancels[0], { cascadeId: 'cid-1', killBackgroundTasks: false });
+  assert.equal(result.reverted, true, 'must erase the Reply OK only bubble after cancelling retries');
+  assert.equal(result.dirtyTail, 0);
+  assert.equal(ls.reverted.length, 1);
+});

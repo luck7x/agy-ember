@@ -23,14 +23,14 @@ import { compactConversation } from './compact.mjs';
 import { extractIndex, renderMarkdown, renderSystemMessage } from './handoff.mjs';
 import { acquireLock } from './lock.mjs';
 import { ensureDir, handoffMarkdownPath, handoffPath, writeJsonAtomic } from './paths.mjs';
-import { pingConversation } from './ping.mjs';
+import { isPingOnlySteps, pingConversation, revertRequest } from './ping.mjs';
 import { budgetPercent, mergeQuotaGroups, modelQuota, parseUserStatus } from './quota.mjs';
 import { evaluateGuard, cacheHitRate, isCacheHitPing } from './guard.mjs';
-import { getConversation, isArmed, learnerFor, loadState, saveState, setLearner, updateConversation } from './state.mjs';
+import { getConversation, isArmed, learnerFor, loadState, normalizeNetworkState, saveState, setLearner, updateConversation } from './state.mjs';
 import {
-  cascadeConfigFor, contextTokens, hasRunningBackgroundStep, hasUserConfig, isRunning, isWaitingOnBackground,
-  lastCheckpointIndex, lastStepTimestamp, lastUsage, lastUsageTimestamp, lastUserInputIndex, listSummaries,
-  measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
+  cascadeConfigFor, contextTokens, errorStep, hasRunningBackgroundStep, hasUserConfig, inspectTurnTail, isRunning,
+  isWaitingOnBackground, lastCheckpointIndex, lastStepTimestamp, lastUsage, lastUsageTimestamp, lastUserInputIndex,
+  listSummaries, measureContext, modelOf, numSteps, plannerConfigFromTrajectory, isRichPlannerConfig,
 } from './trajectory.mjs';
 import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, maxTtlForModel, minTtlForModel, observePing, pingIntervalMs, planWarm, resolveTtlMs } from './ttl.mjs';
 import { iso, sleep } from './util.mjs';
@@ -44,6 +44,11 @@ export const SERVER_CACHE_LIMIT_TOKENS = 300000;
  * `SYSTEM_MESSAGE` and start running without colliding with an incoming ping or hot compaction.
  */
 export const POST_BACKGROUND_GRACE_MS = 12000;
+
+/** Reuse a live healthy upstream probe across sibling panes in the same keep-warm wave. */
+export const ONLINE_PROBE_TTL_MS = 15000;
+/** Throttle read-only recovery probes while the offline Flag is latched (`state.network.offline === true`). */
+export const OFFLINE_PROBE_COOLDOWN_MS = 4000;
 
 export const SCHEDULER_STATE = {
   ACTIVE: 'ACTIVE',
@@ -761,6 +766,11 @@ export async function probeQuota(ls) {
     const message = err?.message ?? String(err ?? 'GetUserStatus failed');
     return { quota: null, upstreamOffline: true, upstreamError: message };
   }
+  if (typeof ls?.getUserQuotaSummary === 'function' && summary.status === 'rejected' && isUpstreamConnectivityFailure(summary.reason)) {
+    const err = summary.reason;
+    const message = err?.message ?? String(err ?? 'RetrieveUserQuotaSummary failed');
+    return { quota: null, upstreamOffline: true, upstreamError: message };
+  }
   const parsed = parseUserStatus(status.value);
   const response = summary.status === 'fulfilled' ? summary.value : null;
   const quota = mergeQuotaGroups(parsed, response?.response?.groups ?? response?.data?.groups ?? response?.groups);
@@ -784,10 +794,122 @@ export function classifyPingFailure(outcome) {
   if (/UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT|\b400\b|\b401\b|\b403\b|plan model not specified/i.test(err)) {
     return 'permanent';
   }
-  if (/\bEOF\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|connection refused|dial tcp|no such host|TLS|loadCodeAssist|context deadline exceeded|request failed|fetch failed|UNAVAILABLE|\b502\b|\b503\b|\b504\b/i.test(err)) {
+  if (/\bEOF\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|connection reset|connection refused|dial tcp|no such host|TLS|loadCodeAssist|network issue connecting to the server|context deadline exceeded|request failed|fetch failed|UNAVAILABLE|\b502\b|\b503\b|\b504\b/i.test(err)) {
     return 'network';
   }
   return 'transient';
+}
+
+/**
+ * True when an RPC error indicates the Language Server cannot reach Google's upstream CloudCode API
+ * (as opposed to `404/unimplemented` on an older build or `401/403` permanent auth failure).
+ */
+export function isUpstreamConnectivityFailure(error) {
+  if (!error) return false;
+  const status = error?.status ?? null;
+  const code = String(error?.code ?? '').toLowerCase();
+  if (status === 404 || code === 'unimplemented' || code === 'not_found') return false;
+  const msg = String(error?.message ?? error);
+  if (status === 400 || status === 401 || status === 403 || /UNAUTHENTICATED|PERMISSION_DENIED|INVALID_ARGUMENT/i.test(msg)) {
+    return false;
+  }
+  if (status === null || status >= 500 || ['unknown', 'internal', 'unavailable', 'deadline_exceeded', 'aborted'].includes(code)) {
+    return true;
+  }
+  if (classifyPingFailure({ ok: false, reason: 'send_error', error: msg }) === 'network') return true;
+  return /AbortError|TimeoutError|timed out|returned no response/i.test(msg);
+}
+
+/** Latch the global upstream-offline Flag (`1`) so no conversation mutates trajectories while offline. */
+export function markNetworkOffline(state, errorText = null, now = Date.now()) {
+  if (!state || typeof state !== 'object') return null;
+  const prev = normalizeNetworkState(state.network);
+  state.network = {
+    offline: true,
+    checkedAt: iso(now),
+    sinceAt: prev.offline && prev.sinceAt ? prev.sinceAt : iso(now),
+    error: String(errorText || prev.error || 'upstream unreachable'),
+  };
+  return state.network;
+}
+
+/** Reset the global upstream-offline Flag (`0`) once live upstream reachability is confirmed. */
+export function markNetworkOnline(state, now = Date.now()) {
+  if (!state || typeof state !== 'object') return null;
+  state.network = {
+    offline: false,
+    checkedAt: iso(now),
+    sinceAt: null,
+    error: null,
+  };
+  return state.network;
+}
+
+/**
+ * Zero-token pre-mutation upstream connectivity gate (`GetLoadCodeAssist({ forceRefresh: true })`).
+ *
+ * Never called on 5-second idle ticks: runs ONLY right before an actual `SendUserCascadeMessage`
+ * (ping or hot compaction) while the KV cache still has hot headroom.
+ * - Normal (`Flag = 0`): memoized for 15 s across sibling panes; even the very first offline shot is
+ *   caught before mutating the trajectory and immediately latches `Flag = 1`.
+ * - Offline (`Flag = 1`): blocks all mutations and runs read-only recovery probes (4 s cooldown across
+ *   panes) until either upstream answers (`Flag -> 0`) or the hot cache window expires into hibernation.
+ */
+export async function probeUpstreamConnectivity({
+  ls,
+  state,
+  now = Date.now(),
+  upstreamOffline = false,
+  upstreamError = null,
+  log = () => {},
+} = {}) {
+  const net = normalizeNetworkState(state?.network);
+  if (state && typeof state === 'object') state.network = net;
+
+  if (upstreamOffline) {
+    markNetworkOffline(state, upstreamError, now);
+    return { online: false, error: state?.network?.error ?? upstreamError ?? 'upstream unreachable', source: 'quota_probe' };
+  }
+
+  if (typeof ls?.getLoadCodeAssist !== 'function') {
+    if (net.offline && typeof ls?.getUserStatus === 'function') {
+      markNetworkOnline(state, now);
+    }
+    return { online: !state?.network?.offline, error: state?.network?.error ?? null, source: 'stub' };
+  }
+
+  const lastChecked = parseTime(net.checkedAt) ?? 0;
+  const ageMs = lastChecked > 0 ? Math.max(0, now - lastChecked) : Infinity;
+
+  if (net.offline) {
+    if (ageMs < OFFLINE_PROBE_COOLDOWN_MS) {
+      return { online: false, error: net.error ?? 'upstream unreachable', source: 'cached_offline' };
+    }
+  } else if (ageMs < ONLINE_PROBE_TTL_MS) {
+    return { online: true, error: null, source: 'cached_online' };
+  }
+
+  try {
+    const res = await ls.getLoadCodeAssist({ forceRefresh: true }, { timeoutMs: 6000 });
+    if (!res || typeof res !== 'object' || (!res.response && Object.keys(res).length === 0)) {
+      const msg = 'GetLoadCodeAssist returned empty response';
+      markNetworkOffline(state, msg, now);
+      return { online: false, error: msg, source: 'live_empty' };
+    }
+    if (net.offline) {
+      log('info', 'upstream connectivity restored; clearing offline flag', { sinceAt: net.sinceAt });
+    }
+    markNetworkOnline(state, now);
+    return { online: true, error: null, source: net.offline ? 'live_recovered' : 'live_online' };
+  } catch (error) {
+    if (!isUpstreamConnectivityFailure(error)) {
+      markNetworkOnline(state, now);
+      return { online: true, error: null, source: 'unsupported' };
+    }
+    const msg = error?.message ?? String(error ?? 'GetLoadCodeAssist failed');
+    markNetworkOffline(state, msg, now);
+    return { online: false, error: msg, source: 'live_offline' };
+  }
 }
 
 /**
@@ -902,6 +1024,7 @@ export async function tick({
   }
 
   const { quota: rawQuota, upstreamOffline, upstreamError } = await probeQuota(ls);
+  if (upstreamOffline) markNetworkOffline(state, upstreamError, tickNow);
   reconcileAccount({ state, quota: rawQuota, now: tickNow, audit, log });
   const quota = quotaWithGroups(rawQuota, state);
 
@@ -993,7 +1116,7 @@ export function syncBackgroundWaitState(record, summary, nowMs, steps = null) {
 export async function tickConversation({ ls, state, config, quota, upstreamOffline = false, upstreamError = null, summary, summaries = [summary], now = Date.now, log = () => {}, audit = true, save = false, onMutation = null } = {}) {
   const clock = typeof now === 'function' ? now : () => now;
   const nowMs = clock();
-  const active = summary;
+  let active = summary;
   let record = getConversation(state, active.cascadeId, nowMs);
   const wasSideQuestion = record.isSideQuestion === true;
   if (active.isSideQuestion !== undefined) record.isSideQuestion = Boolean(active.isSideQuestion);
@@ -1049,9 +1172,29 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
   }
 
   if (userReturned) {
-    applyUserReturn({ state, record, summary: active, config, now: nowMs });
-    if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now: nowMs }));
-    return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+    const absorbed = await absorbOrphanedEmberPing({
+      ls,
+      state,
+      record,
+      summary: active,
+      config,
+      now: nowMs,
+      log,
+    });
+    if (!absorbed) {
+      applyUserReturn({ state, record, summary: active, config, now: nowMs });
+      if (audit) appendAudit(auditEvent('user_return', { cascadeId: active.cascadeId, stepCount: active.stepCount }, { now: nowMs }));
+      return { action: 'idle', reason: 'user_returned', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+    }
+    active = {
+      ...active,
+      status: record.status,
+      stepCount: record.stepCount,
+      lastUserInputStepIndex: record.lastUserInputStepIndex,
+    };
+    if (isRunning(record.status)) {
+      return { action: 'idle', reason: 'conversation_busy', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+    }
   }
 
   // While the agent runs (user turn OR background-task/subagent callback wakeup), it keeps
@@ -1087,10 +1230,68 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
 
       // Did the user's own just-finished turn also come back cold at a huge context? If the cache
       // is genuinely above the server's limit, pinging would only buy cold reads — say so instead.
-      const usage = refreshed.usage;
+      const tailInfo = inspectTurnTail(refreshed.steps, { ignoreText: config?.pingText });
+      const usage = tailInfo.hasTrailingError ? tailInfo.turnUsage : refreshed.usage;
       const cached = Number(usage?.cacheReadTokens ?? 0);
       const userTurnProducedUsage = usage !== null && usage !== undefined
         && (cached > 0 || Number(usage.inputTokens ?? 0) > 0 || Number(usage.outputTokens ?? 0) > 0);
+
+      if (tailInfo.hasTrailingError) {
+        const errText = `${tailInfo.trailingError?.shortError ?? ''} ${tailInfo.trailingError?.userErrorMessage ?? ''}`.trim();
+        const errKind = classifyPingFailure({ ok: false, reason: 'send_error', error: errText });
+        const partialDoneAt = parseTime(tailInfo.turnUsageTimestamp);
+        if (userTurnProducedUsage && partialDoneAt !== null && partialDoneAt <= settleNow) {
+          record.lastResponseAt = iso(partialDoneAt);
+          record.lastTouchAt = iso(partialDoneAt);
+          record.turnHitRate = cacheHitRate(usage) ?? record.turnHitRate ?? null;
+        }
+        record.settledAt = iso(settleNow);
+        record.activityPending = false;
+        record.settledAfterAccountSwitch = false;
+        if (errKind === 'network') {
+          const shortErr = tailInfo.trailingError?.shortError || errText || 'upstream unreachable';
+          markNetworkOffline(state, shortErr, settleNow);
+          record.lastPingOk = false;
+          record.lastPingReason = 'network_offline';
+          record.lastPingErrorKind = 'network';
+          record.lastPingError = shortErr;
+          record.lastPingAt = iso(settleNow);
+        }
+        const realTouch = Math.max(
+          parseTime(record.lastValidPingAt) ?? 0,
+          parseTime(record.lastTouchAt) ?? 0,
+          parseTime(record.lastResponseAt) ?? 0,
+        );
+        const ttl = resolveTtlMs(learnerFor(state, record.model), record.model, config.ttlFallbackMs, record.modelLabel ?? '');
+        const cacheStillAlive = realTouch > 0 && (settleNow - realTouch) <= Math.round(ttl * 1.1);
+        if (!cacheStillAlive) {
+          const hibReason = errKind === 'network' ? 'network_offline' : 'ping_error';
+          return {
+            ...(await runHibernate({ ls, state, record, config, now: settleNow, clock, log, audit, reason: hibReason })),
+            cascadeId: active.cascadeId,
+            waitMs: config.pollIntervalMs,
+          };
+        }
+        startWindow({ record, config, learner: learnerFor(state, record.model), now: settleNow, cacheAnchorMs: realTouch });
+        record.state = record.state === SCHEDULER_STATE.TRIPPED ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM;
+        record.compactAt = null;
+        if (audit) {
+          appendAudit(auditEvent('settle', {
+            cascadeId: active.cascadeId,
+            stepCount: record.stepCount,
+            model: record.model,
+            contextTokens: record.contextTokens,
+            contextSource: record.contextSource ?? null,
+            userTurnCached: Boolean(cached),
+            turnErrorKind: errKind,
+          }, { now: settleNow }));
+        }
+        return { action: 'idle', reason: 'settled', waitMs: config.pollIntervalMs, cascadeId: active.cascadeId };
+      }
+
+      if (userTurnProducedUsage) {
+        markNetworkOnline(state, settleNow);
+      }
       const continued = Number.isFinite(record.turnGapMs) && record.turnGapMs < 120000;
       const huge = (record.contextTokens ?? 0) > SERVER_CACHE_LIMIT_TOKENS;
       if (!cached && continued && huge && record.settledAfterAccountSwitch !== true && record.compactedRecently !== true) {
@@ -1223,7 +1424,9 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
       const hotDeadlineMs = touch > 0 ? touch + Math.round(ttl * 1.1) : 0;
       const remainingHotMs = touch > 0 ? Math.max(0, hotDeadlineMs - decideNow) : 0;
       if (touch > 0 && sinceTouch > ttl * 1.1) {
-        const reason = hibernateReasonAfterExpiry(record, { upstreamOffline });
+        const reason = hibernateReasonAfterExpiry(record, {
+          upstreamOffline: upstreamOffline || state.network?.offline === true,
+        });
         log('info', 'cache expired before the ping; sleeping instead', { cascadeId: active.cascadeId, sinceTouch, ttl, reason });
         return {
           ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason })),
@@ -1231,52 +1434,83 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
           waitMs: config.pollIntervalMs,
         };
       }
-      // Zero-Mutation Upstream Connectivity Gate: if GetUserStatus already failed this tick, never
-      // mutate the trajectory with a doomed SendUserCascadeMessage + revert. Wait on read-only polls
-      // while hot headroom lasts; resume immediately when connectivity returns.
-      if (upstreamOffline) {
+      // Zero-Mutation Upstream Connectivity Gate: probe read-only `GetLoadCodeAssist({ forceRefresh: true })`
+      // right before sending (and while `state.network.offline === true` Flag is latched). Never mutate
+      // the trajectory with a doomed SendUserCascadeMessage; resume immediately when connectivity returns.
+      const connectivity = await probeUpstreamConnectivity({
+        ls,
+        state,
+        now: clock(),
+        upstreamOffline,
+        upstreamError,
+        log,
+      });
+      if (!connectivity.online) {
+        const offlineNow = clock();
+        const postProbeRemainingMs = touch > 0 ? Math.max(0, hotDeadlineMs - offlineNow) : 0;
         Object.assign(record, {
           lastPingOk: false,
           lastPingReason: 'network_offline',
           lastPingErrorKind: 'network',
-          lastPingError: upstreamError ?? 'upstream unreachable',
-          lastPingAt: iso(decideNow),
+          lastPingError: connectivity.error ?? upstreamError ?? 'upstream unreachable',
+          lastPingAt: iso(offlineNow),
         });
-        const waitMs = remainingHotMs > 0
-          ? Math.min(config.pollIntervalMs, Math.max(2000, Math.floor(remainingHotMs / 2)))
+        const waitMs = postProbeRemainingMs > 0
+          ? Math.min(config.pollIntervalMs, Math.max(2000, Math.floor(postProbeRemainingMs / 2)))
           : config.pollIntervalMs;
-        log('warn', 'upstream offline; deferring ping without mutating trajectory', { cascadeId: active.cascadeId, remainingHotMs });
+        log('warn', 'upstream offline; deferring ping without mutating trajectory', {
+          cascadeId: active.cascadeId,
+          remainingHotMs: postProbeRemainingMs,
+          source: connectivity.source,
+        });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: decideNow, clock, log, audit, save, onMutation })), cascadeId: active.cascadeId };
+      return { ...(await runPing({ ls, state, record, config, quota, quotaPercent, summaries, now: clock(), clock, log, audit, save, onMutation })), cascadeId: active.cascadeId };
     }
     case 'compact': {
-      if (upstreamOffline) {
-        const touch = lastTouchOf(record);
-        const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
-        const sinceTouch = touch > 0 ? decideNow - touch : 0;
-        const remainingHotMs = touch > 0 ? Math.max(0, touch + Math.round(ttl * 1.1) - decideNow) : 0;
-        if (touch > 0 && sinceTouch > ttl * 1.1) {
-          return {
-            ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: 'network_offline' })),
-            cascadeId: active.cascadeId,
-            waitMs: config.pollIntervalMs,
-          };
-        }
+      const touch = lastTouchOf(record);
+      const ttl = Number.isFinite(record.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
+      const sinceTouch = touch > 0 ? decideNow - touch : 0;
+      const hotDeadlineMs = touch > 0 ? touch + Math.round(ttl * 1.1) : 0;
+      if (touch > 0 && sinceTouch > ttl * 1.1) {
+        const reason = hibernateReasonAfterExpiry(record, {
+          upstreamOffline: upstreamOffline || state.network?.offline === true,
+        });
+        return {
+          ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason })),
+          cascadeId: active.cascadeId,
+          waitMs: config.pollIntervalMs,
+        };
+      }
+      const connectivity = await probeUpstreamConnectivity({
+        ls,
+        state,
+        now: clock(),
+        upstreamOffline,
+        upstreamError,
+        log,
+      });
+      if (!connectivity.online) {
+        const offlineNow = clock();
+        const remainingHotMs = touch > 0 ? Math.max(0, hotDeadlineMs - offlineNow) : 0;
         Object.assign(record, {
           lastPingOk: false,
           lastPingReason: 'network_offline',
           lastPingErrorKind: 'network',
-          lastPingError: upstreamError ?? 'upstream unreachable',
-          lastPingAt: iso(decideNow),
+          lastPingError: connectivity.error ?? upstreamError ?? 'upstream unreachable',
+          lastPingAt: iso(offlineNow),
         });
         const waitMs = remainingHotMs > 0
           ? Math.min(config.pollIntervalMs, Math.max(2000, Math.floor(remainingHotMs / 2)))
           : config.pollIntervalMs;
-        log('warn', 'upstream offline; deferring hot compaction', { cascadeId: active.cascadeId, remainingHotMs });
+        log('warn', 'upstream offline; deferring hot compaction', {
+          cascadeId: active.cascadeId,
+          remainingHotMs,
+          source: connectivity.source,
+        });
         return { action: 'idle', reason: 'upstream_offline', waitMs, cascadeId: active.cascadeId };
       }
-      return { ...(await runCompact({ ls, state, record, config, now: decideNow, clock, log, audit, decisionReason: decision.reason, save, onMutation })), cascadeId: active.cascadeId };
+      return { ...(await runCompact({ ls, state, record, config, now: clock(), clock, log, audit, decisionReason: decision.reason, save, onMutation })), cascadeId: active.cascadeId };
     }
     case 'hibernate': {
       return { ...(await runHibernate({ ls, state, record, config, now: decideNow, clock, log, audit, reason: decision.reason })), cascadeId: active.cascadeId };
@@ -1294,6 +1528,96 @@ export async function tickConversation({ ls, state, config, quota, upstreamOffli
 export function pingAnchorGapMs(record, now = Date.now()) {
   const anchor = lastTouchOf(record);
   return anchor > 0 ? Math.max(0, now - anchor) : 0;
+}
+
+/**
+ * Detect and self-heal an orphaned Ember keep-warm ping step (`config.pingText`) that was left
+ * un-reverted (e.g. after a crash or transient retry storm) so Ember NEVER mistakes its own ping
+ * for a real `user_return` and NEVER resets the 45-minute keep-warm window in an infinite loop.
+ */
+async function absorbOrphanedEmberPing({ ls, state, record, summary, config, now, log = () => {} }) {
+  const stepIdx = summary?.lastUserInputStepIndex;
+  if (!Number.isInteger(stepIdx) || stepIdx < 0) return false;
+
+  let tailSteps = null;
+  if (typeof ls?.getTrajectorySteps === 'function') {
+    try {
+      const page = await ls.getTrajectorySteps(summary.cascadeId, stepIdx);
+      tailSteps = Array.isArray(page?.steps) ? page.steps : [];
+    } catch {
+      tailSteps = null;
+    }
+  }
+
+  const matchedRecorded = Number.isInteger(record?.lastPingStepIndex) && record.lastPingStepIndex === stepIdx;
+  const isOrphan = Array.isArray(tailSteps) && tailSteps.length > 0
+    ? isPingOnlySteps(tailSteps, config?.pingText)
+    : matchedRecorded;
+  if (!isOrphan) return false;
+
+  const tailErr = Array.isArray(tailSteps) ? errorStep(tailSteps) : null;
+  if (tailErr) {
+    const errText = `${tailErr.shortError ?? ''} ${tailErr.userErrorMessage ?? ''}`.trim();
+    const errKind = classifyPingFailure({ ok: false, reason: 'send_error', error: errText });
+    if (errKind === 'network') {
+      markNetworkOffline(state, tailErr.shortError || errText, now);
+      record.lastPingOk = false;
+      record.lastPingReason = 'network_offline';
+      record.lastPingErrorKind = 'network';
+      record.lastPingError = tailErr.shortError || errText;
+      record.lastPingAt = iso(now);
+    }
+  }
+
+  // Self-heal: if the orphaned ping is idle (or stuck in an error retry loop), cancel and revert it.
+  let healed = false;
+  if (stepIdx > 0 && typeof ls?.revertToCascadeStep === 'function' && (!isRunning(summary.status) || Boolean(tailErr))) {
+    if (isRunning(summary.status) && tailErr && typeof ls?.cancelCascadeInvocation === 'function') {
+      try {
+        await ls.cancelCascadeInvocation({ cascadeId: summary.cascadeId, killBackgroundTasks: false });
+        await sleep(250);
+      } catch { /* best-effort */ }
+    }
+    try {
+      await ls.revertToCascadeStep(revertRequest({
+        cascadeId: summary.cascadeId,
+        targetStepIndex: stepIdx - 1,
+        cascadeConfig: record.cascadeConfig,
+      }));
+      if (typeof ls?.getAllCascadeTrajectories === 'function') {
+        const refreshedAll = await ls.getAllCascadeTrajectories();
+        const refreshedSummary = listSummaries(refreshedAll).find((entry) => entry.cascadeId === summary.cascadeId) ?? null;
+        if (refreshedSummary && refreshedSummary.stepCount <= stepIdx) {
+          record.status = refreshedSummary.status;
+          record.stepCount = refreshedSummary.stepCount;
+          if (refreshedSummary.lastUserInputStepIndex !== null && refreshedSummary.lastUserInputStepIndex !== undefined) {
+            record.lastUserInputStepIndex = refreshedSummary.lastUserInputStepIndex;
+          }
+          record.lastPingStepIndex = null;
+          record.dirtyTail = 0;
+          record.activityPending = false;
+          healed = true;
+        }
+      }
+    } catch (error) {
+      log('warn', 'orphaned ping self-heal revert failed', { cascadeId: summary.cascadeId, message: error?.message });
+    }
+  }
+
+  if (!healed) {
+    record.status = summary.status;
+    record.lastUserInputStepIndex = stepIdx;
+    record.stepCount = summary.stepCount ?? record.stepCount;
+    record.lastPingStepIndex = null;
+    record.activityPending = false;
+  }
+
+  log('warn', 'absorbed orphaned keep-warm ping without resetting warm window', {
+    cascadeId: summary.cascadeId,
+    stepIdx,
+    healed,
+  });
+  return true;
 }
 
 /**
@@ -1321,6 +1645,10 @@ async function verifyLiveIdleBeforeMutation({ ls, state, record, config, now, lo
     && record.lastUserInputStepIndex !== undefined
     && live.lastUserInputStepIndex !== record.lastUserInputStepIndex;
   if (userMoved) {
+    const absorbed = await absorbOrphanedEmberPing({ ls, state, record, summary: live, config, now, log });
+    if (absorbed) {
+      return { ok: false, result: { action: 'idle', reason: 'pre_flight_orphaned_ping_healed', waitMs: config.pollIntervalMs } };
+    }
     applyUserReturn({ state, record, summary: live, config, now });
     if (audit) appendAudit(auditEvent('user_return', { cascadeId: record.cascadeId, stepCount: live.stepCount }, { now }));
     log('info', 'aborted mutation before send: user started a new turn', { cascadeId: record.cascadeId, stepCount: live.stepCount });
@@ -1387,6 +1715,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
 
   const untilMs = startNow + Math.max(190000, (config.pingSettleTimeoutMs ?? 120000) + 15000);
   record.mutationInFlightUntil = iso(untilMs);
+  record.lastPingStepIndex = record.stepCount;
   if (save) saveState(state, undefined, startNow);
 
   if (typeof onMutation === 'function') {
@@ -1439,6 +1768,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
   const durationMs = Math.max(0, doneNow - startNow);
 
   if (outcome.reason === 'user_interrupted') {
+    record.lastPingStepIndex = null;
     applyConversationRunning({ state, record, summary: { status: record.status }, now: doneNow });
     if (audit) {
       appendAudit(auditEvent('ping', {
@@ -1489,6 +1819,11 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     ? 0
     : (hasUsage ? (record.consecutiveCacheMisses ?? 0) + 1 : (record.consecutiveCacheMisses ?? 0));
   const errorKind = classifyPingFailure(outcome);
+  if (outcome.ok) {
+    markNetworkOnline(state, doneNow);
+  } else if (errorKind === 'network') {
+    markNetworkOffline(state, outcome.error ?? outcome.reason ?? 'network error', doneNow);
+  }
   const retryableError = errorKind === 'network' || errorKind === 'timeout' || errorKind === 'transient';
   const consecutivePingErrors = outcome.ok ? 0 : (record.consecutivePingErrors ?? 0) + 1;
   const touch = lastTouchOf(record);
@@ -1557,6 +1892,7 @@ async function runPing({ ls, state, record, config, quota, quotaPercent, summari
     state: tripped ? SCHEDULER_STATE.TRIPPED : SCHEDULER_STATE.WARM,
     tripReason: tripped ?? null,
     dirtyTail: outcome.dirtyTail ?? record.dirtyTail ?? 0,
+    lastPingStepIndex: outcome.reverted ? null : (outcome.stepCountBefore ?? record.lastPingStepIndex ?? null),
     stepCount: outcome.reverted ? outcome.stepCountBefore : (outcome.stepCountAfter ?? record.stepCount),
     lastPingOk: outcome.ok,
     lastPingReason: outcome.ok ? null : (outcome.reason ?? null),

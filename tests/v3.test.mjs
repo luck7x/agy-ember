@@ -2347,3 +2347,235 @@ test('heavy conversation waiting on background task (notFullyIdle / backgroundTa
   assert.deepEqual(sentActions, ['ping', 'ping', 'compact']);
   assert.equal(conv.state, SCHEDULER_STATE.HIBERNATING);
 });
+
+test('pre-send GetLoadCodeAssist(forceRefresh) gate + state.network.offline Flag blocks even the first offline ping across cached GetUserStatus, runs 0 probes on idle ticks, and clears Flag=0 on recovery', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4, pollIntervalMs: 5000 });
+  const prevTouch = NOW - 162000; // ttl = 190 s -> hot deadline NOW + 47 s
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  state.viewCascadeId = 'cid-flag-a';
+  for (const id of ['cid-flag-a', 'cid-flag-b']) {
+    state.conversations[id] = rec({
+      cascadeId: id,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      state: SCHEDULER_STATE.WARM,
+      model: 'MODEL_PLACEHOLDER_M535',
+      modelLabel: 'Gemini Neon (XHigh)',
+      stepCount: 40,
+      lastUserInputStepIndex: 38,
+      lastUserInputTime: new Date(NOW - 10 * 60000).toISOString(),
+      settledAt: new Date(NOW - 8 * 60000).toISOString(),
+      lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
+      lastValidPingAt: new Date(prevTouch).toISOString(),
+      lastTouchAt: new Date(prevTouch).toISOString(),
+      ttlMs: 190000,
+      pingIntervalMs: 161500,
+      // First start NOT YET due (+60 s) to verify 0 probes on idle ticks!
+      nextPingAt: new Date(NOW + 60000).toISOString(),
+      windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+      expiringAt: new Date(NOW + 28 * 60000).toISOString(),
+      contextTokens: 140000,
+      cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', toolConfig: {} } },
+    });
+  }
+
+  let lcaOnline = false;
+  let lcaCalls = 0;
+  let sendCalls = 0;
+  const ls = {
+    // Simulates live LS behaviour during network drop: GetUserStatus returns local cached HTTP 200 with degraded null fractions!
+    async getUserStatus() {
+      return {
+        userStatus: {
+          email: 'user@example.invalid',
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini Neon (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' }, quotaInfo: {} }],
+          },
+        },
+      };
+    },
+    async getLoadCodeAssist({ forceRefresh } = {}) {
+      assert.equal(forceRefresh, true);
+      lcaCalls += 1;
+      if (!lcaOnline) {
+        throw new Error('GetLoadCodeAssist: HTTP 500 failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF');
+      }
+      return { response: { currentTier: { id: 'g1-ultra-tier' } } };
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-flag-a': { stepCount: 40, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 38, lastUserInputTime: new Date(NOW - 10 * 60000).toISOString() },
+          'cid-flag-b': { stepCount: 40, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 38, lastUserInputTime: new Date(NOW - 10 * 60000).toISOString() },
+        },
+      };
+    },
+    async sendUserCascadeMessage() { sendCalls += 1; },
+    async getTrajectorySteps() {
+      return {
+        steps: [{
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: {
+            finishedGeneratingAt: new Date(NOW + 20000).toISOString(),
+            modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '2049', cacheReadTokens: '138000', outputTokens: '16' },
+          },
+        }],
+      };
+    },
+    async revertToCascadeStep() {},
+  };
+
+  // 1. Idle 5s tick (`not_yet`): ZERO network probes!
+  const idleRes = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  assert.equal(idleRes.action, 'idle');
+  assert.equal(lcaCalls, 0, 'idle 5s ticks must perform 0 upstream connectivity probes');
+  assert.equal(state.network.offline, false);
+
+  // 2. Both panes become due for a keep-warm ping while network is offline:
+  state.conversations['cid-flag-a'].nextPingAt = new Date(NOW - 500).toISOString();
+  state.conversations['cid-flag-b'].nextPingAt = new Date(NOW - 500).toISOString();
+  const offRes = await tick({ ls, state, config: cfg, now: NOW + 1000, save: false, reload: false, audit: false });
+  assert.equal(offRes.reason, 'upstream_offline');
+  assert.equal(sendCalls, 0, 'even the VERY FIRST offline ping is blocked before SendUserCascadeMessage');
+  assert.equal(lcaCalls, 1, 'sibling pane reuses offline cooldown instead of stalling twice');
+  assert.equal(state.network.offline, true, 'offline Flag latched to 1');
+
+  const uiDuringOutage = buildUiState({ state, config: cfg, now: NOW + 2000 });
+  assert.equal(uiDuringOutage.networkOffline, true);
+  assert.equal(uiDuringOutage.view.notice?.kind, 'network');
+
+  // 3. Network recovers 15 s later (still inside hot window): Flag resets 1 -> 0 and both panes share 1 probe & warm cleanly!
+  lcaOnline = true;
+  const recRes = await tick({ ls, state, config: cfg, now: NOW + 16000, save: false, reload: false, audit: false });
+  assert.equal(recRes.action, 'ping');
+  assert.equal(state.network.offline, false, 'offline Flag cleared back to 0 on live recovery');
+  assert.equal(lcaCalls, 2, 'both panes share the single 15s healthy probe');
+  assert.equal(sendCalls, 2, 'both warm panes pinged once connectivity returned');
+  assert.equal(state.conversations['cid-flag-a'].lastPingOk, true);
+  assert.equal(state.conversations['cid-flag-b'].lastPingOk, true);
+});
+
+test('terminal network-error user turn never stamps phantom lastTouchAt, and orphaned ping steps self-heal instead of triggering a 6-hour user_return infinite loop', async () => {
+  const cfg = normalizeConfig({ warmMinTokens: 100000, minQuotaPercent: 4, pollIntervalMs: 5000 });
+  const oldTouch = NOW - 11 * 60000; // Last real model usage was 11 min ago; 7-min retry storm just finished offline.
+  const state = defaultState(NOW);
+  arm(state, NOW);
+  state.conversations['cid-storm'] = rec({
+    cascadeId: 'cid-storm',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    state: SCHEDULER_STATE.ACTIVE,
+    activityPending: true,
+    model: 'MODEL_PLACEHOLDER_M535',
+    modelLabel: 'Gemini Neon (XHigh)',
+    stepCount: 6422,
+    lastUserInputStepIndex: 6410,
+    lastUserInputTime: new Date(oldTouch).toISOString(),
+    settledAt: new Date(oldTouch).toISOString(),
+    lastResponseAt: new Date(oldTouch).toISOString(),
+    lastValidPingAt: null,
+    lastTouchAt: new Date(oldTouch).toISOString(),
+    ttlMs: 190000,
+    pingIntervalMs: 161500,
+    windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
+    contextTokens: 123635,
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', toolConfig: {} } },
+  });
+
+  // Part A: User turn ends at step 6432 with ERROR_EFFECT_TERMINAL ("There was a network issue connecting to the server")
+  let currentStepCount = 6432;
+  let currentLastUserIdx = 6410;
+  let currentStatus = 'CASCADE_RUN_STATUS_IDLE';
+  let canceled = 0;
+  let revertedTo = null;
+  let sentPings = 0;
+
+  const ls = {
+    async getUserStatus() { return { userStatus: {} }; },
+    async getLoadCodeAssist() {
+      throw new Error('GetLoadCodeAssist: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF');
+    },
+    async getAllCascadeTrajectories() {
+      return {
+        trajectorySummaries: {
+          'cid-storm': {
+            stepCount: currentStepCount,
+            status: currentStatus,
+            lastUserInputStepIndex: currentLastUserIdx,
+            lastUserInputTime: new Date(oldTouch).toISOString(),
+          },
+        },
+      };
+    },
+    async getTrajectorySteps(_cid, offset) {
+      if (offset === 6432) {
+        // Orphaned Ember ping step + retrying transient network error!
+        return {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: cfg.pingText }] } },
+            {
+              type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+              errorMessage: {
+                effect: 'ERROR_EFFECT_RETRY_TRANSIENT',
+                error: { shortError: 'API error (attempt 2): failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF' },
+              },
+            },
+          ],
+        };
+      }
+      return {
+        steps: [
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            metadata: {
+              finishedGeneratingAt: new Date(oldTouch).toISOString(),
+              modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '2100', cacheReadTokens: '121535', outputTokens: '40' },
+            },
+          },
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', userInput: { items: [{ text: 'run APK security scan' }] } },
+          {
+            type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+            errorMessage: {
+              effect: 'ERROR_EFFECT_TERMINAL',
+              error: {
+                userErrorMessage: 'There was a network issue connecting to the server, please try again.',
+                shortError: 'agent executor error: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+              },
+            },
+          },
+        ],
+      };
+    },
+    async getCascadeTrajectory() { return { trajectory: { steps: [] } }; },
+    async cancelCascadeInvocation() { canceled += 1; currentStatus = 'CASCADE_RUN_STATUS_IDLE'; },
+    async revertToCascadeStep(body) {
+      revertedTo = body.stepIndex;
+      currentStepCount = body.stepIndex + 1;
+      currentLastUserIdx = 6410;
+    },
+    async sendUserCascadeMessage() { sentPings += 1; },
+  };
+
+  // Settling after Step 6431 terminal network error must latch Flag=1 and hibernate immediately (never open a fake 45-min warm window!).
+  const r1 = await tick({ ls, state, config: cfg, now: NOW, save: false, reload: false, audit: false });
+  const conv = state.conversations['cid-storm'];
+  assert.equal(state.network.offline, true, 'terminal network error on user turn immediately latches Flag = 1');
+  assert.equal(r1.action, 'hibernate');
+  assert.equal(r1.reason, 'network_offline');
+  assert.equal(conv.state, SCHEDULER_STATE.HIBERNATING);
+  assert.equal(Date.parse(conv.lastTouchAt), oldTouch, 'must never overwrite lastTouchAt with failed turn settleNow');
+  assert.equal(sentPings, 0);
+
+  // Part B: Even if a crash left an orphaned "Reply OK only..." step at 6432 (advancing lastUserInputStepIndex 6410 -> 6432),
+  // tickConversation must NEVER mistake it for `user_return`, must NEVER reset windowEndsAt, and must self-heal revert it!
+  const originalWindowEnd = conv.windowEndsAt;
+  currentStepCount = 6434;
+  currentLastUserIdx = 6432;
+  currentStatus = 'CASCADE_RUN_STATUS_RUNNING';
+  const r2 = await tick({ ls, state, config: cfg, now: NOW + 10000, save: false, reload: false, audit: false });
+  assert.notEqual(r2.reason, 'user_returned', 'must never mistake Ember own orphaned ping for a human turn');
+  assert.equal(canceled, 1, 'cancels stuck retry loop on orphaned ping');
+  assert.equal(revertedTo, 6431, 'reverts orphaned Reply OK only step cleanly');
+  assert.equal(conv.windowEndsAt, originalWindowEnd, 'warm window end must never be extended by an orphaned ping');
+  assert.equal(conv.state, SCHEDULER_STATE.HIBERNATING);
+  assert.equal(sentPings, 0);
+});

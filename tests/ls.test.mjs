@@ -39,6 +39,21 @@ test('trajectory reads carry the verbosity and offset the server expects', async
   assert.deepEqual(JSON.parse(gmCall.init.body), { cascadeId: 'cid', generatorMetadataOffset: 43 });
 });
 
+test('getLoadCodeAssist and cancelCascadeInvocation send exact upstream probe and background-safe cancel payloads', async () => {
+  const fetchImpl = fakeFetch({ body: { response: { currentTier: { id: 'g1-ultra-tier' } } } });
+  const client = new LsClient({ address: 'localhost:1', token: 't', fetchImpl });
+  await client.getLoadCodeAssist({ forceRefresh: true });
+  await client.cancelCascadeInvocation({ cascadeId: 'cid-99' });
+  await client.cancelCascadeInvocation({ cascadeId: 'cid-sub', killBackgroundTasks: true });
+
+  const [lcaCall, safeCancelCall, killCancelCall] = fetchImpl.calls;
+  assert.match(lcaCall.url, /GetLoadCodeAssist$/);
+  assert.deepEqual(JSON.parse(lcaCall.init.body), { forceRefresh: true });
+  assert.match(safeCancelCall.url, /CancelCascadeInvocation$/);
+  assert.deepEqual(JSON.parse(safeCancelCall.init.body), { cascadeId: 'cid-99' }, 'must omit killBackgroundTasks by default');
+  assert.deepEqual(JSON.parse(killCancelCall.init.body), { cascadeId: 'cid-sub', killBackgroundTasks: true });
+});
+
 test('a 401 becomes an auth error, not a crash', async () => {
   const client = new LsClient({ address: 'localhost:1', token: 'bad', fetchImpl: fakeFetch({ status: 401, text: '{"code":"unauthenticated","message":"bad token"}' }) });
   await assert.rejects(() => client.getUserStatus(), (error) => {

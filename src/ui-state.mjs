@@ -499,9 +499,10 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
   const pingFailedInStretch = record?.lastPingOk === false
     && Number.isFinite(lastPingAt)
     && lastPingAt >= touchMs;
-  const networkDegraded = warming
-    && pingFailedInStretch
-    && (record?.lastPingErrorKind === 'network' || record?.lastPingReason === 'network_offline');
+  const networkDegraded = warming && (
+    state?.network?.offline === true
+    || (pingFailedInStretch && (record?.lastPingErrorKind === 'network' || record?.lastPingReason === 'network_offline'))
+  );
   const effectiveHibernateReason = hibernatedAboveGate
     ? (record.hibernateReason === 'network_offline'
       || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false
@@ -655,6 +656,7 @@ export function buildUiState({ state = {}, config = {}, quota = null, audit = []
     at: now,
     armed,
     enabled,
+    networkOffline: state?.network?.offline === true,
     status,
     statusText: STATUS_TEXT[status] ?? '待命中',
     viewCascadeId: viewId,

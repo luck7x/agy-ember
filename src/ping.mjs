@@ -64,6 +64,19 @@ function isUserInterrupted(steps, pingText) {
   return isExternalInterruption(steps, pingText);
 }
 
+/**
+ * True when a slice starting at `lastUserInputStepIndex` consists exclusively of Ember's own
+ * keep-warm ping (`config.pingText`) plus optional single ping answer or transient/terminal error
+ * steps, with zero external user messages, tool calls, or async runtime wakeups after it.
+ */
+export function isPingOnlySteps(steps, pingText) {
+  const list = Array.isArray(steps) ? steps : [];
+  if (!list.length || list[0]?.type !== STEP.USER_INPUT) return false;
+  const expected = String(pingText ?? '').trim();
+  if (!expected || userStepText(list[0]) !== expected) return false;
+  return !isExternalInterruption(list, expected);
+}
+
 export function pingItems(config) {
   return [{ text: config.pingText }];
 }
@@ -197,11 +210,40 @@ export async function pingConversation({
     };
   }
 
-  // Wait for the cascade executor to finish `postInvocationHooks` (`message_continue_check`) and
-  // transition out of `CASCADE_RUN_STATUS_RUNNING` (plus a brief settle grace when a background
-  // task finished mid-ping). Firing `RevertToCascadeStep` 10 ms after `PLANNER_RESPONSE` finishes
-  // kills `message_continue_check` mid-flight and strands background-task wakeup messages in inbox.
-  if (settled.ok || failed) {
+  if (failed || !settled.ok) {
+    // When a ping hits Attempt 1 `ERROR_EFFECT_RETRY_TRANSIENT` (e.g. `loadCodeAssist: EOF`) or
+    // times out on a hung socket, the Language Server stays `CASCADE_RUN_STATUS_RUNNING` for ~7 min
+    // across 8 exponential backoff retries. Cancel the doomed foreground invocation (preserving all
+    // background tasks) and wait briefly for it to stop BEFORE reverting, so the `"Reply OK only"`
+    // bubble is always erased cleanly instead of being misclassified as `user_interrupted`.
+    const cancelled = await cancelRunningPingBeforeRevert({
+      ls,
+      cascadeId,
+      stepCountBefore,
+      config,
+      sleepImpl,
+      log,
+    });
+    if (cancelled.interrupted) {
+      const finalSteps = cancelled.steps?.length ? cancelled.steps : steps;
+      return {
+        ok: false,
+        reason: 'user_interrupted',
+        error: null,
+        usage: null,
+        completedAt: null,
+        reverted: false,
+        dirtyTail: 0,
+        stepCountBefore,
+        stepCountAfter: stepCountBefore + finalSteps.length,
+        gapMs,
+      };
+    }
+  } else if (settled.ok) {
+    // Wait for the cascade executor to finish `postInvocationHooks` (`message_continue_check`) and
+    // transition out of `CASCADE_RUN_STATUS_RUNNING` (plus a brief settle grace when a background
+    // task finished mid-ping). Firing `RevertToCascadeStep` 10 ms after `PLANNER_RESPONSE` finishes
+    // kills `message_continue_check` mid-flight and strands background-task wakeup messages in inbox.
     const postIdle = await awaitExecutorIdleBeforeRevert({
       ls,
       cascadeId,
@@ -245,10 +287,13 @@ export async function pingConversation({
   }
 
   if (failed) {
+    const errorMessage = failed.shortError && failed.shortError !== 'unknown error'
+      ? failed.shortError
+      : (failed.userErrorMessage || failed.shortError);
     return {
       ok: false,
       reason: 'send_error',
-      error: failed.shortError,
+      error: errorMessage,
       usage,
       completedAt,
       reverted: revert.reverted,
@@ -301,20 +346,33 @@ async function revertTail({
   const attempts = 1 + Math.max(0, config.revertRetries);
 
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (attempt > 0 && typeof ls.getTrajectorySteps === 'function') {
-      try {
-        const latest = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
-        const latestSteps = latest?.steps ?? [];
-        if (isExternalInterruption(latestSteps, config.pingText)) {
-          return {
-            reverted: false,
-            interrupted: true,
-            dirtyTail: 0,
-            stepCountAfter: stepCountBefore + latestSteps.length,
-          };
+    if (attempt > 0) {
+      if (typeof ls.getTrajectorySteps === 'function') {
+        try {
+          const latest = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
+          const latestSteps = latest?.steps ?? [];
+          if (isExternalInterruption(latestSteps, config.pingText)) {
+            return {
+              reverted: false,
+              interrupted: true,
+              dirtyTail: 0,
+              stepCountAfter: stepCountBefore + latestSteps.length,
+            };
+          }
+        } catch {
+          // proceed with revert verification
         }
-      } catch {
-        // proceed with revert verification
+      }
+      if (typeof ls.cancelCascadeInvocation === 'function' && typeof ls.getAllCascadeTrajectories === 'function') {
+        try {
+          const all = await ls.getAllCascadeTrajectories();
+          if (isRunning(all?.trajectorySummaries?.[cascadeId]?.status)) {
+            await ls.cancelCascadeInvocation({ cascadeId, killBackgroundTasks: false });
+            await sleepImpl(250);
+          }
+        } catch {
+          // best-effort stop before retry revert
+        }
       }
     }
     try {
@@ -411,9 +469,73 @@ async function awaitExecutorIdleBeforeRevert({
           // ignore
         }
       }
-      return { interrupted: true, steps: latestSteps };
+      return { interrupted: isExternalInterruption(latestSteps, config.pingText), steps: latestSteps };
     }
   }
 
   return { interrupted: false, steps: null };
+}
+
+async function cancelRunningPingBeforeRevert({
+  ls,
+  cascadeId,
+  stepCountBefore,
+  config,
+  sleepImpl = sleep,
+  log = () => {},
+}) {
+  if (typeof ls?.getAllCascadeTrajectories !== 'function') return { interrupted: false, steps: null };
+
+  const readLatestSteps = async () => {
+    if (typeof ls.getTrajectorySteps !== 'function') return [];
+    try {
+      return (await ls.getTrajectorySteps(cascadeId, stepCountBefore))?.steps ?? [];
+    } catch {
+      return [];
+    }
+  };
+
+  const initialSteps = await readLatestSteps();
+  if (isExternalInterruption(initialSteps, config.pingText)) {
+    return { interrupted: true, steps: initialSteps };
+  }
+
+  let summary = null;
+  try {
+    summary = (await ls.getAllCascadeTrajectories())?.trajectorySummaries?.[cascadeId] ?? null;
+  } catch {
+    return { interrupted: false, steps: initialSteps };
+  }
+  if (!isRunning(summary?.status)) {
+    return { interrupted: false, steps: initialSteps };
+  }
+
+  if (typeof ls.cancelCascadeInvocation === 'function') {
+    try {
+      await ls.cancelCascadeInvocation({ cascadeId, killBackgroundTasks: false });
+    } catch (error) {
+      log('warn', 'cancel ping invocation failed', { cascadeId, message: error?.message });
+    }
+  }
+
+  const checkIntervalMs = 250;
+  const maxCancelPolls = 24;
+  let latestSteps = initialSteps;
+  for (let poll = 0; poll < maxCancelPolls; poll += 1) {
+    await sleepImpl(checkIntervalMs);
+    latestSteps = await readLatestSteps();
+    if (isExternalInterruption(latestSteps, config.pingText)) {
+      return { interrupted: true, steps: latestSteps };
+    }
+    try {
+      summary = (await ls.getAllCascadeTrajectories())?.trajectorySummaries?.[cascadeId] ?? null;
+    } catch {
+      break;
+    }
+    if (!isRunning(summary?.status)) {
+      return { interrupted: false, steps: latestSteps };
+    }
+  }
+
+  return { interrupted: false, steps: latestSteps };
 }
