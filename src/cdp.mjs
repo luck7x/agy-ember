@@ -120,7 +120,6 @@ export class CdpClient {
       const onOpen = () => { if (!settled) { settled = true; detach(); this.closed = false; resolve(); } };
       const onError = () => fail(`CDP connect failed: ${this.url}`);
       const timer = setTimeout(() => fail(`CDP connect timeout: ${this.url}`), this.timeoutMs);
-      timer.unref?.();
       if (typeof socket.addEventListener === 'function') {
         socket.addEventListener('open', onOpen, { once: true }); socket.addEventListener('error', onError, { once: true });
       } else { socket.onopen = onOpen; socket.onerror = onError; }

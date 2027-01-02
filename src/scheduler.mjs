@@ -1888,7 +1888,6 @@ export async function runDaemon({ ls, state, config, log = () => {}, now = Date.
       const done = () => { clearTimeout(t); wakeResolve = null; wakePending = false; resolve(); };
       wakeResolve = done;
       const t = setTimeout(done, Math.max(500, ms));
-      t.unref?.();
     });
   };
 

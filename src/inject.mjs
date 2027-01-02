@@ -245,7 +245,7 @@ export class CapsuleInjector {
     const script = buildApplyScript(message); let timer = null;
     try {
       const all = Promise.allSettled(live.map((e) => e.client.evaluate(script)));
-      const raced = Number.isFinite(timeoutMs) && timeoutMs > 0 ? await Promise.race([all, new Promise((r) => { timer = setTimeout(() => r(null), timeoutMs); timer.unref?.(); })]) : await all;
+      const raced = Number.isFinite(timeoutMs) && timeoutMs > 0 ? await Promise.race([all, new Promise((r) => { timer = setTimeout(() => r(null), timeoutMs); })]) : await all;
       if (!Array.isArray(raced)) return { delivered: 0, timedOut: true };
       return { delivered: raced.filter((i) => i.status === 'fulfilled' && !i.value?.exception).length };
     } catch { return { delivered: 0 }; } finally { if (timer) clearTimeout(timer); }
