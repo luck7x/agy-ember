@@ -4,23 +4,15 @@
     "main.mjs"
   ],
   "env": {
-    "EMBER_SIDECAR": "1"
+    "EMBER_SIDECAR": "1",
+    "NODE_USE_ENV_PROXY": "0",
+    "NO_PROXY": "127.0.0.1,localhost"
   },
   "restart_policy": "always",
   "display_name": "Ember",
-  "description": "Time-budgeted KV-cache warming, hot compaction and lossless handoff for Antigravity conversations. Live telemetry in a Shadow-DOM capsule plus this native panel.",
-  "has_web_ui": true,
+  "description": "agy-ember v5.2.1 zero-idle-I/O sidecar: Mode A keep-warm + Mode B active task compact-and-resume relay + dual-window Browser-WS CDP floating master console.",
+  "has_web_ui": false,
   "agent_permissions": {
     "allows_user_interactions": false
-  },
-  "ui_config": {
-    "display_name": "Ember",
-    "views": [
-      {
-        "path": "/",
-        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Ember"
-      }
-    ]
   }
 }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
-import { createActions, sanitizeTemplate, validatePatch } from '../src/api.mjs';
+import { createActions, sanitizeTemplate, validatePatch } from '../src/actions.mjs';
 import { evaluateGuard } from '../src/guard.mjs';
 import { budgetPercent, mergeQuotaGroups, parseUserStatus } from '../src/quota.mjs';
 import { compactItems, compactRequest } from '../src/compact.mjs';
@@ -236,44 +236,42 @@ test('the last hot slot compacts while the cache is warm and the window nearly o
   assert.equal(cold.action, 'ping', 'a cold cache is never compacted — that would be a full-price read');
 });
 
-test('a heavy 392K conversation compacts after 6 idle minutes instead of pinging for 45', () => {
-  const heavy = rec({
-    contextTokens: 391795,
+test('v5.2 Pillar 1: heavy conversations never short-idle steal-compact, and >=300K or unknown-touch sessions never trigger last_hot_slot', () => {
+  const heavyIdle = rec({
+    contextTokens: 255000,
     windowEndsAt: new Date(NOW + 30 * 60000).toISOString(),
-    // The user stopped 7 minutes ago; our own pings kept the cache warm since then.
     lastValidPingAt: new Date(NOW - 140000).toISOString(),
-    settledAt: new Date(NOW - 7 * 60000).toISOString(),
-    lastResponseAt: new Date(NOW - 7 * 60000).toISOString(),
+    settledAt: new Date(NOW - 10 * 60000).toISOString(),
+    lastResponseAt: new Date(NOW - 10 * 60000).toISOString(),
   });
-  const decision = decide({ record: heavy, config, nowMs: NOW });
-  assert.equal(decision.action, 'compact');
-  assert.equal(decision.reason, 'heavy_hot_compaction');
+  const decision = decide({ record: heavyIdle, config, nowMs: NOW });
+  assert.equal(decision.action, 'ping', 'no short-idle steal-compaction while window has budget left');
+  assert.equal(decision.reason, 'keep_warm');
 
-  const notIdleEnough = decide({
-    record: rec({ contextTokens: 391795, lastValidPingAt: new Date(NOW - 140000).toISOString(), settledAt: new Date(NOW - 60000).toISOString(), lastResponseAt: new Date(NOW - 60000).toISOString() }),
-    config,
-    nowMs: NOW,
-  });
-  assert.notEqual(notIdleEnough.reason, 'heavy_hot_compaction');
-
-  const coldCache = decide({
+  const overCliffSlot = decide({
     record: rec({
-      contextTokens: 391795,
-      lastValidPingAt: new Date(NOW - 10 * 60000).toISOString(),
-      settledAt: new Date(NOW - 7 * 60000).toISOString(),
-      lastResponseAt: new Date(NOW - 7 * 60000).toISOString(),
+      contextTokens: 310000,
+      windowEndsAt: new Date(NOW + 60000).toISOString(),
+      lastValidPingAt: new Date(NOW - 20000).toISOString(),
     }),
     config,
     nowMs: NOW,
   });
-  assert.notEqual(coldCache.reason, 'heavy_hot_compaction', 'a cold cache is never compacted');
+  assert.notEqual(overCliffSlot.action, 'compact', '>=300K over-cliff context must never trigger last_hot_slot');
 
-  const small = decide({
-    record: rec({ contextTokens: 200000, lastValidPingAt: new Date(NOW - 140000).toISOString(), settledAt: new Date(NOW - 7 * 60000).toISOString(), lastResponseAt: new Date(NOW - 7 * 60000).toISOString() }),
+  const unknownTouchSlot = decide({
+    record: rec({
+      contextTokens: 240000,
+      windowEndsAt: new Date(NOW + 60000).toISOString(),
+      lastValidPingAt: null,
+      lastTouchAt: null,
+      lastResponseAt: null,
+      settledAt: null,
+    }),
     config,
     nowMs: NOW,
   });
-  assert.notEqual(small.reason, 'heavy_hot_compaction', 'under the heavy threshold it keeps warming');
+  assert.notEqual(unknownTouchSlot.action, 'compact', 'unknown lastTouch must never be assumed physicallyHot');
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -403,14 +401,17 @@ test('UI prefers live dual quota and renders distinct reasons; config and compac
   const raw = { accountHash: state.accountHash, models: [{ model: record.model, label: record.modelLabel, rawFraction: 0.5 }] };
   const quota = quotaWithGroups(raw, state);
   assert.equal(quotaWithGroups({ ...raw, accountHash: 'other' }, state).models[0].remainingFraction, undefined);
-  const patch = { heavyCompactMinTokens: 350000, heavyCompactIdleMinutes: 10 };
-  assert.equal(validatePatch(patch).ok, true);
-  const build = () => buildUiState({ state, now: NOW, quota, config: { ...config, minQuotaPercent: 4, ...patch } });
+  const rawPatch = { heavyCompactMinTokens: 240000, heavyCompactIdleMinutes: 10 };
+  const checked = validatePatch(rawPatch);
+  assert.equal(checked.ok, true);
+  assert.deepEqual(checked.patch, { heavyCompactMinTokens: 240000 });
+  const build = () => buildUiState({ state, now: NOW, quota, config: { ...config, minQuotaPercent: 4, ...checked.patch } });
   const ui = build();
   assert.match(ui.view.modelText, /额度 24% \(5h 60% · 7天 24%\)/);
-  assert.equal(ui.view.nextPingMs, 50000);
+  assert.equal(ui.view.nextPingAtMs, NOW + 50000);
   assert.equal(ui.view.canHotCompact, true);
-  assert.deepEqual({ heavyCompactMinTokens: ui.config.heavyCompactMinTokens, heavyCompactIdleMinutes: ui.config.heavyCompactIdleMinutes }, patch);
+  assert.equal(ui.config.heavyCompactMinTokens, 240000);
+  assert.equal('heavyCompactIdleMinutes' in ui.config, false);
   assert.equal((await act('compact-now')).ok, true);
   assert.deepEqual(calls, ['mock']);
   record.state = 'TRIPPED';
@@ -517,7 +518,7 @@ test('v6 clears old marginal-cost trips without reviving expired windows or clea
     cold: { ...base, windowEndsAt: new Date(NOW - 1).toISOString() },
     guard: { ...base, tripReason: 'budget_floor' },
   } }, NOW);
-  assert.equal(state.version, 9);
+  assert.equal(state.version, 10);
   assert.equal(state.conversations.warm.state, 'WARM');
   assert.equal(state.conversations.cold.state, 'HIBERNATING');
   assert.equal(state.conversations.cold.tripReason, null);
@@ -684,11 +685,10 @@ function uiOf(record) {
   });
 }
 
-test('an expired window is never described as warming', () => {
-  const ui = uiOf(rec({ windowEndsAt: new Date(NOW - 4 * 3600000).toISOString() }));
+test('an expired window carries its past windowEndsAtMs so client never renders live warming', () => {
+  const ui = uiOf(rec({ state: 'HIBERNATING', windowEndsAt: new Date(NOW - 4 * 3600000).toISOString() }));
   assert.equal(ui.view.warming, false);
-  assert.equal(ui.view.remainingText, '无需保活');
-  assert.equal(ui.view.warmText, '无需保活');
+  assert.equal(ui.view.windowEndsAtMs, NOW - 4 * 3600000);
   assert.equal(ui.capsule.text.includes('保温'), false, 'no 保温 0分 line');
 });
 
@@ -698,20 +698,19 @@ test('an awaiting-warm conversation is not described as warming', () => {
   assert.equal(ui.view.notice.kind, 'account');
 });
 
-test('a four-hour-old cache is shown as cold, with the last hit as a footnote', () => {
+test('a four-hour-old hibernated cache is shown as cold and never claims a live hit rate', () => {
   const ui = uiOf(rec({
+    state: 'HIBERNATING',
     lastHitRate: 0.99,
     lastPingAt: new Date(NOW - 4 * 3600000).toISOString(),
     lastValidPingAt: new Date(NOW - 4 * 3600000).toISOString(),
     settledAt: new Date(NOW - 4 * 3600000).toISOString(),
   }));
   assert.equal(ui.view.physicallyHot, false);
-  assert.equal(ui.view.cacheText, '已冷却');
-  assert.equal(ui.view.cacheSub, '上次命中 99%');
   assert.equal(ui.view.hitText, '—', 'the pill does not claim a live hit rate');
 });
 
-test('a physically warm cache shows the hit rate and the countdown', () => {
+test('a physically warm cache exposes hitText and immutable nextPingAtMs', () => {
   const ui = uiOf(rec({
     lastHitRate: 0.99,
     turnHitRate: 0.98,
@@ -721,8 +720,8 @@ test('a physically warm cache shows the hit rate and the countdown', () => {
     settledAt: new Date(NOW - 60000).toISOString(),
   }));
   assert.equal(ui.view.physicallyHot, true);
-  assert.equal(ui.view.cacheText, '99% 命中');
-  assert.match(ui.view.cacheSub, /^\d\d:\d\d 后续命$/);
+  assert.equal(ui.view.hitText, '99%');
+  assert.equal(ui.view.nextPingAtMs, NOW + 50000);
 });
 
 test('a transient send_error retries quickly while hot instead of sleeping a full interval', async () => {
@@ -866,12 +865,13 @@ test('missing usage telemetry on an ok ping never poisons TTL or stalls lastTouc
 });
 
 test('per-window customWarmMinutes overrides global default independently per conversation', async () => {
-  const { createApi, createActions } = await import('../src/api.mjs');
+  const { createActions, syncDefaultWarmWindows } = await import('../src/actions.mjs');
   const { effectiveWarmMinutes } = await import('../src/ttl.mjs');
   const { startWindow } = await import('../src/scheduler.mjs');
+  const { setConfig } = await import('../src/state.mjs');
 
   const state = {
-    version: 6,
+    version: 10,
     armed: true,
     viewCascadeId: 'cid-a',
     activeCascadeId: 'cid-a',
@@ -883,25 +883,19 @@ test('per-window customWarmMinutes overrides global default independently per co
     },
   };
   const readConfig = () => normalizeConfig(state.config);
-  const api = createApi({
-    readState: () => state,
-    readConfig,
-    persist: () => {},
-    act: createActions({ readState: () => state, readConfig, persist: () => {}, now: () => NOW }),
-    now: () => NOW,
-  });
+  const act = createActions({ readState: () => state, readConfig, persist: () => {}, now: () => NOW });
 
   // Set cid-a independently to 90 min; cid-b stays on global default 45 min.
-  const r1 = await api({ method: 'POST', path: '/api/action', body: { action: 'set-warm-minutes', cascadeId: 'cid-a', minutes: 90 } });
-  assert.equal(r1.status, 200);
+  const r1 = await act('set-warm-minutes', { cascadeId: 'cid-a', minutes: 90 });
+  assert.equal(r1.ok, true);
   assert.equal(state.conversations['cid-a'].customWarmMinutes, 90);
   assert.equal(effectiveWarmMinutes(state.conversations['cid-a'], readConfig()), 90);
   assert.equal(effectiveWarmMinutes(state.conversations['cid-b'], readConfig()), 45);
   assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 90 * 60000);
 
   // Changing global default to 30 min updates cid-b immediately, but leaves cid-a at 90 min.
-  const r2 = await api({ method: 'POST', path: '/api/config', body: { patch: { targetWarmMinutes: 30 } } });
-  assert.equal(r2.status, 200);
+  setConfig(state, { targetWarmMinutes: 30 });
+  syncDefaultWarmWindows(state, readConfig(), NOW);
   assert.equal(Date.parse(state.conversations['cid-b'].windowEndsAt), NOW + 30 * 60000);
   assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 90 * 60000);
 
@@ -910,8 +904,8 @@ test('per-window customWarmMinutes overrides global default independently per co
   assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 1000 + 90 * 60000);
 
   // Resetting cid-a back to default (minutes: null) follows the global default again.
-  const r3 = await api({ method: 'POST', path: '/api/action', body: { action: 'set-warm-minutes', cascadeId: 'cid-a', minutes: null } });
-  assert.equal(r3.status, 200);
+  const r3 = await act('set-warm-minutes', { cascadeId: 'cid-a', minutes: null });
+  assert.equal(r3.ok, true);
   assert.equal(state.conversations['cid-a'].customWarmMinutes, null);
   assert.equal(effectiveWarmMinutes(state.conversations['cid-a'], readConfig()), 30);
   assert.equal(Date.parse(state.conversations['cid-a'].windowEndsAt), NOW + 30 * 60000);
@@ -1321,7 +1315,7 @@ test('runPing anchors lastTouchAt and nextPingAt on post-I/O server completion i
 
 test('v8 migration upgrades legacy 60 s pingSettleTimeoutMs to 120 s while keeping custom overrides', () => {
   const migrated = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 60000 } }, NOW);
-  assert.equal(migrated.version, 9);
+  assert.equal(migrated.version, 10);
   assert.equal(migrated.config.pingSettleTimeoutMs, 120000);
 
   const custom = normalizeState({ version: 7, config: { pingSettleTimeoutMs: 95000 } }, NOW);
@@ -1360,8 +1354,8 @@ test('UI labels above-gate hibernated sessions truthfully instead of saying 免�
 
   assert.equal(ui.view.warming, false);
   assert.equal(ui.view.contextLabel, '已达标 · 已休眠');
-  assert.equal(ui.view.remainingValue, '已休眠');
-  assert.equal(ui.view.warmText, '续命超时休眠');
+  assert.equal(ui.view.hibernatedAboveGate, true);
+  assert.equal(ui.view.hibernateLabel, '续命超时休眠');
   assert.equal(ui.capsule.text, '119K · 已休眠');
   assert.ok(ui.view.notice?.text?.includes('续命等待超时'));
 });
@@ -1552,7 +1546,7 @@ test('repeated loadCodeAssist EOF retries across the entire hot window instead o
   assert.equal(conv.hibernateReason, 'network_offline');
 
   const ui = buildUiState({ state, config: cfg, now: clock + 1000 });
-  assert.equal(ui.view.warmText, '断网冷却休眠');
+  assert.equal(ui.view.hibernateLabel, '断网冷却休眠');
   assert.ok(ui.view.notice?.text?.includes('断网/上游不可达'));
   assert.equal(
     summarizeAudit({ type: 'ping', ok: false, reason: 'send_error', errorKind: 'network', error: 'loadCodeAssist: EOF' }),
@@ -1948,7 +1942,7 @@ test('v9 migration rescues Neon learner trapped at 60 s and marks saved cascadeC
     },
   }, NOW);
 
-  assert.equal(migrated.version, 9);
+  assert.equal(migrated.version, 10);
   assert.equal(migrated.learners.MODEL_PLACEHOLDER_M532.ttlMs, 165000);
   assert.equal(migrated.learners.MODEL_PLACEHOLDER_M532.coldGapMs, null);
   assert.equal(migrated.conversations['cid-trapped'].ttlMs, 165000);
@@ -2104,14 +2098,13 @@ test('evictionRewarmed cold ping still trips marginal_cost when settled quota dr
   assert.equal(conv.tripReason, 'marginal_cost');
 });
 
-test('failed heavy compaction does not arm bogus handoff or loop, and fast pool pings execute before slow compacts', async () => {
+test('failed last_hot_slot compaction does not arm bogus handoff or loop, and fast pool pings execute before slow compacts', async () => {
   const cfg = normalizeConfig({
     targetWarmMinutes: 45,
     warmMinTokens: 100000,
     hotCompactEnabled: true,
     hotCompactMinTokens: 200000,
     heavyCompactMinTokens: 260000,
-    heavyCompactIdleMinutes: 5,
     compactTimeoutMs: 2000,
     pingSettleTimeoutMs: 2000,
     pollIntervalMs: 1000,
@@ -2123,7 +2116,7 @@ test('failed heavy compaction does not arm bogus handoff or loop, and fast pool 
     config: cfg,
     learners: {},
     conversations: {
-      // Conversation A is newer (lastUserInputTime) and due for heavy_hot_compaction (331K, idle 6 min).
+      // Conversation A is newer (lastUserInputTime) and due for last_hot_slot (265K < 300K, 60s left in window).
       'cid-compact-a': rec({
         cascadeId: 'cid-compact-a',
         status: 'CASCADE_RUN_STATUS_IDLE',
@@ -2138,9 +2131,9 @@ test('failed heavy compaction does not arm bogus handoff or loop, and fast pool 
         ttlMs: 165000,
         pingIntervalMs: 140000,
         nextPingAt: new Date(NOW + 80000).toISOString(),
-        windowEndsAt: new Date(NOW + 39 * 60000).toISOString(),
-        expiringAt: new Date(NOW + 37 * 60000).toISOString(),
-        contextTokens: 331000,
+        windowEndsAt: new Date(NOW + 60000).toISOString(),
+        expiringAt: new Date(NOW - 1000).toISOString(),
+        contextTokens: 265000,
         handoffMessage: '',
         cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M532', toolConfig: {} } },
       }),
@@ -2204,7 +2197,7 @@ test('failed heavy compaction does not arm bogus handoff or loop, and fast pool 
   const convA = state.conversations['cid-compact-a'];
   assert.equal(convA.handoffMessage, '', 'failed compact must never arm bogus handoffMessage on an uncompacted session');
   assert.equal(convA.compactFailedAtStepIndex, 50, 'records failed stepCount so decide() does not infinite-loop');
-  assert.equal(convA.state, SCHEDULER_STATE.WARM, 'still-hot heavy session stays WARM instead of prematurely hibernating');
+  assert.equal(convA.state, SCHEDULER_STATE.HIBERNATING, 'failed last_hot_slot transitions cleanly to HIBERNATING');
   assert.notEqual(
     decide({ record: convA, config: cfg, nowMs: NOW + 10000 }).action,
     'compact',
@@ -2212,14 +2205,13 @@ test('failed heavy compaction does not arm bogus handoff or loop, and fast pool 
   );
 });
 
-test('heavy conversation waiting on background task (notFullyIdle / backgroundTaskCount > 0) keeps warming via pings, never auto-compacts mid-wait, guards post-exit wakeup grace, and compacts only after true idle', async () => {
+test('conversation waiting on background task (notFullyIdle / backgroundTaskCount > 0) keeps warming via pings, never auto-compacts mid-wait, guards post-exit wakeup grace, and compacts only in last_hot_slot after true idle', async () => {
   const cfg = normalizeConfig({
     targetWarmMinutes: 45,
     warmMinTokens: 100000,
     hotCompactEnabled: true,
     hotCompactMinTokens: 160000,
-    heavyCompactMinTokens: 260000,
-    heavyCompactIdleMinutes: 5,
+    heavyCompactMinTokens: 230000,
     compactTimeoutMs: 4000,
     pingSettleTimeoutMs: 4000,
     pollIntervalMs: 1000,
@@ -2239,7 +2231,6 @@ test('heavy conversation waiting on background task (notFullyIdle / backgroundTa
         modelLabel: 'Gemini Neon (XHigh)',
         stepCount: 3243,
         lastUserInputStepIndex: 3144,
-        // User last spoke 20 min ago; agent parked 8 min ago waiting on background review (well past 5m heavyCompactIdleMinutes).
         lastUserInputTime: new Date(NOW - 20 * 60000).toISOString(),
         settledAt: new Date(NOW - 8 * 60000).toISOString(),
         lastResponseAt: new Date(NOW - 8 * 60000).toISOString(),
@@ -2248,9 +2239,9 @@ test('heavy conversation waiting on background task (notFullyIdle / backgroundTa
         ttlMs: 190000,
         pingIntervalMs: 161500,
         nextPingAt: new Date(NOW - 2000).toISOString(),
-        windowEndsAt: new Date(NOW + 2 * 60000).toISOString(), // even inside last_hot_slot!
+        windowEndsAt: new Date(NOW + 2 * 60000).toISOString(), // inside last_hot_slot!
         expiringAt: new Date(NOW + 60000).toISOString(),
-        contextTokens: 333888,
+        contextTokens: 265888,
         cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', toolConfig: {} } },
       }),
     },
@@ -2329,18 +2320,17 @@ test('heavy conversation waiting on background task (notFullyIdle / backgroundTa
   assert.equal(conv.waitingOnBackground, false);
   assert.equal(sentActions.length, 1, 'must hold off during post-background wakeup settle grace');
 
-  // 3. 30 s after background exit (still < 5 min since `lastBackgroundActiveAt`): still does NOT
-  //    heavy-compact prematurely; keeps cache warm via ping.
+  // 3. 30 s after background exit with 30 min window remaining: keeps cache warm via ping (no short-idle steal-compact).
   const t30s = tExit + 30000;
   const r3 = await tick({ ls, state, config: cfg, now: t30s, save: false, reload: false, audit: false });
   assert.equal(r3.action, 'ping');
   assert.deepEqual(sentActions, ['ping', 'ping']);
 
-  // 4. Once 5 full minutes of TRUE full idleness have elapsed after background tasks ended (while cache
-  //    was kept hot by pings), `heavy_hot_compaction` finally compacts cleanly!
-  conv.lastValidPingAt = new Date(tExit + 5 * 60000 - 30000).toISOString();
-  conv.lastTouchAt = conv.lastValidPingAt;
+  // 4. Once window reaches `last_hot_slot` after background tasks ended (while cache was kept hot by pings), compacts cleanly!
   const tTrueIdle = tExit + 5 * 60000 + 5000;
+  conv.lastValidPingAt = new Date(tTrueIdle - 35000).toISOString();
+  conv.lastTouchAt = conv.lastValidPingAt;
+  conv.windowEndsAt = new Date(tTrueIdle + 60000).toISOString();
   const r4 = await tick({ ls, state, config: cfg, now: tTrueIdle, save: false, reload: false, audit: false });
   assert.equal(r4.action, 'compact');
   assert.equal(r4.ok, true);

@@ -33,16 +33,27 @@ test('a lock left by a dead process is reclaimed', () => {
   assert.equal(readLock(file).pid, 333333);
 });
 
-test('a stale heartbeat is reclaimed even when the pid looks alive', () => {
+test('live PID holder is NEVER preempted by idle heartbeat age; only dead or PID-less stale lock is reclaimed', () => {
   const now = Date.UTC(2026, 11, 8);
   const file = lockFile();
   fs.writeFileSync(file, JSON.stringify({
     pid: 999,
-    label: 'zombie',
+    label: 'idle-sidecar',
+    startedAt: new Date(now - 3600000).toISOString(),
+    heartbeatAt: new Date(now - 900000).toISOString(),
+  }));
+
+  assert.equal(isStale(readLock(file), { now, staleMs: 90000, isAliveImpl: () => true }), false);
+  const blocked = acquireLock(file, { pid: 444444, now, staleMs: 90000, isAliveImpl: () => true });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.reason, 'held');
+
+  // Legacy/PID-less lock with stale heartbeat IS still reclaimed
+  fs.writeFileSync(file, JSON.stringify({
+    label: 'orphan',
     startedAt: new Date(now - 3600000).toISOString(),
     heartbeatAt: new Date(now - 600000).toISOString(),
   }));
-
   assert.equal(isStale(readLock(file), { now, staleMs: 90000, isAliveImpl: () => true }), true);
   const taken = acquireLock(file, { pid: 444444, now, staleMs: 90000, isAliveImpl: () => true });
   assert.equal(taken.ok, true);

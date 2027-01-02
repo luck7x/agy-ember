@@ -142,7 +142,7 @@ test('a streaming PLANNER_RESPONSE waits for modelUsage before reverting', async
     stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
   });
   assert.equal(result.ok, true);
-  assert.equal(polls, 2, 'must wait for modelUsage instead of reverting on the bare streaming step');
+  assert.equal(polls, 4, '2 settle polls (waits for modelUsage) + 2 E02 pre-revert safety reads');
   assert.equal(result.usage.cacheReadTokens, '167490');
 });
 
@@ -279,7 +279,7 @@ test('SDK PreInvocation system message does not falsely abort ping revert, while
     async sendUserCascadeMessage(body) { this.sent.push(body); },
     async getTrajectorySteps() {
       stepCalls += 1;
-      if (stepCalls === 1) {
+      if (stepCalls <= 3) {
         return {
           steps: [
             { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
@@ -483,4 +483,50 @@ test('mid-ping ERROR_EFFECT_RETRY_TRANSIENT cancels the 7-minute retry loop with
   assert.equal(result.reverted, true, 'must erase the Reply OK only bubble after cancelling retries');
   assert.equal(result.dirtyTail, 0);
   assert.equal(ls.reverted.length, 1);
+});
+
+test('E02 & E09: attempt-0 revert aborts when user turn lands right after settle, and same-model thinkingLevel change invalidates template', async () => {
+  // E09: same model, different thinkingLevel -> stale template discarded
+  const tpl = {
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_M532', thinkingLevel: 'THINKING_LEVEL_HIGH' } },
+    clientType: 'CLIENT_TYPE_CHAT',
+  };
+  const updatedCfg = { plannerConfig: { planModel: 'MODEL_M532', thinkingLevel: 'THINKING_LEVEL_LOW' } };
+  const req = pingRequest({ cascadeId: 'cid-1', config, cascadeConfig: updatedCfg, template: tpl });
+  assert.equal(req.cascadeConfig.plannerConfig.thinkingLevel, 'THINKING_LEVEL_LOW');
+  assert.equal(req.clientType, undefined);
+
+  // E02: user speaks in the tiny window between modelUsage observation and attempt-0 revert
+  let trajReads = 0;
+  const ls = {
+    sent: [],
+    reverted: [],
+    async sendUserCascadeMessage(b) { this.sent.push(b); },
+    async getTrajectorySteps() {
+      return {
+        steps: [
+          { type: STEP.USER_INPUT, userInput: { items: [{ text: config.pingText }] } },
+          { type: STEP.PLANNER_RESPONSE, metadata: { modelUsage: { inputTokens: '1000', cacheReadTokens: '150000' } } },
+        ],
+      };
+    },
+    async getAllCascadeTrajectories() {
+      trajReads += 1;
+      // User's new message moved lastUserInputStepIndex from 5 (our ping) to 7 right before revert!
+      return {
+        trajectorySummaries: {
+          'cid-1': { stepCount: trajReads === 1 ? 7 : 8, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 7 },
+        },
+      };
+    },
+    async revertToCascadeStep(b) { this.reverted.push(b); },
+  };
+
+  const res = await pingConversation({
+    ls, cascadeId: 'cid-1', config, cascadeConfig: { plannerConfig: { planModel: 'M' } },
+    stepCountBefore: 5, now: fakeClock(), sleepImpl: async () => {},
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'user_interrupted');
+  assert.equal(ls.reverted.length, 0, 'must abort attempt-0 revert before deleting user turn');
 });

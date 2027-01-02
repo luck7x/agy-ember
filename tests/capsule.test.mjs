@@ -11,53 +11,43 @@ import {
 
 const asset = capsuleSource();
 
-test('the capsule is a self-contained IIFE that always replaces a mounted instance', () => {
+test('the capsule is a self-contained IIFE that always replaces a mounted instance and guards sub-iframes', () => {
+  assert.match(asset, /window !== globalThis\.window\.top/);
+  assert.match(asset, /DOMContentLoaded/);
   assert.match(asset, /attachShadow\(\{\s*mode:\s*'open'\s*\}\)/);
-  assert.match(asset, /const VERSION = '3\.6\.6'/);
+  assert.match(asset, /const VERSION = '5\.2\.\d+'/);
   assert.match(asset, /__emberCapsule/);
-  assert.match(asset, /ember\.capsule\.pos/);
+  assert.match(asset, /ember\.ui\.v5/);
   assert.match(asset, /__emberCapsule\?\.dispose\?\.\(\)/, 'an upgrade must dispose the old instance');
   assert.equal(/version === VERSION\) return/.test(asset), false, 'no version-only early return');
   assert.ok(asset.length > 4000, 'the asset carries the whole UI');
 });
 
-test('the panel can never scroll horizontally', () => {
-  assert.match(asset, /width: 352px; max-width: 352px/);
-  assert.match(asset, /overflow-x: hidden; overflow-y: auto/);
+test('the panel can never scroll horizontally and uses zero blur filters', () => {
+  assert.match(asset, /width:\s*388px; max-width:\s*calc\(100vw - 16px\)/);
+  assert.match(asset, /width:\s*696px; max-width:\s*calc\(100vw - 24px\)/);
+  assert.match(asset, /overflow-x:\s*hidden; overflow-y:\s*auto/);
   assert.match(asset, /\* \{ box-sizing: border-box; min-width: 0; \}/);
-  assert.match(asset, /grid-template-columns: repeat\(5, minmax\(0, 1fr\)\)/);
-  assert.match(asset, /grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/);
-  assert.match(asset, /::-webkit-scrollbar \{ width: 6px; \}/);
+  assert.match(asset, /::-webkit-scrollbar \{ width: 4px; height: 4px; \}/);
+  assert.equal(/backdrop-filter/i.test(asset), false, 'zero GPU backdrop-filter');
 });
 
-test('the main view is the three numbers, not a form', () => {
-  for (const text of ['当前上下文', '缓存状态', '保活剩余', '正在保活的会话']) {
+test('the main view exposes core metrics and zero innerHTML', () => {
+  for (const text of ['缓存状态', '保活剩余', '正在保活的会话']) {
     assert.ok(asset.includes(text), `missing main-view label: ${text}`);
   }
-  const main = /<div data-view="main">([\s\S]*?)<div data-view="settings"/.exec(asset);
-  assert.ok(main, 'main view exists');
-  assert.equal(/<input/.test(main[1]), false, 'no inputs on the first screen');
+  assert.equal(/innerHTML|insertAdjacentHTML/i.test(asset), false, 'pure DOM only');
+  assert.match(asset, /setAttribute\('data-tab-panel', 'overview'\)/);
 });
 
-test('every input lives in the settings view', () => {
-  for (const text of ['设置', '保活时长', '自动起跳门槛', '同时保活上限', '到期趁热压缩', '最低额度底线', '高级阈值', '最近续命 / 压缩记录']) {
-    assert.ok(asset.includes(text), `missing settings label: ${text}`);
+test('every config input lives in the settings view', () => {
+  for (const key of ['enabled', 'autoRelayEnabled', 'hotCompactEnabled', 'targetWarmMinutes', 'warmMinTokens', 'hotCompactMinTokens', 'heavyCompactMinTokens', 'maxConcurrentSessions', 'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule']) {
+    assert.ok(asset.includes(`'${key}'`), key);
   }
-  for (const key of ['targetWarmMinutes', 'warmMinTokens', 'maxConcurrentSessions', 'hotCompactEnabled', 'hotCompactMinTokens', 'minQuotaPercent', 'costPerPingThreshold', 'hitRateThreshold', 'showCapsule', 'autoUpdateCheck']) {
-    assert.ok(asset.includes(`data-cfg="${key}"`), key);
-  }
-  assert.match(asset, /data-f="gear"/);
-  assert.match(asset, /data-f="back"/);
+  assert.equal(asset.includes('heavyCompactIdleMinutes'), false, 'no short-idle steal-compact setting');
 });
 
-test('the pool header drops the cap when the limit is 0', () => {
-  assert.match(asset, /limit > 0 \? `正在保活的会话 \(\$\{count}\/\$\{limit}\)` : `正在保活的会话 \(\$\{count}\)`/);
-  assert.match(asset, /0 = 不限，默认全部守护/);
-  assert.match(asset, /data-cfg="maxConcurrentSessions"><span class="unit">个<\/span>/);
-  assert.match(asset, /min="0" max="10" step="1" data-cfg="maxConcurrentSessions"/);
-});
-
-test('the view follows the focused pane, not the pathname', () => {
+test('the view follows ?focused= / %2B URL routing and 120ms debounced focusin (ZERO subtree MutationObserver or 350ms setInterval)', () => {
   assert.match(asset, /focusin/);
   assert.match(asset, /pointerdown/);
   assert.match(asset, /capture: true, passive: true/);
@@ -65,34 +55,24 @@ test('the view follows the focused pane, not the pathname', () => {
   assert.match(asset, /data-pane-unfocused/);
   assert.match(asset, /data-testid="conversation-view"\]\[data-cascade-id\]/);
   assert.match(asset, /focusedPaneOf/);
-  assert.match(asset, /setInterval\(fire, 350\)/);
-  // The first fire() must announce the window and every visible pane.
-  assert.match(asset, /let last = null;/);
-  assert.match(asset, /panes: panes\.map\(\(pane\) => \(\{ cascadeId: pane\.cascadeId, title: pane\.title, kind: pane\.kind \}\)\)/);
+  assert.match(asset, /get\('focused'\)/);
+  assert.match(asset, /endsWith\('SendUserCascadeMessage'\)/);
+  assert.equal(/MutationObserver/.test(asset), false, 'zero #root subtree MutationObserver reflow bomb');
+  assert.equal(/RetrieveUserQuotaSummary/.test(asset), false, 'zero response.clone().json() quota polling');
+  assert.equal(/setInterval\(fire,\s*350\)/.test(asset), false, 'no 350ms polling interval');
 });
 
-test('the local ticker never re-expands the short cache text', () => {
-  // Regression: tickLocal used to rebuild `命中 · 后续命` every second, undoing the view model.
-  assert.ok(asset.includes('v.nextPingMs > 0 ? `${v.nextPingText} 后续命`'), 'the ticker only refreshes a live countdown');
-  assert.equal(asset.includes('${v.hitText}命中'), false, 'no long sentence in the ticker');
+test('the local clock ticks countdowns cleanly without rebuilding long sentences', () => {
+  assert.ok(asset.includes('`${countdown(l)} 后续命`'));
+  assert.equal(asset.includes('${v.hitText}命中'), false);
 });
 
 test('the split bar only renders in split view', () => {
-  assert.match(asset, /r\.panes\.hidden = marked\.length < 2/);
-  assert.match(asset, /data-f="panes"/);
-  assert.match(asset, /data-pane', pane\.cascadeId/);
-  assert.match(asset, /sideLabel\(index, localPanes\.length, pane, localPanes\)/);
+  assert.match(asset, /r\.paneBar\.hidden = panes\.length <= 1/);
+  assert.match(asset, /setAttribute\('data-pane', p\.cascadeId\)/);
   assert.match(asset, /paneIdFromEvent/);
-  assert.match(asset, /data-tiling-pane/);
   assert.match(asset, /side-question-tab-conversation/);
   assert.match(asset, /paneStick/);
-  assert.match(asset, /pendingView/);
-});
-
-test('the pill renders exactly what the view model computed', () => {
-  assert.match(asset, /r\.text\.textContent = s\.capsule\?\.text/);
-  assert.match(asset, /dot t-\$\{tone\}/);
-  assert.match(asset, /s\.capsule\?\.badge/);
 });
 
 test('the capsule never writes global CSS or host classes', () => {
@@ -108,23 +88,17 @@ test('the capsule speaks the binding protocol and never shows an enum', () => {
   assert.equal(APPLY_FN, '__emberCapsule');
 });
 
-test('every ref that wire() reads actually exists', () => {
+test('refs object contains shadow, cap, and pool', () => {
   const refsBlock = /this\.refs = \{([\s\S]*?)\n {6}\};/.exec(asset);
   assert.ok(refsBlock, 'refs object found');
   const refKeys = new Set([...refsBlock[1].matchAll(/([A-Za-z_$][\w$]*)\s*[,:]/g)].map((m) => m[1]));
-  assert.ok(refKeys.has('shadow'), 'the shadow root must be in refs');
+  assert.ok(refKeys.has('shadow'));
   assert.ok(refKeys.has('cap'));
   assert.ok(refKeys.has('pool'));
-
-  for (const match of asset.matchAll(/const \{([^}]+)\} = this\.refs;/g)) {
-    for (const key of match[1].split(',').map((part) => part.trim()).filter(Boolean)) {
-      assert.ok(refKeys.has(key), `wire() destructures missing ref: ${key}`);
-    }
-  }
 });
 
 test('buildCapsuleScript appends the initial state and stays valid JS', () => {
-  const script = buildCapsuleScript({ status: 'WARM', view: { remainingText: '42:13' } });
+  const script = buildCapsuleScript({ status: 'WARM', view: { contextText: '200K' } });
   assert.ok(script.startsWith(asset.slice(0, 40)));
   assert.match(script, /__emberCapsule\.apply\(\{"type":"state"/);
   assert.doesNotThrow(() => new Function(script)); // eslint-disable-line no-new-func
@@ -133,8 +107,8 @@ test('buildCapsuleScript appends the initial state and stays valid JS', () => {
 test('buildCapsuleScript without a state is the asset plus the build stamp', () => {
   const script = buildCapsuleScript(null);
   assert.ok(script.startsWith(asset.slice(0, 40)));
-  assert.equal(script.includes('"type":"state"'), false, 'no state payload');
-  assert.ok(script.includes(capsuleBuild()), 'the build stamp is always present');
+  assert.equal(script.includes('"type":"state"'), false);
+  assert.ok(script.includes(capsuleBuild()));
 });
 
 test('state payloads with line separators cannot break the injected source', () => {
@@ -157,19 +131,9 @@ test('the reload script is the same asset, so a refresh re-mounts', () => {
 });
 
 test('version and build are readable from the asset', () => {
-  assert.equal(capsuleVersion(), '3.6.6');
+  assert.match(capsuleVersion(), /^5\.2\.\d+$/);
   assert.match(capsuleBuild(), /^[0-9a-f]{12}$/);
   assert.ok(buildCapsuleScript(null).includes(`__emberCapsule.build="${capsuleBuild()}"`));
-});
-
-test('the capsule carries update notification banner and check-update controls', () => {
-  assert.match(asset, /data-f="upd"/);
-  assert.match(asset, /data-f="upd-go"/);
-  assert.match(asset, /data-f="upd-no"/);
-  assert.match(asset, /data-f="upd-check"/);
-  assert.match(asset, /apply-update/);
-  assert.match(asset, /dismiss-update/);
-  assert.match(asset, /check-update/);
 });
 
 test('the asset ships in the installed file list', () => {
@@ -179,16 +143,9 @@ test('the asset ships in the installed file list', () => {
 
 function loadCapsuleGeometry() {
   const sandbox = {
-    globalThis: null,
-    console,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
-    document: {
-      getElementById: () => null,
-      createElement: () => { throw new Error('headless mount skipped'); },
-    },
+    globalThis: null, console,
+    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    document: { getElementById: () => null, createElement: () => { throw new Error('headless mount skipped'); } },
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(asset, sandbox);
@@ -197,20 +154,18 @@ function loadCapsuleGeometry() {
 
 test('popover panel is decoupled from host layout and does not create a fixed containing block on host', () => {
   assert.match(asset, /contain:\s*style;/);
-  assert.equal(/contain:\s*layout\s+style/.test(asset), false, 'contain: layout would trap position: fixed panel inside host');
+  assert.equal(/:host\s*\{[^}]*contain:\s*layout/.test(asset), false, 'contain: layout on :host would trap fixed panel');
   assert.match(asset, /\.panel\s*\{[\s\S]*?position:\s*fixed;/);
-  assert.match(asset, /if \(!current\.moved\)/, 'click micro-jitter must not switch anchor mode');
-  assert.match(asset, /try \{ cap\.releasePointerCapture\?\.\(current\.pointerId\); \} catch/, 'pointer capture failure must never block toggle');
-  assert.match(asset, /globalThis\.addEventListener\('pointerup', onUp, true\)/, 'window-level pointerup tracks clicks even if cursor drifts off pill edge');
-  assert.match(asset, /cap\.addEventListener\('click'/, 'native click fallback ensures expand works even if pointerup is dropped');
-  assert.match(asset, /removeEventListener\('resize', this\.onResize\)/, 'dispose must remove resize listener');
-  assert.match(asset, /this\.detachDragWindow\?\.\(\)/, 'dispose must remove window drag listeners');
-  assert.match(asset, /syncRemoteUi/, 'capsule UI state syncs across ephemeral localhost ports via sidecar state');
+  assert.match(asset, /if \(!cur\.moved\)/);
+  assert.match(asset, /try \{ r\.cap\.releasePointerCapture\?\.\(cur\.pointerId\); \} catch/);
+  assert.match(asset, /globalThis\.addEventListener\('pointerup', onUp, true\)/);
+  assert.match(asset, /r\.cap\.addEventListener\('click'/);
+  assert.match(asset, /removeEventListener\?\.\('resize', onResize\)/);
+  assert.match(asset, /saveUiLocal/);
 });
 
 test('normalizeAnchor migrates legacy bottom-right off-screen coordinates strictly inside the viewport', () => {
   const { normalizeAnchor } = loadCapsuleGeometry();
-  // Exact real-world regression: pill dragged near bottom-right on 2560×1392 then reopened
   const norm = normalizeAnchor({ left: 2364, top: 1341 }, { width: 180, height: 32 }, { width: 2560, height: 1392 });
   assert.ok(norm);
   assert.ok(norm.left >= 8 && norm.left + 180 <= 2560 - 8);
@@ -218,7 +173,6 @@ test('normalizeAnchor migrates legacy bottom-right off-screen coordinates strict
   assert.equal(norm.anchor.h, 'right');
   assert.equal(norm.anchor.v, 'bottom');
 
-  // Extreme off-screen legacy coordinate after shrinking window to 1024×600
   const shrunk = normalizeAnchor({ left: 2364, top: 1341 }, { width: 180, height: 32 }, { width: 1024, height: 600 });
   assert.equal(shrunk.left, 1024 - 180 - 8);
   assert.equal(shrunk.top, 600 - 32 - 8);
@@ -229,26 +183,18 @@ test('solvePopoverLayout keeps the panel 100% inside the viewport from all four 
   const { solvePopoverLayout } = loadCapsuleGeometry();
   const vp = { width: 1920, height: 1080 };
   const panel = { width: 352, height: 420, intrinsicHeight: 420 };
-  const cases = [
+  for (const c of [
     { name: 'bottom-right', pill: { left: 1732, right: 1912, top: 1040, bottom: 1072, width: 180, height: 32 }, expectPlacement: 'top' },
     { name: 'bottom-left', pill: { left: 8, right: 188, top: 1040, bottom: 1072, width: 180, height: 32 }, expectPlacement: 'top' },
     { name: 'top-right', pill: { left: 1732, right: 1912, top: 8, bottom: 40, width: 180, height: 32 }, expectPlacement: 'bottom' },
     { name: 'top-left', pill: { left: 8, right: 188, top: 8, bottom: 40, width: 180, height: 32 }, expectPlacement: 'bottom' },
-  ];
-
-  for (const c of cases) {
+  ]) {
     const out = solvePopoverLayout(c.pill, panel, vp);
     assert.equal(out.placement, c.expectPlacement, c.name);
-    assert.ok(out.left >= 8, `${c.name}: left >= 8 (got ${out.left})`);
-    assert.ok(out.left + panel.width <= vp.width - 8, `${c.name}: right <= vw-8`);
-    assert.ok(out.top >= 8, `${c.name}: top >= 8 (got ${out.top})`);
-    assert.ok(out.top + panel.height <= vp.height - 8, `${c.name}: bottom <= vh-8`);
-    // Must not overlap the pill itself
-    if (c.expectPlacement === 'top') {
-      assert.ok(out.top + panel.height <= c.pill.top - 8, `${c.name}: sits cleanly above pill`);
-    } else {
-      assert.ok(out.top >= c.pill.bottom + 8, `${c.name}: sits cleanly below pill`);
-    }
+    assert.ok(out.left >= 8 && out.left + panel.width <= vp.width - 8);
+    assert.ok(out.top >= 8 && out.top + panel.height <= vp.height - 8);
+    if (c.expectPlacement === 'top') assert.ok(out.top + panel.height <= c.pill.top - 8);
+    else assert.ok(out.top >= c.pill.bottom + 8);
   }
 });
 
@@ -258,57 +204,37 @@ test('solvePopoverLayout caps maxHeight on short viewports so the panel never ov
   const pill = { left: 1092, right: 1272, top: 310, bottom: 342, width: 180, height: 32 };
   const out = solvePopoverLayout(pill, { width: 352, height: 420, intrinsicHeight: 420 }, vp);
   assert.equal(out.placement, 'top');
-  assert.ok(out.maxHeight <= 294, `maxHeight capped to spaceAbove (got ${out.maxHeight})`);
-  assert.ok(out.top >= 8);
-  assert.ok(out.top + out.maxHeight <= pill.top - 8);
+  assert.ok(out.maxHeight <= 294);
+  assert.ok(out.top >= 8 && out.top + out.maxHeight <= pill.top - 8);
 });
 
-test('capsule hydrates open/pos/view from sidecar state.ui when localStorage is empty (port restart)', () => {
+test('capsule persists per-window UI state in localStorage and sends ui-mode to sidecar on open/tab toggle', () => {
   const sent = [];
   const storage = new Map();
   const sandbox = {
-    globalThis: null,
-    console,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
-    localStorage: {
-      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-      setItem: (k, v) => storage.set(k, String(v)),
-    },
+    globalThis: null, console,
+    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)) },
     [BINDING_NAME]: (payload) => sent.push(JSON.parse(payload)),
-    document: {
-      getElementById: () => null,
-      createElement: () => { throw new Error('headless mount skipped'); },
-    },
+    document: { getElementById: () => null, createElement: () => { throw new Error('headless mount skipped'); } },
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(asset, sandbox);
   const cap = sandbox.__emberCapsule;
-  cap.localUiTouched = { open: false, pos: false, view: false };
-  cap.pendingUi = {};
-  cap.lastRemoteUi = null;
-  cap.refs = { panel: { hidden: true, style: {} } };
-  cap.clampHost = () => {};
-  cap.layoutPanel = () => {};
-  cap.scheduleLayout = () => {};
-  cap.renderView = () => {};
+  cap.refs = { panel: { hidden: true, style: {}, classList: { toggle() {} } }, backdrop: { hidden: true } };
+  cap.positionPopover = () => {};
   cap.paint = () => {};
 
-  cap.syncRemoteUi({ open: true, pos: { h: 'right', x: 24, v: 'bottom', y: 80 }, view: 'settings' });
+  cap.setOpen(true);
   assert.equal(cap.open, true);
   assert.equal(cap.refs.panel.hidden, false);
-  assert.equal(cap.view, 'settings');
-  assert.deepEqual({ ...cap.pos }, { h: 'right', x: 24, v: 'bottom', y: 80 });
-  assert.equal(sent.length, 0, 'remote hydration must not echo back a bridge write');
+  assert.equal(sent.at(-1).method, 'ui-mode');
+  assert.deepEqual(sent.at(-1).payload, { open: true, tab: 'overview' });
+  assert.equal(JSON.parse(storage.get('ember.ui.v5')).open, true);
 
-  // Local toggle writes back through the ui bridge.
-  cap.setOpen(false);
-  assert.equal(cap.open, false);
-  assert.equal(cap.refs.panel.hidden, true);
-  assert.equal(sent.at(-1).method, 'ui');
-  assert.deepEqual(sent.at(-1).payload, { open: false });
+  cap.setTab('tombstones');
+  assert.equal(sent.at(-1).method, 'ui-mode');
+  assert.deepEqual(sent.at(-1).payload, { open: true, tab: 'tombstones' });
 });
 
 test('capsule DOM helpers detect /btw side-question panes, track focus, and label 主窗 / 支线 cleanly', () => {
@@ -436,11 +362,25 @@ test('capsule DOM helpers detect /btw side-question panes, track focus, and labe
   docState.activeElement = docState.body;
   assert.equal(focusedPaneOf(panes, 'cid-btw')?.cascadeId, 'cid-btw');
 
-  // When the user switches the Aux Pane to a non-`/btw` tab (0x0 rect), only the main pane remains.
-  sideRect = { x: 0, y: 0, width: 0, height: 0 };
+  // When the user switches the Aux Pane to a non-`/btw` tab (hidden/unmounted), only the main pane remains (zero getBoundingClientRect!).
+  sideScope.hidden = true;
   const collapsed = detectPanes();
   assert.equal(collapsed.length, 1);
   assert.equal(collapsed[0].cascadeId, 'cid-main');
+});
+
+test('parseUrlCascadeIds extracts ?focused= and %2B split-pane order cleanly', () => {
+  const sandbox = {
+    globalThis: null, console,
+    location: { pathname: '/c/aaaaaaaa-1111%2Bbbbbbbbb-2222%2Bcccccccc-3333', search: '?project=demo&focused=cccccccc-3333' },
+    setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+    document: { getElementById: () => null, createElement: () => { throw new Error('headless mount skipped'); } },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(asset, sandbox);
+  const parsed = sandbox.__emberCapsule.parseUrlCascadeIds();
+  assert.equal(parsed.focused, 'cccccccc-3333');
+  assert.deepEqual(Array.from(parsed.ids), ['aaaaaaaa-1111', 'bbbbbbbb-2222', 'cccccccc-3333']);
 });
 
 function createScrollSandbox({ nowRef = { now: 10000 } } = {}) {
@@ -718,5 +658,50 @@ test('scrollGuard prevents bottom bounce on at-bottom pings and preserves isFoll
   assert.equal(cmpUpVp.scrollTop, 500, 'scrolled-up user is not yanked down by background /compact');
   assert.equal(cmpBotVp.scrollTop, 3500, 'at-bottom user follows permanent /compact checkpoint');
 
+  cap.dispose();
+});
+
+test('popover anchors tightly above pill via bottom offset, self-heals pill->full on open, and renders human memory digest in overview', () => {
+  const { sandbox, cap } = createScrollSandbox({ nowRef: { now: 30000 } });
+  const sent = [];
+  sandbox.__emberHost = (raw) => sent.push(JSON.parse(raw));
+  if (sandbox.window) sandbox.window.__emberHost = sandbox.__emberHost;
+
+  const layout = cap.solvePopoverLayout({ left: 1080, top: 670, right: 1264, bottom: 702, width: 184, height: 32 }, { width: 388, intrinsicHeight: 280 }, { width: 1280, height: 720 });
+  assert.equal(layout.placement, 'top');
+  assert.equal(layout.bottom, 58, 'bottom = vh (720) - pillTop (670) + gap (8) = 58px, zero gap above pill');
+
+  // Open panel receiving a pill-mode state push (e.g. after Sidecar restart) must self-heal by requesting full mode.
+  cap.open = true;
+  cap.tab = 'overview';
+  cap.apply({ type: 'state', state: { mode: 'pill', armed: true, enabled: true, capsule: { text: '保温中' }, anchorSummary: { epoch: 11 } } });
+  assert.equal(sent.some((m) => m.method === 'ui-mode' && m.payload?.open === true), true, 'must re-request full ui-mode when open panel receives pill state');
+
+  // Full overview state renders clean human-readable digest (goal + decision + next-step + tombstones without raw Markdown noise).
+  const fakeEl = (tag) => {
+    const n = { tag, className: '', textContent: '', children: [], style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}, append(...kids) { this.children.push(...kids); }, replaceChildren(...kids) { this.children = [...kids]; } };
+    return n;
+  };
+  sandbox.document.createElement = fakeEl;
+  cap.refs = { contentPane: fakeEl('div') };
+  const collectText = (node) => (!node ? '' : [node.textContent || '', ...(node.children || []).map(collectText)].join(' '));
+  cap.paintActiveTab({
+    epoch: 11, bytes: 1800, modes: [{ badge: '独立隔离', tone: 'green' }],
+    sections: {
+      goalItems: ['- **升级总览视图**：让用户一眼看懂 `AI` 记了什么'],
+      decisionItems: ['- [E11] 面板底部直接锚定胶囊顶边'],
+      boundaryItems: ['- 重启后验收真机效果'],
+      tombstoneItems: [{ isDiff: true, epoch: 'E11', oldText: '硬编码 520px 悬空', newText: 'bottom 贴合胶囊 8px', reason: '消除割裂缝隙' }],
+      blockerItems: [],
+      hasBlockers: false,
+    },
+  }, { audit: [] });
+  const txt = collectText(cap.refs.contentPane);
+  assert.match(txt, /记忆摘要/);
+  assert.match(txt, /升级总览视图：让用户一眼看懂 AI 记了什么/);
+  assert.equal(txt.includes('**'), false, 'raw Markdown bold markers stripped for readability');
+  assert.match(txt, /已牢记红线 \/ 墓碑/);
+  assert.match(txt, /硬编码 520px 悬空 → bottom 贴合胶囊 8px/);
+  assert.match(txt, /重启后验收真机效果/);
   cap.dispose();
 });

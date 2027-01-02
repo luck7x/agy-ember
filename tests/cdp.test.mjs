@@ -72,9 +72,17 @@ test('readActivePort returns null instead of throwing when the file is missing',
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('the window path yields the conversation id the capsule follows', () => {
+test('the window path yields the conversation id the capsule follows (including split-pane ?focused= and %2B)', () => {
   assert.equal(cascadeIdFromPath('/c/11111111-2222-3333-4444-555555555555'), '11111111-2222-3333-4444-555555555555');
   assert.equal(cascadeIdFromPath('/c/11111111-2222-3333-4444-555555555555/'), '11111111-2222-3333-4444-555555555555');
+  assert.equal(
+    cascadeIdFromPath('https://127.0.0.1:50812/c/11111111-aaaa%2B22222222-bbbb?project=x&focused=22222222-bbbb'),
+    '22222222-bbbb',
+  );
+  assert.equal(
+    cascadeIdFromPath('/c/11111111-aaaa%2B22222222-bbbb?project=x'),
+    '11111111-aaaa',
+  );
   assert.equal(cascadeIdFromPath('/'), null);
   assert.equal(cascadeIdFromPath('/c/short'), null);
   assert.equal(cascadeIdFromPath(null), null);
@@ -164,7 +172,20 @@ test('evaluate surfaces exceptions instead of throwing them', async () => {
   assert.match(result.exception, /ReferenceError/);
 });
 
-test('the client refuses to build without a URL or a WebSocket', () => {
+test('the client refuses to build without a URL or a WebSocket, and closes hung sockets on connect timeout', async () => {
   assert.throws(() => new CdpClient(''), /webSocketDebuggerUrl/);
   assert.throws(() => new CdpClient('ws://x', { WebSocketImpl: null }), /WebSocket/);
+
+  let hungSock = null;
+  class HungSocket {
+    constructor() { this.closed = false; hungSock = this; }
+    addEventListener() {}
+    removeEventListener() {}
+    close() { this.closed = true; }
+  }
+  const client = new CdpClient('ws://127.0.0.1:1/hung', { WebSocketImpl: HungSocket, timeoutMs: 25 });
+  await assert.rejects(() => client.connect(), /CDP connect timeout/);
+  assert.equal(hungSock.closed, true, 'hung WebSocket must be closed on connect timeout');
+  assert.equal(client.socket, null, 'client.socket must reset to null after failed connect');
+  assert.equal(client.closed, true);
 });

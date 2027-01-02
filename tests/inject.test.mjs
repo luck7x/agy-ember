@@ -15,11 +15,11 @@ const CHAT_TARGET = {
   webSocketDebuggerUrl: 'ws://127.0.0.1:50709/devtools/page/page-1',
 };
 
-function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_BUILD } = {}) {
-  const state = { installed };
+function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_BUILD, emitInitialContext = true } = {}) {
+  const state = { installed, build };
   const calls = [];
   const listeners = new Map();
-  return {
+  const api = {
     state,
     calls,
     closed: false,
@@ -30,6 +30,10 @@ function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_
     },
     async send(method, params) {
       calls.push(['send', method, params]);
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+      if (method === 'Runtime.enable' && emitInitialContext) {
+        api.fire('Runtime.executionContextCreated', { context: { id: 1, auxData: { frameId: 'main-frame', isDefault: true } } });
+      }
       return {};
     },
     async evaluate(expression) {
@@ -41,7 +45,7 @@ function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_
       calls.push(['eval', kind, expression.slice(0, 40)]);
       if (kind === 'probe') {
         return {
-          value: { installed: state.installed, version: state.installed ? version : null, build: state.installed ? build : null, bridge: true },
+          value: { installed: state.installed, version: state.installed ? version : null, build: state.installed ? state.build : null, bridge: true },
           exception: null,
         };
       }
@@ -55,6 +59,7 @@ function fakeClient({ installed = false, version = ASSET_VERSION, build = ASSET_
       for (const handler of listeners.get(event) ?? []) handler(params);
     },
   };
+  return api;
 }
 
 function makeInjector(overrides = {}) {
@@ -91,8 +96,9 @@ test('a chat page gets the binding, the capsule and a reload hook', async () => 
   assert.equal(pass.reason, 'ok');
   assert.equal(pass.targets, 1);
   assert.deepEqual(client.calls.map((call) => call[1]), [
-    'Runtime.enable',
     'Page.enable',
+    'Page.getFrameTree',
+    'Runtime.enable',
     'Runtime.addBinding',
     'probe',
     'install',
@@ -161,7 +167,7 @@ test('a binding call from the page is routed to onRequest and answered with fres
   });
   await injector.pump();
 
-  client.fire('Runtime.bindingCalled', { name: '__emberHost', payload: JSON.stringify({ id: 'c1', method: 'config', payload: { patch: { targetWarmMinutes: 30 } } }) });
+  client.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 1, payload: JSON.stringify({ id: 'c1', method: 'config', payload: { patch: { targetWarmMinutes: 30 } } }) });
   await new Promise((resolve) => { setTimeout(resolve, 10); });
 
   assert.deepEqual(seen[0], ['config', { patch: { targetWarmMinutes: 30 } }]);
@@ -174,7 +180,7 @@ test('a page request for state does not need onRequest', async () => {
   await injector.pump();
   const before = client.calls.filter((call) => call[1] === 'apply').length;
 
-  client.fire('Runtime.bindingCalled', { name: '__emberHost', payload: JSON.stringify({ id: 'c2', method: 'state' }) });
+  client.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 1, payload: JSON.stringify({ id: 'c2', method: 'state' }) });
   await new Promise((resolve) => { setTimeout(resolve, 10); });
 
   const after = client.calls.filter((call) => call[1] === 'apply').length;
@@ -262,4 +268,134 @@ test('broadcast delivers transient mutation events to installed pages and bounds
   assert.ok(Date.now() - started < 500, 'broadcast must never stall the scheduler when a page hangs');
   assert.equal(timedRes.timedOut, true);
   injector.stop();
+});
+
+test('dual-window Per-Target isolation: Window A and Window B keep independent viewCascadeId and pill/full uiOpen mode', async () => {
+  const clientA = fakeClient({ installed: true });
+  const clientB = fakeClient({ installed: true });
+  const requests = [];
+  let idx = 0;
+  const injector = new CapsuleInjector({
+    log: () => {},
+    readPort: () => ({ port: 50709, file: 'fake' }),
+    listTargetsImpl: async () => [
+      { ...CHAT_TARGET, id: 'win-A', url: 'https://127.0.0.1:50812/c/aaaaaaaa-1111' },
+      { ...CHAT_TARGET, id: 'win-B', url: 'https://127.0.0.1:50812/c/bbbbbbbb-2222' },
+    ],
+    connect: async () => (++idx === 1 ? clientA : clientB),
+    getUiState: ({ targetId, viewCascadeId, mode, tab }) => {
+      requests.push({ targetId, viewCascadeId, mode, tab });
+      return { viewCascadeId, mode, tab };
+    },
+  });
+
+  await injector.pump();
+  assert.deepEqual([...injector.activeViewCascadeIds()].sort(), ['aaaaaaaa-1111', 'bbbbbbbb-2222']);
+
+  // Window B opens its full panel on memory tab and switches to cid-C: Window A must stay pill + cid-A!
+  clientB.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 1, payload: JSON.stringify({ id: '1', method: 'ui-mode', payload: { open: true, tab: 'memory' } }) });
+  clientB.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 1, payload: JSON.stringify({ id: '2', method: 'view', payload: { cascadeId: 'cccccccc-3333', panes: [] } }) });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const status = injector.status();
+  const winA = status.targets.find((t) => t.id === 'win-A');
+  const winB = status.targets.find((t) => t.id === 'win-B');
+  assert.equal(winA.viewCascadeId, 'aaaaaaaa-1111');
+  assert.equal(winA.uiOpen, false);
+  assert.equal(winB.viewCascadeId, 'cccccccc-3333');
+  assert.equal(winB.uiOpen, true);
+  assert.equal(requests.some((r) => r.targetId === 'win-B' && r.mode === 'full' && r.viewCascadeId === 'cccccccc-3333'), true);
+  assert.equal(requests.some((r) => r.targetId === 'win-A' && r.mode === 'full'), false, 'Window A never leaks Window B open state');
+  injector.stop();
+});
+
+test('E08: concurrent ensure coalesces into 1 WS, rejects child-iframe executionContextId, cleans old NewDocument script, and re-pushes after reload', async () => {
+  let connectCount = 0;
+  const rawClient = fakeClient({ installed: false, emitInitialContext: false });
+  const origSend = rawClient.send.bind(rawClient);
+  rawClient.send = async (method, params) => {
+    await origSend(method, params);
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
+    if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'doc-script-1' };
+    return {};
+  };
+
+  const seenRequests = [];
+  const injector = new CapsuleInjector({
+    log: () => {},
+    readPort: () => ({ port: 50709, browserPath: '/devtools/browser/b1', file: 'fake' }),
+    listTargetsImpl: async () => [CHAT_TARGET],
+    connect: async (url) => {
+      if (url.includes('/devtools/browser/')) {
+        const b = fakeClient();
+        b.send = async (m, p) => {
+          if (m === 'Target.setDiscoverTargets') {
+            queueMicrotask(() => b.fire('Target.targetCreated', { targetInfo: { targetId: CHAT_TARGET.id, type: 'page', title: 'Antigravity', url: CHAT_TARGET.url } }));
+          }
+          return {};
+        };
+        return b;
+      }
+      connectCount += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return rawClient;
+    },
+    getUiState: () => ({ status: 'WARM', rev: 1 }),
+    onRequest: async (m, p) => { seenRequests.push([m, p]); return { ok: true }; },
+  });
+
+  await Promise.all([injector.start(), injector.pump()]);
+  assert.equal(connectCount, 1, 'inflightEnsure must coalesce concurrent targetCreated + pump into 1 page WS');
+
+  // Fail-closed BEFORE any executionContextCreated arrives (empty topContextIds AND missing executionContextId must reject!)
+  rawClient.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 10, payload: JSON.stringify({ id: 'pre', method: 'config', payload: { patch: { targetWarmMinutes: 15 } } }) });
+  rawClient.fire('Runtime.bindingCalled', { name: '__emberHost', payload: JSON.stringify({ id: 'no-ctx', method: 'config', payload: { patch: { targetWarmMinutes: 15 } } }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seenRequests.length, 0, 'empty topContextIds and missing executionContextId must fail-closed');
+
+  // Register main-frame default execution context #10, and fire binding from iframe context #99 -> must be ignored!
+  rawClient.fire('Runtime.executionContextCreated', { context: { id: 10, auxData: { frameId: 'main-frame', isDefault: true } } });
+  rawClient.fire('Runtime.executionContextCreated', { context: { id: 99, auxData: { frameId: 'child-iframe', isDefault: true } } });
+  rawClient.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 99, payload: JSON.stringify({ id: 'x', method: 'config', payload: { patch: { targetWarmMinutes: 10 } } }) });
+  rawClient.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 10, payload: 'x'.repeat(70000) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seenRequests.length, 0, 'child iframe executionContextId and >64KB payloads must be dropped');
+
+  // Valid main-frame context #10 with normal payload succeeds!
+  rawClient.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 10, payload: JSON.stringify({ id: 'ok', method: 'config', payload: { patch: { targetWarmMinutes: 25 } } }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seenRequests.length, 1);
+
+  // Reload clears execution contexts -> automatically re-pushes initial snapshot once!
+  const appliesBefore = rawClient.calls.filter((c) => c[1] === 'apply').length;
+  rawClient.fire('Runtime.executionContextsCleared', {});
+  rawClient.fire('Runtime.executionContextCreated', { context: { id: 11, auxData: { frameId: 'main-frame', isDefault: true } } });
+  await new Promise((r) => setTimeout(r, 45));
+  const appliesAfter = rawClient.calls.filter((c) => c[1] === 'apply').length;
+  assert.equal(appliesAfter, appliesBefore + 1, 'executionContextsCleared must automatically re-push initial state once');
+
+  // Simulate hot-upgrade removing previous NewDocument script
+  const entry = injector.clients.get(CHAT_TARGET.id);
+  entry.installed = false;
+  rawClient.state.build = 'stale-build-000';
+  await injector.pump();
+  assert.equal(rawClient.calls.some((c) => c[1] === 'Page.removeScriptToEvaluateOnNewDocument' && c[2]?.identifier === 'doc-script-1'), true);
+  injector.stop();
+
+  // Unknown mainFrameId (Page.getFrameTree empty) must NEVER admit any execution context
+  const blindClient = fakeClient({ installed: true, emitInitialContext: false });
+  const blindSend = blindClient.send.bind(blindClient);
+  blindClient.send = async (m, p) => (m === 'Page.getFrameTree' ? {} : blindSend(m, p));
+  const blindSeen = [];
+  const blindInj = new CapsuleInjector({
+    log: () => {}, readPort: () => ({ port: 50709, file: 'fake' }),
+    listTargetsImpl: async () => [CHAT_TARGET], connect: async () => blindClient,
+    getUiState: () => ({ status: 'WARM' }), onRequest: async (m, p) => { blindSeen.push([m, p]); return { ok: true }; },
+  });
+  await blindInj.pump();
+  blindClient.fire('Runtime.executionContextCreated', { context: { id: 77, auxData: { frameId: 'child-iframe', isDefault: true } } });
+  blindClient.fire('Runtime.bindingCalled', { name: '__emberHost', executionContextId: 77, payload: JSON.stringify({ id: 'b', method: 'config', payload: { patch: { targetWarmMinutes: 10 } } }) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(blindSeen.length, 0, 'unknown mainFrameId must never register child execution contexts');
+  blindInj.stop();
 });

@@ -1,689 +1,241 @@
-/**
- * The view model both surfaces render (capsule + Aux Pane panel), v2.
- *
- * Three ideas:
- *   1. **The view follows the window.** `state.viewCascadeId` is whatever conversation the browser is
- *      showing; the capsule always describes *that* one, never a stale "active" pick.
- *   2. **The capsule is one line of truth.** `capsule.text` is computed here, not in the UI, so the
- *      two surfaces cannot disagree about what the pill says.
- *   3. **The pool is the background story.** Every conversation being kept warm (or hibernated with a
- *      breakpoint) is listed with its own remaining window and hit rate.
- *
- * Pure functions only — no clock, no I/O.
- */
-
+/** Immutable Timestamp-Only UI View-Model for agy-ember v5.2 (`mode: 'pill' | 'full'`, 0 ticking fields). */
 import { pluginVersion } from './install.mjs';
 import { budgetPercent, modelQuota } from './quota.mjs';
-import { learnerTtlMs, defaultTtlForModel, effectiveWarmMinutes, resolveTtlMs } from './ttl.mjs';
-import { normalizeUpdateState } from './update.mjs';
+import { defaultTtlForModel, effectiveWarmMinutes, learnerTtlMs, resolveTtlMs } from './ttl.mjs';
 
 const CURRENT_VERSION = pluginVersion();
 
-export const UI_STATUS = {
-  OFF: 'OFF',
-  IDLE: 'IDLE',
-  ACTIVE: 'ACTIVE',
-  WARM: 'WARM',
-  PREHEAT_COMPACT: 'PREHEAT_COMPACT',
-  HIBERNATING: 'HIBERNATING',
-  TRIPPED: 'TRIPPED',
-};
-
-export const STATUS_TEXT = {
-  OFF: '已关闭',
-  IDLE: '待命中',
-  ACTIVE: '对话中',
-  WARM: '保温中',
-  PREHEAT_COMPACT: '趁热压缩',
-  HIBERNATING: '已冬眠',
-  TRIPPED: '已熔断',
-};
-
-export const TRIP_REASON_TEXT = {
-  budget_floor: '额度低于地板',
-  cache_miss: '缓存未命中',
-  marginal_cost: '单次扣费过高',
-  no_checkpoint: '压缩未生成断点',
-  compact_error: '压缩出错',
-};
-
-/** Only actions that cost money or protect the user are worth a line in the UI. */
-export const AUDIT_LABEL = {
-  ping: '续命',
-  trip: '熔断',
-  compact: '压缩',
-  hibernate: '冬眠',
-};
-
+export const UI_STATUS = { OFF: 'OFF', IDLE: 'IDLE', ACTIVE: 'ACTIVE', WARM: 'WARM', PREHEAT_COMPACT: 'PREHEAT_COMPACT', HIBERNATING: 'HIBERNATING', TRIPPED: 'TRIPPED' };
+export const STATUS_TEXT = { OFF: '已关闭', IDLE: '待命中', ACTIVE: '对话中', WARM: '保温中', PREHEAT_COMPACT: '趁热压缩', HIBERNATING: '已冬眠', TRIPPED: '已熔断' };
+export const TRIP_REASON_TEXT = { budget_floor: '额度低于地板', cache_miss: '缓存未命中', marginal_cost: '单次扣费过高', no_checkpoint: '压缩未生成断点', compact_error: '压缩出错' };
+export const HIBERNATE_REASON_TEXT = { window_closed: '保温到期休眠', cache_expired_idle: '缓存冷却休眠', network_offline: '断网冷却休眠', ping_timeout: '续命超时休眠', ping_error: '续命异常休眠', compact_failed: '压缩未成休眠', manual: '已手动休眠', hibernate: '已手动休眠' };
+export const AUDIT_LABEL = { ping: '续命', trip: '熔断', compact: '压缩', hibernate: '冬眠', relay_resume: '自动续跑' };
 export const VISIBLE_AUDIT = new Set(Object.keys(AUDIT_LABEL));
+
+const parseClock = (v) => { if (v == null) return null; const p = typeof v === 'number' ? v : Date.parse(v); return Number.isFinite(p) ? p : null; };
+const toNum = (v) => { const n = typeof v === 'number' ? v : Number.parseFloat(v); return Number.isFinite(n) ? n : null; };
 
 export function formatCountdown(ms) {
   if (!Number.isFinite(ms)) return '--:--';
-  const total = Math.max(0, Math.round(ms / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  const pad = (value) => String(value).padStart(2, '0');
-  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`;
+  const t = Math.max(0, Math.round(ms / 1000)); const p = (v) => String(v).padStart(2, '0');
+  const h = Math.floor(t / 3600);
+  return h > 0 ? `${h}:${p(Math.floor((t % 3600) / 60))}:${p(t % 60)}` : `${p(Math.floor(t / 60))}:${p(t % 60)}`;
 }
-
-export function formatTokens(tokens) {
-  if (!Number.isFinite(tokens)) return '—';
-  if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(1)}M`;
-  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
-  return String(Math.round(tokens));
-}
-
-export function formatPercent(fractionOrPercent, { asFraction = false } = {}) {
-  if (!Number.isFinite(fractionOrPercent)) return '—';
-  const percent = asFraction ? fractionOrPercent * 100 : fractionOrPercent;
-  return `${Math.round(percent)}%`;
-}
-
-export function formatTtl(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return '—';
-  if (ms >= 3600000) return `${(ms / 3600000).toFixed(1)}h`;
-  if (ms >= 60000) return `${(ms / 60000).toFixed(1)}m`;
-  return `${Math.round(ms / 1000)}s`;
-}
-
-export function formatTtlCn(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return '—';
-  if (ms >= 3600000) return `${(ms / 3600000).toFixed(1)}小时`;
-  if (ms >= 60000) return `${(ms / 60000).toFixed(1)}分`;
-  return `${Math.round(ms / 1000)}秒`;
-}
-
+export const formatTokens = (t) => (!Number.isFinite(t) ? '—' : t >= 1000000 ? `${(t / 1000000).toFixed(1)}M` : t >= 1000 ? `${Math.round(t / 1000)}K` : String(Math.round(t)));
+export const formatPercent = (v, { asFraction = false } = {}) => (Number.isFinite(v) ? `${Math.round(asFraction ? v * 100 : v)}%` : '—');
+export const formatTtl = (ms) => (!Number.isFinite(ms) || ms <= 0 ? '—' : ms >= 3600000 ? `${(ms / 3600000).toFixed(1)}h` : ms >= 60000 ? `${(ms / 60000).toFixed(1)}m` : `${Math.round(ms / 1000)}s`);
+export const formatTtlCn = (ms) => (!Number.isFinite(ms) || ms <= 0 ? '—' : ms >= 3600000 ? `${(ms / 3600000).toFixed(1)}小时` : ms >= 60000 ? `${(ms / 60000).toFixed(1)}分` : `${Math.round(ms / 1000)}秒`);
 export function formatClock(iso) {
-  const time = Date.parse(iso ?? '');
-  if (!Number.isFinite(time)) return '—';
-  const date = new Date(time);
-  const pad = (value) => String(value).padStart(2, '0');
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const t = Date.parse(iso ?? ''); if (!Number.isFinite(t)) return '—';
+  const d = new Date(t); const p = (v) => String(v).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-/** A readable model name, never an internal enum. */
 export function modelTextOf({ label = null, model = null } = {}) {
-  const clean = typeof label === 'string' ? label.trim() : '';
-  if (clean) return clean;
-  const raw = String(model ?? '').trim();
-  if (!raw) return '未知模型';
-  const stripped = raw.replace(/^MODEL_PLACEHOLDER_/i, '').replace(/_/g, ' ').trim();
-  return /^[A-Z]{0,3}\d+$/i.test(stripped) || /PLACEHOLDER/i.test(raw) ? '未知模型' : stripped;
+  const c = typeof label === 'string' ? label.trim() : ''; if (c) return c;
+  const r = String(model ?? '').trim(); if (!r) return '未知模型';
+  const s = r.replace(/^MODEL_PLACEHOLDER_/i, '').replace(/_/g, ' ').trim();
+  return /^[A-Z]{0,3}\d+$/i.test(s) || /PLACEHOLDER/i.test(r) ? '未知模型' : s;
 }
 
-/** `Gemini 4 Neon (High)` → `Neon High`, `Claude Opus 5.5 (Low)` → `Opus 5.5 Low`. */
 export function modelShortOf(label) {
-  const text = String(label ?? '').trim();
-  if (!text) return '未知模型';
-  const match = /^(.*?)\s*\(([^)]+)\)\s*$/.exec(text);
-  if (match) {
-    const head = match[1]
-      .replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '')
-      .replace(/^Claude\s+/i, '')
-      .trim();
-    return `${head} ${match[2]}`.replace(/\s+/g, ' ').trim();
-  }
-  return text.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '').replace(/^Claude\s+/i, '').trim();
+  const t = String(label ?? '').trim(); if (!t) return '未知模型';
+  const strip = (s) => s.replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '').replace(/^Claude\s+/i, '').trim();
+  const m = /^(.*?)\s*\(([^)]+)\)\s*$/.exec(t);
+  return m ? `${strip(m[1])} ${m[2]}`.replace(/\s+/g, ' ').trim() : strip(t);
 }
 
-/** Status shown in the capsule dot for the whole plugin. */
 export function deriveStatus({ config = {}, armed = false, record = null } = {}) {
   if (config.enabled === false || armed === false) return UI_STATUS.OFF;
   if (!record) return UI_STATUS.IDLE;
-  if (record.state === 'TRIPPED') return UI_STATUS.TRIPPED;
-  if (record.state && UI_STATUS[record.state]) return record.state;
-  return UI_STATUS.IDLE;
+  return record.state === 'TRIPPED' ? UI_STATUS.TRIPPED : (record.state && UI_STATUS[record.state] ? record.state : UI_STATUS.IDLE);
 }
 
-export function windowProgress({ record, config, now }) {
-  const ends = Date.parse(record?.windowEndsAt ?? '');
-  if (!Number.isFinite(ends)) return 0;
-  const total = Math.max(1, effectiveWarmMinutes(record, config) * 60000);
-  const elapsed = total - (ends - now);
-  return Math.min(1, Math.max(0, elapsed / total));
-}
-
-export const HIBERNATE_REASON_TEXT = {
-  window_closed: '保温到期休眠',
-  cache_expired_idle: '缓存冷却休眠',
-  network_offline: '断网冷却休眠',
-  ping_timeout: '续命超时休眠',
-  ping_error: '续命异常休眠',
-  compact_failed: '压缩未成休眠',
-  manual: '已手动休眠',
-  hibernate: '已手动休眠',
-};
-
-/**
- * How long the provider's cache for this conversation is still warm.
- * Anchored on the newest server cache-touch timestamp (valid ping, response, or settle), plus
- * that model's learned/estimated TTL. Failed pings never advance the anchor.
- */
-export function warmthOf({ record, state, config, now }) {
-  const responseMs = parseClock(record?.lastResponseAt) ?? 0;
-  const settledMs = parseClock(record?.settledAt) ?? 0;
-  const validPingFallback = record?.lastPingOk === false ? 0 : (parseClock(record?.lastPingAt) ?? 0);
-  const anchor = Math.max(
-    parseClock(record?.lastValidPingAt) ?? 0,
-    parseClock(record?.lastTouchAt) ?? 0,
-    responseMs > 0 ? responseMs : settledMs,
-    validPingFallback,
-  );
-  if (!(anchor > 0)) return { ms: null, warm: false, text: '—' };
-  const ttlMs = resolveTtlMs(
-    state?.learners?.[record?.model] ?? null,
-    record?.model,
-    config?.ttlFallbackMs ?? 300000,
-    record?.modelLabel ?? '',
-  );
-  const ms = Math.max(0, anchor + ttlMs - now);
-  return { ms, warm: ms > 0, text: formatCountdown(ms) };
-}
-
-function pickConfig(config = {}) {
-  return {
-    targetWarmMinutes: config.targetWarmMinutes,
-    warmMinTokens: config.warmMinTokens,
-    hotCompactEnabled: config.hotCompactEnabled,
-    hotCompactMinTokens: config.hotCompactMinTokens,
-    heavyCompactMinTokens: config.heavyCompactMinTokens,
-    heavyCompactIdleMinutes: config.heavyCompactIdleMinutes,
-    maxConcurrentSessions: config.maxConcurrentSessions,
-    minQuotaPercent: config.minQuotaPercent,
-    costPerPingThreshold: config.costPerPingThreshold,
-    hitRateThreshold: config.hitRateThreshold,
-    showCapsule: config.showCapsule !== false,
-    autoUpdateCheck: config.autoUpdateCheck !== false,
-    pingText: config.pingText,
-  };
-}
-
-function activeMutationsOf(state, now) {
-  const out = [];
-  for (const record of Object.values(state?.conversations ?? {})) {
-    if (!record?.cascadeId) continue;
-    const untilMs = parseClock(record.mutationInFlightUntil);
-    if (!Number.isFinite(untilMs) || untilMs <= now) continue;
-    out.push({
-      cascadeId: record.cascadeId,
-      kind: record.state === 'PREHEAT_COMPACT' ? 'compact' : 'ping',
-      untilMs,
-    });
-  }
-  return out;
-}
-
-function pickLearners(state, config) {
-  return Object.entries(state?.learners ?? {}).map(([model, learner]) => {
-    const label = modelTextOf({ label: learner?.label, model });
-    const ttlMs = learnerTtlMs(learner, defaultTtlForModel(model, config?.ttlFallbackMs ?? 300000, learner?.label ?? ''));
-    return { model: label, label, samples: learner?.samples ?? 0, ttlMs, ttlText: formatTtlCn(ttlMs) };
-  });
-}
-
-function toNumber(value) {
-  const num = typeof value === 'number' ? value : Number.parseFloat(value);
-  return Number.isFinite(num) ? num : null;
-}
-
-function parseClock(value) {
-  if (value === null || value === undefined) return null;
-  const parsed = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-export function summarizeAudit(event) {
-  if (!event) return '';
-  switch (event.type) {
-    case 'ping': {
-      if (event.ok === false) {
-        if (event.reason === 'no_response') return '续命等待超时（模型响应慢）';
-        if (event.reason === 'user_interrupted') return '对话已恢复，取消本次续命';
-        if (event.errorKind === 'network' || event.reason === 'network_offline' || /\bEOF\b|loadCodeAssist/i.test(String(event.error ?? ''))) {
-          return '续命中断（网络或上游不可达）';
-        }
-        return event.error ? `续命出错：${String(event.error).slice(0, 48)}` : '续命未完成';
-      }
-      const cached = toNumber(event.usage?.cacheReadTokens) ?? 0;
-      const fresh = toNumber(event.usage?.inputTokens);
-      return `命中 ${formatPercent(event.hitRate, { asFraction: true })} · 缓存 ${formatTokens(cached)} / 新增 ${formatTokens(fresh)}`;
+export function summarizeAudit(e) {
+  if (!e) return '';
+  if (e.type === 'ping') {
+    if (e.ok === false) {
+      if (e.reason === 'no_response') return '续命等待超时（模型响应慢）';
+      if (e.reason === 'user_interrupted') return '对话已恢复，取消本次续命';
+      if (e.errorKind === 'network' || e.reason === 'network_offline') return '续命中断（网络或上游不可达）';
+      return e.error ? `续命出错：${String(e.error).slice(0, 48)}` : '续命未完成';
     }
-    case 'trip':
-      return event.reason === 'budget_floor'
-        ? (Number.isFinite(event.quotaPercent)
-          ? `剩余额度 ${event.quotaPercent.toFixed(1)}% 低于保护线`
-          : '上游限流/额度已达上限')
-        : TRIP_REASON_TEXT[event.reason] ?? '已触发保护';
-    case 'compact':
-      return event.ok ? `已压缩 · ${event.handoffFiles ?? 0} 个文件锚点` : `压缩失败：${TRIP_REASON_TEXT[event.reason] ?? '未知原因'}`;
-    case 'hibernate': {
-      const prefix = HIBERNATE_REASON_TEXT[event.reason];
-      const anchorText = `已存断点 ${event.handoffFiles ?? 0} 个文件锚点`;
-      return prefix ? `${prefix} · ${anchorText}` : anchorText;
-    }
-    default:
-      return '';
+    return `命中 ${formatPercent(e.hitRate, { asFraction: true })} · 缓存 ${formatTokens(toNum(e.usage?.cacheReadTokens) ?? 0)} / 新增 ${formatTokens(toNum(e.usage?.inputTokens))}`;
   }
+  if (e.type === 'trip') return e.reason === 'budget_floor' ? (Number.isFinite(e.quotaPercent) ? `剩余额度 ${e.quotaPercent.toFixed(1)}% 低于保护线` : '上游限流/额度已达上限') : (TRIP_REASON_TEXT[e.reason] ?? '已触发保护');
+  if (e.type === 'compact') return e.ok ? `已压缩 · ${e.handoffFiles ?? 0} 个文件锚点` : `压缩失败：${TRIP_REASON_TEXT[e.reason] ?? '未知原因'}`;
+  if (e.type === 'relay_resume') return `长任务自动接力 #${e.autoResumeCount ?? 1} · 已趁热压缩并恢复续跑`;
+  if (e.type === 'hibernate') { const p = HIBERNATE_REASON_TEXT[e.reason]; const a = `已存断点 ${e.handoffFiles ?? 0} 个文件锚点`; return p ? `${p} · ${a}` : a; }
+  return '';
 }
 
-/** Only spending/protecting actions survive into the UI. */
-export function pickAudit(events = []) {
-  return events
-    .filter((event) => VISIBLE_AUDIT.has(event?.type))
-    .slice(-5)
-    .map((event) => ({
-      at: event?.at ?? null,
-      clock: formatClock(event?.at),
-      type: event.type,
-      label: AUDIT_LABEL[event.type],
-      summary: summarizeAudit(event),
-    }));
-}
-
-function poolOf(state, config, now, viewId) {
-  const rows = [];
-  const gate = config?.warmMinTokens ?? 120000;
-  for (const record of Object.values(state?.conversations ?? {})) {
-    if (!record) continue;
-    if (record.paused === true) continue;
-
-    const remainingMs = Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now);
-    const aboveGate = Number.isFinite(record.contextTokens) ? record.contextTokens >= gate : false;
-    const running = record.status === 'CASCADE_RUN_STATUS_RUNNING';
-    const warmingState = record.state === 'WARM' || record.state === 'PREHEAT_COMPACT';
-
-    // Strict: only conversations that are actually being kept warm (window still open, above the
-    // gate or explicitly forced) or that are running above the gate. No 00:00 corpses, no 17K
-    // below-threshold noise.
-    const eligible = (warmingState && remainingMs > 0 && (aboveGate || record.manualWarm === true))
-      || (running && aboveGate);
-    if (!eligible) continue;
-
-    rows.push({
-      cascadeId: record.cascadeId,
-      title: record.title || (record.isSideQuestion ? '支线提问' : '未命名会话'),
-      state: record.state,
-      contextText: formatTokens(record.contextTokens),
-      remainingText: formatCountdown(remainingMs),
-      remainingMs,
-      hitText: Number.isFinite(record.lastHitRate) ? formatPercent(record.lastHitRate, { asFraction: true }) : '—',
-      isView: record.cascadeId === viewId,
-      running,
-    });
-  }
-  rows.sort((a, b) => (b.isView ? 1 : 0) - (a.isView ? 1 : 0) || b.remainingMs - a.remainingMs);
-  return rows;
-}
-
-/** Side label for a split pane: 左窗 / 右窗 / 中窗 / 第 N 窗 (or 主窗 / 支线 when `/btw` is open). */
-export function sideOf(index, total) {
-  if (total === 2) return index === 0 ? '左窗' : '右窗';
-  if (total === 3) return ['左窗', '中窗', '右窗'][index] ?? `第 ${index + 1} 窗`;
-  return `第 ${index + 1} 窗`;
-}
+export const pickAudit = (events = []) => events.filter((e) => VISIBLE_AUDIT.has(e?.type)).slice(-5).map((e) => ({ at: e?.at ?? null, clock: formatClock(e?.at), type: e.type, label: AUDIT_LABEL[e.type], summary: summarizeAudit(e) }));
+export const sideOf = (i, tot) => (tot === 2 ? (i === 0 ? '左窗' : '右窗') : tot === 3 ? (['左窗', '中窗', '右窗'][i] ?? `第 ${i + 1} 窗`) : `第 ${i + 1} 窗`);
 
 export function paneLabelOf(pane, index, panes, record = null) {
-  const isSide = pane?.kind === 'side_question' || record?.isSideQuestion === true;
-  if (isSide) {
-    const sidePanes = panes.filter((entry) => entry?.isSide);
-    if (sidePanes.length <= 1) return '支线';
-    const pos = sidePanes.findIndex((entry) => entry.cascadeId === pane?.cascadeId);
-    return `支线${pos >= 0 ? pos + 1 : ''}`;
+  if (pane?.kind === 'side_question' || record?.isSideQuestion === true) {
+    const sides = panes.filter((e) => e?.isSide);
+    return sides.length <= 1 ? '支线' : `支线${Math.max(1, sides.findIndex((e) => e.cascadeId === pane?.cascadeId) + 1)}`;
   }
-  const hasSide = panes.some((entry) => entry?.isSide);
-  if (hasSide) {
-    const tilingPanes = panes.filter((entry) => !entry?.isSide);
-    if (tilingPanes.length === 1) return '主窗';
-    const tilingIdx = tilingPanes.findIndex((entry) => entry.cascadeId === pane?.cascadeId);
-    if (tilingIdx >= 0) return sideOf(tilingIdx, tilingPanes.length);
+  if (panes.some((e) => e?.isSide)) {
+    const tiling = panes.filter((e) => !e?.isSide);
+    if (tiling.length === 1) return '主窗';
+    const idx = tiling.findIndex((e) => e.cascadeId === pane?.cascadeId);
+    if (idx >= 0) return sideOf(idx, tiling.length);
   }
   return sideOf(index, panes.length);
 }
 
-/**
- * The split panes this window is showing, with just enough per-pane data to render the bar.
- * `state.viewPanes` is written by the sidecar when the capsule reports a `view`.
- */
-export function panesOf(state, viewId, now = Date.now()) {
-  const raw = (Array.isArray(state?.viewPanes) ? state.viewPanes : [])
-    .filter((pane) => pane && typeof pane.cascadeId === 'string')
-    .map((pane) => {
-      const record = state.conversations?.[pane.cascadeId] ?? null;
-      const isSide = pane.kind === 'side_question' || record?.isSideQuestion === true;
-      return { ...pane, record, isSide };
+export function panesOf(state, viewId, rawPanes = null) {
+  const list = Array.isArray(rawPanes) ? rawPanes : (Array.isArray(state?.viewPanes) ? state.viewPanes : []);
+  const raw = list.filter((p) => p && typeof p.cascadeId === 'string').map((p) => { const record = state.conversations?.[p.cascadeId] ?? null; return { ...p, record, isSide: p.kind === 'side_question' || record?.isSideQuestion === true }; });
+  return raw.map((p, index) => ({
+    cascadeId: p.cascadeId, index, kind: p.isSide ? 'side_question' : 'tiling', side: paneLabelOf(p, index, raw, p.record),
+    focused: p.cascadeId === viewId || p.focused === true, title: p.record?.title || p.title || (p.isSide ? '支线提问' : '未命名会话'),
+    modelShort: modelShortOf(p.record?.modelLabel ?? ''), contextText: formatTokens(p.record?.contextTokens ?? null),
+    statusText: p.record?.status === 'CASCADE_RUN_STATUS_RUNNING' ? '对话运行中' : (STATUS_TEXT[p.record?.state] ?? '待命中'),
+    running: p.record?.status === 'CASCADE_RUN_STATUS_RUNNING', windowEndsAtMs: parseClock(p.record?.windowEndsAt),
+  }));
+}
+
+function poolOf(state, config, viewId) {
+  const gate = config?.warmMinTokens ?? 120000;
+  const rows = [];
+  for (const r of Object.values(state?.conversations ?? {})) {
+    if (!r || r.paused === true || r.scope === 'subagent') continue;
+    const windowEndsAtMs = parseClock(r.windowEndsAt);
+    const above = Number.isFinite(r.contextTokens) && r.contextTokens >= gate;
+    const running = r.status === 'CASCADE_RUN_STATUS_RUNNING';
+    if (!(((r.state === 'WARM' || r.state === 'PREHEAT_COMPACT') && windowEndsAtMs !== null && (above || r.manualWarm === true)) || (running && above))) continue;
+    rows.push({
+      cascadeId: r.cascadeId, title: r.title || (r.isSideQuestion ? '支线提问' : '未命名会话'), state: r.state,
+      contextText: formatTokens(r.contextTokens), windowEndsAtMs,
+      hitText: Number.isFinite(r.lastHitRate) ? formatPercent(r.lastHitRate, { asFraction: true }) : '—',
+      isView: r.cascadeId === viewId, running,
     });
-  return raw.map((pane, index) => {
-    const { record, isSide } = pane;
-    const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
-    return {
-      cascadeId: pane.cascadeId,
-      index,
-      kind: isSide ? 'side_question' : 'tiling',
-      side: paneLabelOf(pane, index, raw, record),
-      focused: pane.cascadeId === viewId || pane.focused === true,
-      title: record?.title || pane.title || (isSide ? '支线提问' : '未命名会话'),
-      modelShort: modelShortOf(record?.modelLabel ?? ''),
-      contextText: formatTokens(record?.contextTokens ?? null),
-      statusText: running ? '对话运行中' : (STATUS_TEXT[record?.state] ?? '待命中'),
-      running,
-      remainingMs: record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : 0,
-    };
-  });
+  }
+  return rows.sort((a, b) => (b.isView ? 1 : 0) - (a.isView ? 1 : 0) || (b.windowEndsAtMs ?? 0) - (a.windowEndsAtMs ?? 0));
 }
 
-/** The one line the pill shows, computed once so both surfaces agree. */
-export function capsuleOf({ status, armed, enabled, view, pool, config, update = null }) {
-  const hasUpdate = Boolean(update?.hasUpdate && update.latestVersion && update.dismissedVersion !== update.latestVersion);
-  const withUpdate = (pill) => {
-    if (!hasUpdate) return pill;
-    return { ...pill, badge: pill.badge ? `${pill.badge}·新` : '可更新', hasUpdate: true };
-  };
-  const viewInPool = (pool ?? []).some((row) => row.isView);
-  const others = Math.max(0, (pool?.length ?? 0) - (viewInPool ? 1 : 0));
-  if (enabled === false) return withUpdate({ text: '保活已关', tone: 'off', badge: null });
-  if (armed === false) return withUpdate({ text: '保活已关', tone: 'off', badge: null });
+const activeMutationsOf = (state) => Object.values(state?.conversations ?? {})
+  .filter((r) => r?.cascadeId && Number.isFinite(parseClock(r.mutationInFlightUntil)))
+  .map((r) => ({ cascadeId: r.cascadeId, kind: r.state === 'PREHEAT_COMPACT' ? 'compact' : 'ping', untilMs: parseClock(r.mutationInFlightUntil) }));
+
+export function capsuleOf({ status, armed, enabled, view, poolCount, viewInPool }) {
+  const others = Math.max(0, (poolCount ?? 0) - (viewInPool ? 1 : 0));
+  const badge = others ? `+${others}` : null;
+  if (enabled === false || armed === false) return { kind: 'off', text: '保活已关', tone: 'off', badge: null };
   if (status === UI_STATUS.TRIPPED) {
-    const reason = view?.tripReason === 'budget_floor'
-      ? (view?.budgetText && view.budgetText !== '—' && view.budgetText !== 'Team 托管' ? `额度 ${view.budgetText}` : '触发限流')
-      : TRIP_REASON_TEXT[view?.tripReason] ?? '已触发保护';
-    return withUpdate({ text: `已暂停 · ${reason}`, tone: 'tripped', badge: null });
+    const r = view?.tripReason === 'budget_floor' ? (view?.budgetText && view.budgetText !== '—' && view.budgetText !== 'Team 托管' ? `额度 ${view.budgetText}` : '触发限流') : (TRIP_REASON_TEXT[view?.tripReason] ?? '已触发保护');
+    return { kind: 'tripped', text: `已暂停 · ${r}`, tone: 'tripped', badge: null };
   }
-  if (!view) return withUpdate({ text: '暂无会话', tone: 'idle', badge: null });
-
-  if (view.running) {
-    const suffix = view.hitText && view.hitText !== '—' ? ` · ${view.hitText}` : '';
-    return withUpdate({ text: `对话中 · ${view.contextText}${suffix}`, tone: 'warm', badge: others ? `+${others}` : null });
-  }
-
-  if (view.warming) {
-    const minutes = Number.isFinite(view.remainingMs) ? Math.max(0, Math.round(view.remainingMs / 60000)) : null;
-    const head = minutes === null ? '保温中' : `保温 ${minutes}分`;
-    return withUpdate({ text: `${head} · ${view.contextText} · ${view.hitText}`, tone: 'warm', badge: others ? `+${others}` : null });
-  }
-
-  // Below the warming threshold: the only interesting number is how long the cache stays warm.
-  if (view.warmthWarm) return withUpdate({ text: `${view.contextText} · 余温 ${view.warmthText}`, tone: 'hot', badge: others ? `+${others}` : null });
-  if (others) return withUpdate({ text: `${view.contextText} · 🔥后台${others}`, tone: 'cold', badge: null });
-  if (view.paused) return withUpdate({ text: `${view.contextText} · 已暂停`, tone: 'cold', badge: null });
-  if (view.remainingValue === '已休眠') return withUpdate({ text: `${view.contextText} · 已休眠`, tone: 'cold', badge: null });
-  return withUpdate({ text: `${view.contextText} · 免保`, tone: 'cold', badge: null });
+  if (!view) return { kind: 'idle', text: '暂无会话', tone: 'idle', badge: null };
+  if (view.relayStatus === 'compacting' || view.relayStatus === 'resuming') return { kind: 'relay', text: view.relayStatus === 'compacting' ? '接力热压中…' : '自动续跑中…', tone: 'warm', badge };
+  if (view.running) return { kind: 'running', text: `对话中 · ${view.contextText}${view.hitText && view.hitText !== '—' ? ` · ${view.hitText}` : ''}`, tone: 'warm', badge };
+  if (view.warming) return { kind: 'warm', text: `保温中 · ${view.contextText} · ${view.hitText}`, tone: 'warm', badge, windowEndsAtMs: view.windowEndsAtMs, contextText: view.contextText, hitText: view.hitText };
+  if (view.physicallyHot && view.cacheExpiresAtMs) return { kind: 'hot', text: `${view.contextText} · 余温`, tone: 'hot', badge, cacheExpiresAtMs: view.cacheExpiresAtMs, contextText: view.contextText };
+  if (others) return { kind: 'bg', text: `${view.contextText} · 后台+${others}`, tone: 'cold', badge: null };
+  if (view.paused) return { kind: 'paused', text: `${view.contextText} · 已暂停`, tone: 'cold', badge: null };
+  if (view.hibernatedAboveGate) return { kind: 'hibernating', text: `${view.contextText} · 已休眠`, tone: 'cold', badge: null };
+  return { kind: 'cold', text: `${view.contextText} · 免保`, tone: 'cold', badge: null };
 }
 
-/**
- * @param {object} input
- * @param {object} input.state   persisted state.json
- * @param {object} input.config  resolved config
- * @param {object|null} input.quota parsed GetUserStatus (optional)
- * @param {Array} input.audit    recent audit events
- * @param {number} input.now
- */
-export function buildUiState({ state = {}, config = {}, quota = null, audit = [], now = Date.now() } = {}) {
-  const armed = state.armed === true;
-  const enabled = config.enabled !== false;
-  const viewId = state.viewCascadeId ?? state.activeCascadeId ?? null;
+export function buildUiState({ state = {}, config = {}, quota = null, audit = [], anchor = null, viewCascadeId = null, viewPanes = null, mode = 'full', rev = 0 } = {}) {
+  const armed = state.armed === true; const enabled = config.enabled !== false;
+  const viewId = viewCascadeId ?? state.viewCascadeId ?? state.activeCascadeId ?? null;
   const record = viewId ? state.conversations?.[viewId] ?? null : null;
   const status = deriveStatus({ config, armed, record });
 
-  const currentModelQuota = modelQuota(quota, record?.model);
-  const modelBudget = budgetPercent(quota, record?.model);
-  const budget = quota ? modelBudget : (Number.isFinite(modelBudget) ? modelBudget : record?.budgetPercent);
-  const label = currentModelQuota?.label ?? record?.modelLabel ?? null;
-  const adminManagedQuota = !Number.isFinite(budget) && (currentModelQuota?.adminManaged === true || quota?.quotaMode === 'admin_managed');
-  const budgetText = adminManagedQuota ? 'Team 托管' : formatPercent(budget);
-  const { fiveHourFraction, sevenDayFraction } = currentModelQuota ?? {};
-  const windowParts = [
-    Number.isFinite(fiveHourFraction) ? `5h ${formatPercent(fiveHourFraction, { asFraction: true })}` : null,
-    Number.isFinite(sevenDayFraction) ? `7天 ${formatPercent(sevenDayFraction, { asFraction: true })}` : null,
-  ].filter(Boolean);
-  const quotaDetail = windowParts.length ? ` (${windowParts.join(' · ')})` : '';
-  const tripReasonText = record?.tripReason === 'budget_floor' && !Number.isFinite(budget)
-    ? '上游限流保护 (429)'
-    : (TRIP_REASON_TEXT[record?.tripReason] ?? '已触发保护');
-  // Which hit rate is worth showing: the ping inside *this* window if there is one, otherwise the
-  // user's own latest turn. A 0% from yesterday's cold ping must never describe today's conversation.
-  const settledAt = Date.parse(record?.settledAt ?? '');
-  const lastPingAt = Date.parse(record?.lastPingAt ?? '');
-  const pingRate = Number.isFinite(record?.lastHitRate)
-    && (!Number.isFinite(settledAt) || (Number.isFinite(lastPingAt) && lastPingAt >= settledAt))
-    ? record.lastHitRate
-    : null;
+  const mq = modelQuota(quota, record?.model);
+  const mb = budgetPercent(quota, record?.model);
+  const budget = quota ? mb : (Number.isFinite(mb) ? mb : record?.budgetPercent);
+  const label = mq?.label ?? record?.modelLabel ?? null;
+  const adminManaged = !Number.isFinite(budget) && (mq?.adminManaged === true || quota?.quotaMode === 'admin_managed');
+  const budgetText = adminManaged ? 'Team 托管' : formatPercent(budget);
+  const winParts = [Number.isFinite(mq?.fiveHourFraction) ? `5h ${formatPercent(mq.fiveHourFraction, { asFraction: true })}` : null, Number.isFinite(mq?.sevenDayFraction) ? `7天 ${formatPercent(mq.sevenDayFraction, { asFraction: true })}` : null].filter(Boolean);
+  const quotaDetail = winParts.length ? ` (${winParts.join(' · ')})` : '';
+  const tripReasonText = record?.tripReason === 'budget_floor' && !Number.isFinite(budget) ? '上游限流保护 (429)' : (TRIP_REASON_TEXT[record?.tripReason] ?? '已触发保护');
+
+  const settledAtMs = parseClock(record?.settledAt); const lastPingAtMs = parseClock(record?.lastPingAt);
+  const pingRate = Number.isFinite(record?.lastHitRate) && (!Number.isFinite(settledAtMs) || (Number.isFinite(lastPingAtMs) && lastPingAtMs >= settledAtMs)) ? record.lastHitRate : null;
   const turnRate = Number.isFinite(record?.turnHitRate) ? record.turnHitRate : null;
-  const shownRate = Number.isFinite(pingRate) ? pingRate : turnRate;
-  const hitRate = shownRate;
+  const hitRate = Number.isFinite(pingRate) ? pingRate : turnRate;
   const hitSource = Number.isFinite(pingRate) ? 'ping' : (Number.isFinite(turnRate) ? 'turn' : null);
 
   const contextTokens = record?.contextTokens ?? null;
-  const aboveGate = Number.isFinite(contextTokens) ? contextTokens >= config.warmMinTokens : false;
-
-  const warmth = warmthOf({ record, state, config, now });
-  const remainingMs = record ? Math.max(0, (Date.parse(record.windowEndsAt ?? '') || now) - now) : null;
-  const pingAt = parseClock(record?.nextPingAt);
-  const nextPingMs = pingAt === null ? null : Math.max(0, pingAt - now);
-
-  // Physical heat: the cache is warm only if the server was touched within its TTL (or the agent is
-  // running right now). A 99% hit from four hours ago must never light the card up.
-  const ttlMs = Number.isFinite(record?.ttlMs) && record.ttlMs > 0 ? record.ttlMs : config.ttlFallbackMs;
-  const responseMs = parseClock(record?.lastResponseAt) ?? 0;
-  const settledMs = parseClock(record?.settledAt) ?? 0;
-  const touchMs = Math.max(
-    parseClock(record?.lastValidPingAt) ?? 0,
-    parseClock(record?.lastTouchAt) ?? 0,
-    responseMs > 0 ? responseMs : settledMs,
-  );
-  const sinceTouchMs = touchMs > 0 ? Math.max(0, now - touchMs) : null;
+  const aboveGate = Number.isFinite(contextTokens) && contextTokens >= (config.warmMinTokens ?? 120000);
+  const ttlMs = Number.isFinite(record?.ttlMs) && record.ttlMs > 0 ? record.ttlMs : resolveTtlMs(state?.learners?.[record?.model] ?? null, record?.model, config.ttlFallbackMs ?? 240000, record?.modelLabel ?? '');
+  const respMs = parseClock(record?.lastResponseAt) ?? 0;
+  const lastTouchAtMs = Math.max(parseClock(record?.lastValidPingAt) ?? 0, parseClock(record?.lastTouchAt) ?? 0, respMs > 0 ? respMs : (settledAtMs ?? 0), record?.lastPingOk === false ? 0 : (lastPingAtMs ?? 0)) || null;
+  const cacheExpiresAtMs = lastTouchAtMs ? lastTouchAtMs + ttlMs : null;
+  const windowEndsAtMs = parseClock(record?.windowEndsAt);
+  const nextPingAtMs = parseClock(record?.nextPingAt);
   const running = record?.status === 'CASCADE_RUN_STATUS_RUNNING';
   const waitingOnBackground = !running && record?.waitingOnBackground === true;
-  const physicallyHot = record?.awaitingAccountWarm !== true
-    && (running || (record?.compactedRecently !== true && sinceTouchMs !== null && sinceTouchMs < ttlMs));
 
-  // "Warming" is a physical claim: it needs an open window, an armed record and no pending warm-up.
-  const warming = Boolean(record)
-    && record.paused !== true
-    && record.awaitingAccountWarm !== true
-    && (record.state === 'WARM' || record.state === 'PREHEAT_COMPACT')
-    && Number.isFinite(remainingMs) && remainingMs > 0
-    && (aboveGate || record.manualWarm === true);
+  const physicallyHot = Boolean(record) && record.awaitingAccountWarm !== true && (running || (record.compactedRecently !== true && record.state !== 'HIBERNATING' && cacheExpiresAtMs !== null));
+  const warming = Boolean(record) && record.paused !== true && record.scope !== 'subagent' && record.awaitingAccountWarm !== true && (record.state === 'WARM' || record.state === 'PREHEAT_COMPACT') && windowEndsAtMs !== null && (aboveGate || record.manualWarm === true);
+  const hibernatedAboveGate = Boolean(record) && record.state === 'HIBERNATING' && aboveGate && record.compactedRecently !== true;
+  const pingFailed = record?.lastPingOk === false && lastPingAtMs !== null && lastTouchAtMs !== null && lastPingAtMs >= lastTouchAtMs;
+  const netDeg = warming && (state?.network?.offline === true || (pingFailed && (record?.lastPingErrorKind === 'network' || record?.lastPingReason === 'network_offline')));
+  const effHibReason = record?.hibernateReason === 'cache_expired_idle' && record?.lastPingOk === false && record?.lastPingReason === 'no_response' ? 'ping_timeout' : record?.hibernateReason;
+  const hibernateLabel = record?.compactAt ? '已趁热压缩' : (HIBERNATE_REASON_TEXT[effHibReason] ?? '已休眠存断点');
+  const hibNotice = {
+    network_offline: '断网/上游不可达导致续命中断，缓存已冷却休眠（恢复后发消息或点强制保活）',
+    ping_timeout: '上次续命等待超时，缓存已冷却休眠',
+    ping_error: '上次续命调用报错，缓存已冷却休眠',
+    cache_expired_idle: '空闲超缓存寿命已自动休眠',
+  }[effHibReason] ?? null;
 
-  const pool = poolOf(state, config, now, viewId);
+  const pool = poolOf(state, config, viewId);
+  const viewInPool = pool.some((row) => row.isView);
+  const scope = record?.scope || (record?.isSideQuestion ? 'side_question' : 'main');
+  const canHotCompact = Boolean(armed && enabled && warming && physicallyHot && !running && !waitingOnBackground && record?.state !== 'PREHEAT_COMPACT' && !record?.compactAt && config.hotCompactEnabled && Number.isFinite(contextTokens) && contextTokens >= (config.hotCompactMinTokens ?? 180000) && !(Number.isFinite(budget) && budget < config.minQuotaPercent));
 
-  const customWarmMinutes = Number.isFinite(Number(record?.customWarmMinutes)) && Number(record?.customWarmMinutes) >= 1
-    ? Math.min(1440, Math.round(Number(record.customWarmMinutes)))
-    : null;
-  const effectiveWarm = effectiveWarmMinutes(record, config);
+  const mShort = modelShortOf(label ?? modelTextOf({ model: record?.model }));
+  const view = record ? {
+    cascadeId: record.cascadeId, title: record.title || (record.isSideQuestion ? '支线提问' : '未命名会话'),
+    scope, isSideQuestion: scope === 'side_question', parentCascadeId: record.parentCascadeId ?? null,
+    model: modelTextOf({ label, model: record.model }), modelLabel: label ? modelTextOf({ label }) : modelTextOf({ model: record.model }),
+    modelShort: mShort, modelText: adminManaged ? `${mShort} · Team 托管配额` : `${mShort} · 额度 ${budgetText}${quotaDetail}`,
+    budgetText, contextTokens, contextText: formatTokens(contextTokens),
+    contextLabel: running && aboveGate ? '对话运行中（缓存实时热）' : waitingOnBackground ? (warming ? '后台等待中 · 仅保活' : '后台等待中 · 免保活') : record.compactedRecently === true ? '已压缩 · 免保活' : warming ? '已达标 · 保活中' : record.paused === true || record.state === 'TRIPPED' ? (aboveGate ? '已达标 · 已暂停' : '已暂停') : hibernatedAboveGate ? '已达标 · 已休眠' : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
+    compactedRecently: record.compactedRecently === true, running, waitingOnBackground, warming, canHotCompact,
+    paused: record.paused === true, manualWarm: record.manualWarm === true, state: record.state ?? null,
+    hibernatedAboveGate, hibernateLabel, hitRate, hitSource, hitText: physicallyHot && hitRate !== null ? formatPercent(hitRate, { asFraction: true }) : '—',
+    physicallyHot, ttlMs, lastTouchAtMs, cacheExpiresAtMs, windowEndsAtMs, nextPingAtMs,
+    customWarmMinutes: Number.isFinite(Number(record.customWarmMinutes)) && Number(record.customWarmMinutes) >= 1 ? Math.min(1440, Math.round(Number(record.customWarmMinutes))) : null,
+    effectiveWarmMinutes: effectiveWarmMinutes(record, config),
+    tripReason: record.tripReason ?? null, tripText: record.tripReason ? tripReasonText : null,
+    relayStatus: record.relayStatus ?? null, autoResumeCount: record.autoResumeCount ?? 0, maxAutoResumes: config.maxAutoResumesPerUserTurn ?? 3,
+    notice: record.awaitingAccountWarm === true ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
+      : record.contextOverCacheLimit === true ? { kind: 'context', text: '上下文已超 300K 缓存上限，建议趁热压缩' }
+        : netDeg ? { kind: 'network', text: '网络/上游暂时不可达，等待恢复并自动续命' }
+          : waitingOnBackground && warming && Number.isFinite(contextTokens) && contextTokens >= (config.hotCompactMinTokens ?? 180000) ? { kind: 'background', text: '后台进程等待中 · 仅保活，待任务完成后再压缩' }
+            : hibernatedAboveGate && hibNotice ? { kind: 'hibernate', text: hibNotice } : null,
+    handoffText: record.handoffFiles ? `已存断点：${record.handoffFiles} 个文件锚点` : '暂无冬眠断点',
+  } : null;
 
-  const hibernatedAboveGate = Boolean(record)
-    && record.state === 'HIBERNATING'
-    && aboveGate
-    && record.compactedRecently !== true;
-  const pingFailedInStretch = record?.lastPingOk === false
-    && Number.isFinite(lastPingAt)
-    && lastPingAt >= touchMs;
-  const networkDegraded = warming && (
-    state?.network?.offline === true
-    || (pingFailedInStretch && (record?.lastPingErrorKind === 'network' || record?.lastPingReason === 'network_offline'))
-  );
-  const effectiveHibernateReason = hibernatedAboveGate
-    ? (record.hibernateReason === 'network_offline'
-      || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false
-        && (record.lastPingErrorKind === 'network' || record.lastPingReason === 'network_offline'
-          || /\bEOF\b|loadCodeAssist|ECONNRESET|ETIMEDOUT/i.test(String(record.lastPingError ?? ''))))
-      ? 'network_offline'
-      : (record.hibernateReason === 'ping_timeout'
-        || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false && record.lastPingReason === 'no_response')
-        ? 'ping_timeout'
-        : (record.hibernateReason === 'ping_error'
-          || (record.hibernateReason === 'cache_expired_idle' && record.lastPingOk === false && record.lastPingReason === 'send_error')
-          ? 'ping_error'
-          : record.hibernateReason)))
-    : record?.hibernateReason;
-  const hibernateLabel = record?.compactAt
-    ? '已趁热压缩'
-    : (HIBERNATE_REASON_TEXT[effectiveHibernateReason] ?? '已休眠存断点');
-  const hibernateNotice = effectiveHibernateReason === 'network_offline'
-    ? '断网/上游不可达导致续命中断，缓存已冷却休眠（恢复网络后发消息或点下方强制保活）'
-    : effectiveHibernateReason === 'ping_timeout'
-      ? '上次续命等待超时，缓存已冷却休眠（发消息或点下方强制保活）'
-      : effectiveHibernateReason === 'ping_error'
-        ? '上次续命调用报错，缓存已冷却休眠（发消息或点下方强制保活）'
-        : effectiveHibernateReason === 'cache_expired_idle'
-          ? '空闲超缓存寿命已自动休眠（发消息或点下方强制保活）'
-          : null;
-  const remainingValue = warming
-    ? formatCountdown(remainingMs)
-    : running
-      ? '对话中'
-      : record?.paused === true || record?.state === 'TRIPPED'
-        ? '已暂停'
-        : hibernatedAboveGate
-          ? '已休眠'
-          : '免保';
+  const capsule = capsuleOf({ status, armed, enabled, view, poolCount: pool.length, viewInPool });
+  const panes = panesOf(state, viewId, viewPanes);
 
-  const view = record
-    ? {
-      cascadeId: record.cascadeId,
-      title: record.title || (record.isSideQuestion ? '支线提问' : '未命名会话'),
-      isSideQuestion: record.isSideQuestion === true,
-      model: modelTextOf({ label, model: record.model }),
-      modelLabel: label ? modelTextOf({ label }) : modelTextOf({ model: record.model }),
-      modelShort: modelShortOf(label ?? modelTextOf({ model: record.model })),
-      modelText: adminManagedQuota
-        ? `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · Team 托管配额`
-        : `${modelShortOf(label ?? modelTextOf({ model: record.model }))} · 额度 ${budgetText}${quotaDetail}`,
-      budgetText,
-      contextTokens,
-      contextText: formatTokens(contextTokens),
-      contextLabel: record.status === 'CASCADE_RUN_STATUS_RUNNING' && aboveGate
-        ? '对话运行中（缓存实时热）'
-        : waitingOnBackground
-          ? (warming ? '后台等待中 · 仅保活' : '后台等待中 · 免保活')
-          : record.compactedRecently === true
-            ? '已压缩 · 免保活'
-            : warming
-              ? '已达标 · 保活中'
-              : record.paused === true || record.state === 'TRIPPED'
-                ? (aboveGate ? '已达标 · 已暂停' : '已暂停')
-                : hibernatedAboveGate
-                  ? '已达标 · 已休眠'
-                  : (Number.isFinite(contextTokens) ? '免保活' : '测量中'),
-      compactedRecently: record.compactedRecently === true,
-      contextSource: record.contextSource ?? null,
-      running,
-      waitingOnBackground,
-      warming,
-      nextPingMs,
-      canHotCompact: Boolean(armed && enabled && warming && physicallyHot && !running && !waitingOnBackground
-        && record.state !== 'PREHEAT_COMPACT' && !record.compactAt && config.hotCompactEnabled
-        && Number.isFinite(contextTokens) && contextTokens >= config.hotCompactMinTokens
-        && !(Number.isFinite(budget) && budget < config.minQuotaPercent)),
-      paused: record.paused === true,
-      manualWarm: record.manualWarm === true,
-      state: record.state ?? null,
-      hibernateReason: record.hibernateReason ?? null,
-      hitRate,
-      hitSource,
-      hitText: physicallyHot && hitRate !== null ? formatPercent(hitRate, { asFraction: true }) : '—',
-      // The big number on the cache card: short, never truncated, and only "hot" when the cache is
-      // *physically* warm right now.
-      cacheText: physicallyHot
-        ? (hitSource && Number.isFinite(hitRate) ? `${formatPercent(hitRate, { asFraction: true })} 命中` : '实时刷热')
-        : '已冷却',
-      // The countdown lives in the sub-line, where there is room for it.
-      cacheSub: physicallyHot
-        ? (warming && nextPingMs !== null && nextPingMs > 0
-          ? `${formatCountdown(nextPingMs)} 后续命`
-          : (Number.isFinite(warmth.ms) && warmth.ms > 0 ? `${warmth.text} 后过期` : ''))
-        : (Number.isFinite(hitRate) && hitRate !== null
-          ? `上次命中 ${formatPercent(hitRate, { asFraction: true })}`
-          : (record.awaitingAccountWarm === true ? '待发言预热' : '')),
-      warmthMs: warmth.ms,
-      warmthText: warmth.text,
-      warmthWarm: physicallyHot && warmth.warm,
-      physicallyHot,
-      sinceTouchMs,
-      cacheTone: physicallyHot ? 'hot' : 'cold',
-      remainingMs,
-      customWarmMinutes,
-      effectiveWarmMinutes: effectiveWarm,
-      remainingValue,
-      remainingText: warming
-        ? formatCountdown(remainingMs)
-        : running
-          ? (aboveGate ? '回复后自动保活' : '低于门槛')
-          : record.paused === true
-            ? '已手动暂停'
-            : record.state === 'TRIPPED'
-              ? tripReasonText
-              : hibernatedAboveGate
-                ? hibernateLabel
-                : '无需保活',
-      warmText: warming
-        ? `${formatCountdown(remainingMs)} / ${effectiveWarm}分${customWarmMinutes !== null ? '·自定' : ''}`
-        : running
-          ? (aboveGate ? '回复后自动保活' : '低于门槛')
-          : record.paused === true
-            ? '已手动暂停'
-            : record.state === 'TRIPPED'
-              ? tripReasonText
-              : hibernatedAboveGate
-                ? hibernateLabel
-                : (customWarmMinutes !== null ? `本窗 ${customWarmMinutes}分` : '无需保活'),
-      progress: warming ? windowProgress({ record, config, now }) : 0,
-      tripReason: record.tripReason ?? null,
-      tripText: record.tripReason ? tripReasonText : null,
-      notice: record.awaitingAccountWarm === true
-        ? { kind: 'account', text: '已切换账号 · 待发言预热缓存' }
-        : record.contextOverCacheLimit === true
-          ? { kind: 'context', text: '上下文已超后端缓存上限（~330K），建议 /compact' }
-          : networkDegraded
-            ? { kind: 'network', text: '网络/上游暂时不可达，正在等待恢复并自动续命' }
-            : waitingOnBackground && warming && Number.isFinite(contextTokens) && contextTokens >= config.hotCompactMinTokens
-              ? { kind: 'background', text: '后台进程等待中 · 仅续命保活，待任务完成后再压缩' }
-              : hibernatedAboveGate && hibernateNotice
-                ? { kind: 'hibernate', text: hibernateNotice }
-                : null,
-      handoffText: record.handoffFiles ? `已存断点：${record.handoffFiles} 个文件锚点` : '暂无冬眠断点',
-    }
-    : null;
-
-  const update = normalizeUpdateState(state.update, state.update?.currentVersion ?? CURRENT_VERSION);
-  const updateAvailable = Boolean(update.hasUpdate && update.latestVersion && update.dismissedVersion !== update.latestVersion);
-  const capsule = capsuleOf({ status, armed, enabled, view, pool, config, update });
+  if (mode === 'pill') {
+    return {
+      version: 5, rev, mode: 'pill', pluginVersion: CURRENT_VERSION, armed, enabled, networkOffline: state?.network?.offline === true,
+      status, statusText: STATUS_TEXT[status] ?? '待命中', viewCascadeId: viewId, capsule, panes, mutations: activeMutationsOf(state),
+      config: { showCapsule: config.showCapsule !== false, autoRelayEnabled: config.autoRelayEnabled !== false },
+      view: view ? { cascadeId: view.cascadeId, scope: view.scope, contextTokens: view.contextTokens, contextText: view.contextText, warming: view.warming, running: view.running, physicallyHot: view.physicallyHot, windowEndsAtMs: view.windowEndsAtMs, cacheExpiresAtMs: view.cacheExpiresAtMs, nextPingAtMs: view.nextPingAtMs, hitText: view.hitText, relayStatus: view.relayStatus } : null,
+      anchorSummary: anchor ? { epoch: anchor.epoch ?? 1, hasBlockers: Boolean(anchor.hasBlockers ?? anchor.sections?.hasBlockers), staleCount: anchor.staleCount ?? 0, inheritedFromParent: Boolean(anchor.inheritedFromParent) } : null,
+    };
+  }
 
   return {
-    version: 2,
-    pluginVersion: update.currentVersion ?? CURRENT_VERSION,
-    at: now,
-    armed,
-    enabled,
-    networkOffline: state?.network?.offline === true,
-    status,
-    statusText: STATUS_TEXT[status] ?? '待命中',
-    viewCascadeId: viewId,
-    ui: {
-      open: state.ui?.open === true,
-      pos: state.ui?.pos ?? null,
-      view: state.ui?.view === 'settings' ? 'settings' : 'main',
-    },
-    view,
-    panes: panesOf(state, viewId, now),
-    mutations: activeMutationsOf(state, now),
-    capsule,
-    pool,
-    poolLimit: config.maxConcurrentSessions ?? 3,
-    config: pickConfig(config),
-    learners: pickLearners(state, config),
-    handoff: {
-      at: record?.handoffAt ?? null,
-      clock: formatClock(record?.handoffAt),
-      files: record?.handoffFiles ?? 0,
-      text: view?.handoffText ?? '暂无冬眠断点',
-    },
-    update: {
-      ...update,
-      hasUpdate: updateAvailable,
-      dismissed: Boolean(update.hasUpdate && update.dismissedVersion === update.latestVersion),
-    },
+    version: 5, rev, mode: 'full', pluginVersion: CURRENT_VERSION, armed, enabled, networkOffline: state?.network?.offline === true,
+    status, statusText: STATUS_TEXT[status] ?? '待命中', viewCascadeId: viewId, view, anchor, panes,
+    mutations: activeMutationsOf(state), capsule, pool, poolLimit: config.maxConcurrentSessions ?? 0,
+    config: { enabled: armed && enabled, targetWarmMinutes: config.targetWarmMinutes, warmMinTokens: config.warmMinTokens, hotCompactEnabled: config.hotCompactEnabled, hotCompactMinTokens: config.hotCompactMinTokens, heavyCompactMinTokens: config.heavyCompactMinTokens, autoRelayEnabled: config.autoRelayEnabled !== false, maxAutoResumesPerUserTurn: config.maxAutoResumesPerUserTurn ?? 3, maxConcurrentSessions: config.maxConcurrentSessions, minQuotaPercent: config.minQuotaPercent, costPerPingThreshold: config.costPerPingThreshold, hitRateThreshold: config.hitRateThreshold, showCapsule: config.showCapsule !== false, pingText: config.pingText },
+    learners: Object.entries(state?.learners ?? {}).map(([model, l]) => { const lbl = modelTextOf({ label: l?.label, model }); const t = learnerTtlMs(l, defaultTtlForModel(model, config?.ttlFallbackMs ?? 240000, l?.label ?? '')); return { model: lbl, label: lbl, samples: l?.samples ?? 0, ttlMs: t, ttlText: formatTtlCn(t) }; }),
+    handoff: { at: record?.handoffAt ?? null, clock: formatClock(record?.handoffAt), files: record?.handoffFiles ?? 0, text: view?.handoffText ?? '暂无冬眠断点' },
     audit: pickAudit(audit),
   };
 }

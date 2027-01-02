@@ -37,18 +37,22 @@ jobs:
           set -euo pipefail
           while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.mjs' '*.js')
 
-      - name: sidecar declares the aux pane panel
+      - name: sidecar and anchor contract
         shell: bash
         run: |
           set -euo pipefail
           node -e "
             const fs = require('node:fs');
             const sidecar = JSON.parse(fs.readFileSync('sidecars/ember/sidecar.json', 'utf8'));
-            if (sidecar.has_web_ui !== true) { console.error('has_web_ui must be true'); process.exit(1); }
-            const view = (sidecar.ui_config?.views ?? [])[0];
-            if (!view || view.entrypoint !== 'SIDECAR_UI_ENTRYPOINT_AUX_PANE') { console.error('aux pane entrypoint missing'); process.exit(1); }
+            if (sidecar.has_web_ui !== false) { console.error('has_web_ui must be false'); process.exit(1); }
             if (!fs.existsSync('assets/capsule.js')) { console.error('capsule asset missing'); process.exit(1); }
-            console.log('sidecar ui ok');
+            if (!fs.existsSync('rules/AGENTS.md')) { console.error('rules/AGENTS.md missing'); process.exit(1); }
+            const ruleLines = fs.readFileSync('rules/AGENTS.md', 'utf8').replace(/\r\n/g, '\n').trimEnd().split('\n').length;
+            if (ruleLines > 50) { console.error('rules/AGENTS.md exceeds 50 lines: ' + ruleLines); process.exit(1); }
+            for (const skill of ['skills/anchor-pivot/SKILL.md', 'skills/anchor-review/SKILL.md']) {
+              if (!fs.existsSync(skill)) { console.error('missing skill: ' + skill); process.exit(1); }
+            }
+            console.log('sidecar and anchor contract ok');
           "
 
       - name: manifests are valid JSON
@@ -72,7 +76,7 @@ jobs:
             console.log('plugin.json ok');
           "
 
-      - name: hooks.json points at a real file
+      - name: hooks.json points at real files
         shell: bash
         run: |
           set -euo pipefail
@@ -81,9 +85,16 @@ jobs:
             const hooks = JSON.parse(fs.readFileSync('hooks.json', 'utf8'));
             const names = Object.keys(hooks);
             if (names.length !== 1) { console.error('expected exactly one named hook'); process.exit(1); }
-            for (const handler of hooks[names[0]].PreInvocation) {
-              const file = handler.command.replace(/^node\s+/, '').replace(/^\.\//, '');
-              if (!fs.existsSync(file)) { console.error('missing hook file: ' + file); process.exit(1); }
+            const group = hooks[names[0]];
+            for (const event of ['PreInvocation', 'Stop']) {
+              if (!Array.isArray(group[event]) || !group[event].length) {
+                console.error('missing hook event: ' + event);
+                process.exit(1);
+              }
+              for (const handler of group[event]) {
+                const file = handler.command.replace(/^node\s+/, '').replace(/^\.\//, '');
+                if (!fs.existsSync(file)) { console.error('missing hook file: ' + file); process.exit(1); }
+              }
             }
             console.log('hooks.json ok');
           "
@@ -113,6 +124,15 @@ jobs:
               if (state.config.targetWarmMinutes !== 45) { console.error('unexpected default'); process.exit(1); }
               if (!Array.isArray(state.conversations)) { console.error('conversations must be a list'); process.exit(1); }
               console.log('status ok');
+            });
+          "
+          node bin/ember.mjs check --json | node -e "
+            let raw = '';
+            process.stdin.on('data', (chunk) => { raw += chunk; });
+            process.stdin.on('end', () => {
+              const res = JSON.parse(raw);
+              if (!res.ok) { console.error('check failed', res.problems); process.exit(1); }
+              console.log('check ok');
             });
           "
 

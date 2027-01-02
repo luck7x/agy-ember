@@ -1,8 +1,8 @@
 # Protocol — the contracts agy-ember depends on
 
-Everything below was measured on **Antigravity 2.38.0 (LS 2.38.0)** on this machine, on
-2026-12-08, against a throwaway conversation. `bin/probe-ls.mjs` re-checks each item; if a check
-fails after an upgrade, this file is what needs updating first.
+Everything below was measured on **Antigravity 2.38.0 (LS 2.38.0)** against a throwaway
+conversation. The offline contract tests in `tests/*.test.mjs` verify these shapes; if a field
+changes after an Antigravity upgrade, this file is what needs updating first.
 
 The language server is the authority. Peer projects are intelligence, not truth.
 
@@ -181,7 +181,7 @@ conversations, so it never has one to clean up.
 
 ## 4. Step types observed
 
-Measured on a real 344-step Carbon (High) conversation (`f55fac60…`):
+Measured on a real 344-step Carbon (High) conversation (`<cascade-a>…`):
 
 | Step | Payload |
 | :-- | :-- |
@@ -219,8 +219,8 @@ decision hangs on.
 
 | Conversation | Checkpoint step | Compaction request | First turn after | Generator metadata |
 | :-- | :-- | :-- | :-- | :-- |
-| `f57b9bb1…` | 291 | `in 433,763 / out 4,906` | `in 23,490` | correct (~237K later) |
-| `8e49b9d5…` | 356 (last step) | `in 451,302 / out 6,073` | — (no turn yet) | **stale: 458,184** |
+| `<cascade-b>…` | 291 | `in 433,763 / out 4,906` | `in 23,490` | correct (~237K later) |
+| `<cascade-c>…` | 356 (last step) | `in 451,302 / out 6,073` | — (no turn yet) | **stale: 458,184** |
 
 The `CHECKPOINT` step is `{type, status, metadata, checkpoint:{}}` — an empty payload, no summary
 text. Its `metadata.modelUsage.inputTokens` is the size *before* compaction and `outputTokens` is the
@@ -343,18 +343,10 @@ then — a 300K cold read is a waste of money).
 
 ## 7. Sidecar UI contract
 
-`sidecars/ember/sidecar.json` declares the panel the same way agy-powertools does:
-
-```json
-{ "has_web_ui": true,
-  "agent_permissions": { "allows_user_interactions": false },
-  "ui_config": { "display_name": "Ember",
-    "views": [ { "path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "Ember" } ] } }
-```
-
-`sidecar_sdk`'s `SidecarApp` requires `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and
-`ANTIGRAVITY_SIDECAR_WEB_PORT`; GET pages are open, non-GET requests must carry the UI token
-(`x-sidecar-token` header or `?token=`). The panel reads the token out of `location.search`.
+`sidecars/ember/sidecar.json` sets `"has_web_ui": false` and runs strictly headless without opening
+an HTTP Aux Pane server. The in-page Shadow DOM console attaches directly to chat targets over the
+local `DevToolsActivePort` Browser WebSocket (`Runtime.addBinding` + `Runtime.evaluate`), pushing
+read-only view-model snapshots only when state changes.
 
 ## 8. What is *not* used, and why
 

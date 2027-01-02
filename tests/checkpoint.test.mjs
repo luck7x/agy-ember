@@ -11,7 +11,7 @@ const planner = (usage) => ({ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', metadat
 const checkpoint = (usage) => ({ type: 'CORTEX_STEP_TYPE_CHECKPOINT', metadata: { modelUsage: usage }, checkpoint: {} });
 
 /**
- * Synthesised from the real conversation `f57b9bb1…`: the user ran /compact at step 291 (433,763
+ * Synthesised from a real compacted conversation: the user ran /compact at step 291 (433,763
  * tokens read, 4,906 written as the summary), then their next turn measured 23,490 tokens.
  */
 const compactedTrail = [

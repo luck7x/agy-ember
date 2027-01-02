@@ -3,6 +3,39 @@
 All notable changes to this project are documented here. The format loosely follows
 Keep a Changelog; versions follow SemVer.
 
+## [5.2.1] — 2027-01-02
+
+Root-cause elimination of keep-warm ping races when a user sends, retries, or edits a message right around a scheduled keep-warm boundary:
+
+- **Turn-scoped `inspectTurnTail` usage isolation & monotonic `lastTouchAt` (`src/trajectory.mjs`, `src/scheduler.mjs`)**:
+  - Previously `inspectTurnTail()` scanned the last 8 steps backward without stopping at the latest `USER_INPUT` / `CHECKPOINT` turn boundary. When a newly submitted user turn was briefly exposed as `IDLE` before `PLANNER_RESPONSE` attached `modelUsage`, `settle` inherited the *previous* turn's timestamp (~minutes old), rewound `lastTouchAt` backward, and computed `nextPingAt` in the past—firing an immediate keep-warm ping into the user's fresh turn.
+  - `inspectTurnTail()` now bounds `turnUsage` and `turnUsageTimestamp` strictly after the latest non-ping turn boundary, tracks `unansweredUserTurn`, and enforces monotonic `lastTouchAt = Math.max(prevTouch, ...)` so `lastTouchAt` never rewinds and `nextPingAt` is suppressed while a user turn awaits an assistant response.
+- **Pre-queue synchronous `lastClientSendAt` & `lastUserRevertAt` barriers (`sidecars/ember/main.mjs`, `src/actions.mjs`, `src/state.mjs`, `src/scheduler.mjs`)**:
+  - Renderer `SendUserCascadeMessage` template capture (`template`), `manual-compact`, and `pause-conversation` events now stamp `record.lastClientSendAt` (and `manualCompactInflight` / `paused`) synchronously in memory *before* entering the `serialize` queue, allowing an already-running `tick` awaiting RPC I/O to abort before sending a ping.
+  - Added `CLIENT_SEND_BARRIER_MS` (25 s) and `USER_REVERT_GRACE_MS` (20 s) across `tickConversation()`, `decide()`, `computeNextWakeMs()`, `verifyLiveIdleBeforeMutation()`, and pre-send `runPing()`.
+- **Same-index Retry / Edit causality detection (`src/scheduler.mjs`)**:
+  - `hasUserTurnAdvanced()` now detects both `lastUserInputStepIndex` changes and same-index message retries where `summary.lastUserInputTime` advances beyond `Math.max(prevInputAt, settledAt, compactAt) + 500ms`.
+
+## [5.2.0] — 2027-01-01
+
+Zero-idle-I/O CQRS architecture, Mode B active long-task hot-compact relay, high-signal semantic memory anchors (`anchor.md` + Named Tracks), and Per-Target dual-mode floating console:
+
+- **Zero-idle-I/O event-driven core & Named Pipe IPC (`src/scheduler.mjs`, `src/ipc.mjs`, `src/audit.mjs`, `src/state.mjs`)**:
+  - Disarmed, hibernating, and `< 120K` conversations sleep at `Infinity` with zero 1 Hz timers and zero background disk writes.
+  - `Stop` hook wakes the sidecar directly over an authenticated Named Pipe / Unix domain socket (`src/ipc.mjs`), and CLI commands talk IPC-first with lock-guarded offline fallback.
+  - Replaced synchronous audit tail reads and repeated `cascadeConfig` blobs with an in-memory async audit ring (`createAuditRing`) and deduplicated `state.json` config packing.
+- **Mode B active long-task hot-compact & auto-resume relay (`src/scheduler.mjs`, `src/mailbox.mjs`, `hooks/pre-invocation.mjs`, `hooks/stop.mjs`)**:
+  - Added non-inverting context watermark awareness (`160K` soft / `180K` voluntary stage boundary / `230K` strong reminder / `260K` cache-cliff warning; `>= 300K` degrades safely to silent flush).
+  - When an active main-scope task writes `next_action: relay` into `scratch/anchor.md` at a clean stage boundary (`fullyIdle: true`, verified `anchorSig` signature, hot cache), Ember runs `/compact` while the prefix is still cached, restores the semantic anchor + mechanical file index via atomic mailbox, and resumes execution automatically (capped by `maxAutoResumesPerUserTurn`).
+  - Removed the legacy 6-minute idle heavy-compaction steal (`heavyCompactIdleMinutes`); idle sessions inside their budget window keep warming peacefully under Mode A until `last_hot_slot`.
+- **High-signal semantic memory anchor & Named Tracks (`src/memory.mjs`, `src/fingerprints.mjs`, `src/anchor-view.mjs`, `rules/AGENTS.md`, `skills/`)**:
+  - Per-conversation `scratch/anchor.md` (`<= 2.5 KB`) with Epoch generation tracking, physical Tombstone section (`[superseded:E<N>]` filtering), and automatic stale-anchor demotion when `anchor.md` predates the latest human turn before compaction.
+  - Explicit island isolation by default (`tracks: []`, `borrow_sessions: []`), optional Named Tracks (`inbox.md` draft pool -> `anchor-review` quality gate -> `memory.md <= 6 KB` with `[STALE-CHECK]` SHA-1 line-fingerprint verification), and `anchor-pivot` workflow pivot protocol.
+  - Strict three-tier scope boundary: `main` read/write, `/btw` (`side_question`) read-only parent anchor inheritance, and `subagent` full exemption.
+- **Per-Target Browser-WS dual-mode Shadow DOM console (`src/cdp.mjs`, `src/inject.mjs`, `src/ui-state.mjs`, `assets/capsule.js`)**:
+  - Attaches independently to every open Antigravity chat window, switches seamlessly between a compact pill/popover and a wide dual-column console (Keep-Warm + Anchor/Tracks), and pushes time-invariant snapshots with zero anchor disk reads while collapsed.
+  - Removed the legacy HTTP Aux Pane server (`src/panel.mjs`, `src/api.mjs`, `src/sidecar-ui.mjs`) and 6-hour background GitHub polling (`src/update.mjs`) in favor of zero-outbound operation and on-demand `ember update`.
+
 ## [3.6.6] — 2026-12-29
 
 Root-cause upstream connectivity gate, stateful offline flag recovery, transient retry cancellation, and orphaned keep-warm self-healing:

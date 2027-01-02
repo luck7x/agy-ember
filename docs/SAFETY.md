@@ -97,7 +97,7 @@ Compaction rewrites the conversation's working context. It is semantic loss, and
 
 | Leaves the machine? | Never |
 | :-- | :-- |
-| Network destinations | Scheduler: `localhost` only (the local language server). Optional updater (`src/update.mjs`, controlled by `autoUpdateCheck`): read-only GET requests to public GitHub release/tag endpoints with zero user, conversation, or quota data |
+| Network destinations | Scheduler & UI: `127.0.0.1` / `localhost` only (the local language server and local DevTools port). No background outbound network polling; `ember update` runs `git pull --ff-only` only when explicitly invoked by the user |
 | Content sent | one fixed sentence per ping: `Reply OK only. Do not call any tools.` |
 | Content written to disk | `state.json` (ids, counters, per-model TTL learners, the rendered ≤300-char index), `audit.jsonl` (ids, token counts, decisions), `handoff/*.json|.md` (file paths, line ranges, commands, cwd, exit codes) |
 | Content in the audit log | no prompts, no file bodies, no command output, no tokens, no email |
@@ -136,16 +136,16 @@ truncated file that would poison the next start.
 
 ## 9. The UI surface
 
-Both surfaces are read-mostly and both are contained:
+The UI runs inside a single Shadow DOM floating console (`has_web_ui: false`, no HTTP server):
 
-| | Capsule (in page) | Panel (Aux Pane) |
-| :-- | :-- | :-- |
-| Delivery | CDP `Runtime.evaluate` + `Runtime.addBinding` | served by the sidecar's own port |
-| Containment | one `<div>` + one open shadow root | its own `plugin://` iframe |
-| Global CSS | none — every rule is inside the shadow root | none — its own document |
-| Host DOM | never touched beyond appending the host `<div>` | never touched |
-| Writes | config patch / action over the binding | `POST /api/config`, `POST /api/action`, token-gated |
-| Off switch | `showCapsule: false` (panel stays) | not loaded when the sidecar is not running |
+| Property | Capsule Console (Shadow DOM) |
+| :-- | :-- |
+| Delivery | Local CDP `Runtime.evaluate` + `Runtime.addBinding` per chat target |
+| Containment | One `<div>` + one open shadow root |
+| Global CSS | None — every rule stays inside the shadow root |
+| Host DOM | Never mutated beyond appending the host `<div>` |
+| Writes | Whitelisted config patch / action over the CDP binding |
+| Off switch | `showCapsule: false` |
 
 - The capsule is **passive**: no port scan, no DOM discovery, nothing at all unless
   `DevToolsActivePort` exists and a loopback https chat page is present. It re-mounts after a reload

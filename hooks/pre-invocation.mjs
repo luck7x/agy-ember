@@ -1,119 +1,83 @@
 #!/usr/bin/env node
-/**
- * PreInvocation hook — the whole of it.
- *
- * Contract (agy-customizations/docs/hooks.md §4): read the payload on stdin, print
- * `{injectSteps:[{systemMessage:{systemMessage, metadata}}]}` on stdout.
- *
- * Two rules make this safe:
- *   1. `systemMessage` persists in the trajectory across turns, so it is injected
- *      EXACTLY ONCE per handoff cycle. A second injection would rewrite the prefix and
- *      destroy the cache the plugin exists to protect.
- *   2. Hooks block the model call, so this reads one small JSON file and prints. It never
- *      talks to the language server and never throws: any problem → `{}`.
- *
- * `metadata.user_markdown` renders a one-line confirmation in the chat that the model
- * never reads, so the human sees "restored 6 file anchors" without paying for it.
- */
-
+/** Zero-Static-Import PreInvocation Hook for agy-ember v5.2 (0-write ping/compact shield + dual-slot mailbox). */
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-import { mergeConfig } from '../src/config.mjs';
-import { handoffPath, readJsonFile, writeJsonAtomic } from '../src/paths.mjs';
-import { loadState, recordInjection, saveState } from '../src/state.mjs';
+const DEFAULT_PING_TEXT = 'Reply OK only. Do not call any tools.';
+const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const INLINE_MOUNT_RE = /(?:^|\s)#(?:track|borrow):[^\s#,;]+/i;
+const BTW_CMD_RE = /^\/btw(?:\s|$)/i;
+const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
 
-function emit(payload) {
-  process.stdout.write(JSON.stringify(payload));
-}
+const emit = (obj) => process.stdout.write(JSON.stringify(obj));
+const existsFast = (f) => { try { fs.statSync(f); return true; } catch { return false; } };
+const resolveDataDir = () => process.env.EMBER_DATA_DIR || process.env.PLUGIN_DATA
+  || path.join(process.env.EMBER_HOME || process.env.ANCHOR_HOME || os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-ember');
+const extractText = (raw) => (typeof raw === 'string' ? raw.trim()
+  : Array.isArray(raw) ? raw.map((x) => (typeof x === 'string' ? x : (x?.text ?? ''))).join('').trim() : '');
+const isSubagentText = (t) => Boolean(t) && (t.includes('<subagent_reminder>')
+  || (t.includes('<SYSTEM_MESSAGE>') && /\[Message\]\s+timestamp=\S+\s+[\s\S]*?\bsender=[0-9a-fA-F-]{8,}/.test(t)));
 
-function readStdin() {
-  try {
-    return fs.readFileSync(0, 'utf8');
-  } catch {
-    return '';
-  }
-}
-
-function main() {
-  const raw = readStdin();
+async function main() {
+  let raw = '';
+  try { raw = fs.readFileSync(0, 'utf8'); } catch { return emit({}); }
   if (!raw.trim()) return emit({});
 
   let payload;
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    return emit({});
+  try { payload = JSON.parse(raw); } catch { return emit({}); }
+  const cid = typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
+  if (!cid || !SESSION_ID_RE.test(cid)) return emit({});
+
+  const invocationNum = typeof payload.invocationNum === 'number' ? payload.invocationNum : 0;
+  const rawInputText = extractText(payload.lastUserInput);
+  const slashName = payload?.slashCommand?.name ?? payload?.slashCommand?.info?.name ?? '';
+  const hasCompactItem = Array.isArray(payload.lastUserInput) && payload.lastUserInput.some((x) => (x?.slashCommand?.info?.name ?? x?.item?.slashCommand?.info?.name) === 'compact');
+  if (rawInputText === DEFAULT_PING_TEXT || COMPACT_CMD_RE.test(rawInputText) || slashName === 'compact' || hasCompactItem) return emit({});
+
+  const isSubagent = Boolean(payload.isSubagent || payload.subagentType || payload.parentConversationId || isSubagentText(rawInputText));
+  const isBtw = !isSubagent && Boolean(payload.isSideQuestion || payload.isBtw || BTW_CMD_RE.test(rawInputText));
+  const scope = isSubagent ? 'subagent' : (isBtw ? 'side_question' : 'main');
+  const hasInlineMount = invocationNum === 0 && scope === 'main' && INLINE_MOUNT_RE.test(rawInputText);
+
+  const mdir = path.join(resolveDataDir(), 'mailbox');
+  const hasRecovery = existsFast(path.join(mdir, `${cid}.recovery.json`));
+  const hasNotice = scope === 'main' && existsFast(path.join(mdir, `${cid}.notice.json`));
+  const hasLegacy = existsFast(path.join(mdir, `${cid}.json`));
+  const hasRetry = existsFast(path.join(mdir, `${cid}.json.retry`));
+  if (!hasRecovery && !hasNotice && !hasLegacy && !hasRetry && !hasInlineMount) return emit({});
+
+  const mailbox = await import('../src/mailbox.mjs');
+  const sysParts = []; const mdParts = [];
+
+  if (hasRecovery || hasNotice || hasLegacy || hasRetry) {
+    for (const env of mailbox.consumeMailboxListAtomic(cid, { allowNotice: scope === 'main', scope, rawInputText })) {
+      if (env.kind === 'relay_warn' && scope === 'main') {
+        mailbox.armRelayListening(cid, {
+          armedAtMs: Date.now(), artifactDir: payload.artifactDirectoryPath || null,
+          cycle: env.cycle ?? 0, checkpoint: env.checkpoint ?? env.cycle ?? 0,
+          userTurnId: env.userTurnId ?? null, thresholdTokens: env.thresholdTokens ?? 230000, ttlMs: env.ttlMs ?? 180000,
+        });
+      }
+      if (typeof env.systemMessage === 'string' && env.systemMessage.trim()) sysParts.push(env.systemMessage.trim());
+      if (typeof env.userMarkdown === 'string' && env.userMarkdown.trim()) mdParts.push(env.userMarkdown.trim());
+    }
   }
 
-  const cascadeId = payload?.conversationId;
-  if (!cascadeId) return emit({});
-
-  const nowMs = Date.now();
-  const state = loadState(undefined, nowMs, { strict: true });
-  const config = mergeConfig(state.config, {});
-  const record = state.conversations?.[cascadeId];
-  if (!record) return emit({});
-
-  // Never inject on Ember's own background keep-warm ping or hot-compaction call.
-  const inFlightUntil = Date.parse(record.mutationInFlightUntil ?? '');
-  if (Number.isFinite(inFlightUntil) && inFlightUntil > nowMs) return emit({});
-
-  // Never inject into an actively warm, uncompacted conversation whose full raw steps are still live.
-  if (record.state === 'WARM' && !record.compactAt && record.compactedRecently !== true) return emit({});
-
-  // Exactly once per handoff cycle (checked against both state.json and handoff/<cid>.json).
-  if (record.injectedAtStepIndex !== null && record.injectedAtStepIndex !== undefined) return emit({});
-
-  const ledgerFile = handoffPath(cascadeId);
-  const ledgerRead = readJsonFile(ledgerFile, { retryDelays: [5, 10] });
-  const ledger = ledgerRead.status === 'ok' && ledgerRead.data && typeof ledgerRead.data === 'object'
-    ? ledgerRead.data
-    : null;
-  const sameLedgerCycle = Boolean(ledger) && (!record.handoffAt || !ledger.createdAt || ledger.createdAt === record.handoffAt);
-  if (sameLedgerCycle) {
-    if (ledger.armed === false) return emit({});
-    if (ledger.injectedAtStepIndex !== null && ledger.injectedAtStepIndex !== undefined) return emit({});
+  if (hasInlineMount) {
+    const workspaceDir = (typeof payload.cwd === 'string' && payload.cwd.trim())
+      || (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' ? payload.workspacePaths[0] : '')
+      || process.cwd();
+    const res = mailbox.handleInlineMountDirectives({ cid, artifactDir: payload.artifactDirectoryPath || null, workspaceDir, lastUserInput: rawInputText });
+    if (res?.systemMessage) sysParts.push(res.systemMessage);
+    if (res?.userMarkdown) mdParts.push(res.userMarkdown);
   }
 
-  const rawMsg = typeof record.handoffMessage === 'string' && record.handoffMessage.trim()
-    ? record.handoffMessage
-    : (sameLedgerCycle && typeof ledger.message === 'string' ? ledger.message : '');
-  const message = rawMsg.trim();
-  if (!message) return emit({});
-  if (message.length > config.handoffBudget + 80) return emit({});
-
-  const stepIdx = payload.initialNumSteps ?? 0;
-  const injectedIso = new Date(nowMs).toISOString();
-  if (sameLedgerCycle) {
-    writeJsonAtomic(ledgerFile, {
-      ...ledger,
-      injectedAtStepIndex: stepIdx,
-      injectedAt: injectedIso,
-    });
-  }
-  const injected = recordInjection(state, cascadeId, stepIdx, nowMs);
-  if (!injected) return emit({});
-  saveState(state, undefined, nowMs);
-
-  const userMarkdown = record.handoffFiles
-    ? `**[ember]** restored ${record.handoffFiles} file anchor${record.handoffFiles === 1 ? '' : 's'} from ${record.handoffAt ?? 'the last handoff'}`
-    : '';
-
+  if (!sysParts.length) return emit({});
+  const combinedMd = mdParts.join(' · ');
   return emit({
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: message,
-          metadata: userMarkdown ? { user_markdown: userMarkdown } : {},
-        },
-      },
-    ],
+    injectSteps: [{ systemMessage: { systemMessage: sysParts.join('\n\n===\n\n'), metadata: combinedMd ? { user_markdown: combinedMd } : {} } }],
   });
 }
 
-try {
-  main();
-} catch {
-  emit({});
-}
-process.exitCode = 0;
+main().catch(() => emit({})).finally(() => { process.exitCode = 0; });

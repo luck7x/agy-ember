@@ -4,8 +4,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  STEP, cascadeConfigFor, contextTokens, errorStep, fileUriToPath, hasCheckpoint, isRunning, lastUsage,
-  listSummaries, modelOf, numSteps, pickSummary, stepTypeName, summarizeTrajectory,
+  RELAY_CONTINUE_TEXT, STEP, cascadeConfigFor, contextTokens, errorStep, fileUriToPath, hasCheckpoint,
+  inspectTurnTail, isRunning, lastUsage, listSummaries, modelOf, numSteps, pickSummary, stepTypeName, summarizeTrajectory,
 } from '../src/trajectory.mjs';
 
 const trajectoryFixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'trajectory.json'), 'utf8'));
@@ -131,4 +131,53 @@ test('listSummaries resolves /btw side-question titles from parent annotations i
   assert.equal(pending.isSideQuestion, true);
   assert.equal(pending.parentCascadeId, 'cid-parent');
   assert.equal(pending.title, '', 'pending /btw without generated title must not leak raw parent prompt');
+});
+
+test('inspectTurnTail isolates turnUsage to the latest turn and flags unanswered human turns', () => {
+  const pingText = 'Reply OK only. Do not call any tools.';
+  const answeredPrev = [
+    { type: STEP.USER_INPUT, userInput: { items: [{ text: 'first question' }] } },
+    {
+      type: STEP.PLANNER_RESPONSE,
+      metadata: { finishedGeneratingAt: '2026-12-08T12:06:36.008Z', modelUsage: { inputTokens: '2000', cacheReadTokens: '138000', outputTokens: '400' } },
+      plannerResponse: { response: 'first answer' },
+    },
+  ];
+
+  const unanswered = inspectTurnTail([
+    ...answeredPrev,
+    { type: STEP.USER_INPUT, metadata: { createdAt: '2026-12-08T12:11:44.412Z' }, userInput: { items: [{ text: 'second question' }] } },
+  ], { ignoreText: pingText });
+  assert.equal(unanswered.hasTurnBoundary, true);
+  assert.equal(unanswered.hasRealUserTurn, true);
+  assert.equal(unanswered.unansweredUserTurn, true);
+  assert.equal(unanswered.turnUsage, null, 'must never leak previous turn usage across a new USER_INPUT');
+  assert.equal(unanswered.turnUsageTimestamp, null);
+
+  const unansweredWithOrphanPing = inspectTurnTail([
+    ...answeredPrev,
+    { type: STEP.USER_INPUT, userInput: { items: [{ text: 'second question' }] } },
+    { type: STEP.USER_INPUT, userInput: { items: [{ text: pingText }] } },
+    {
+      type: STEP.PLANNER_RESPONSE,
+      metadata: { finishedGeneratingAt: '2026-12-08T12:12:00.000Z', modelUsage: { inputTokens: '10', cacheReadTokens: '140000', outputTokens: '2' } },
+      plannerResponse: { response: 'OK' },
+    },
+  ], { ignoreText: pingText });
+  assert.equal(unansweredWithOrphanPing.unansweredUserTurn, true, 'an orphaned ping must not mark an unanswered prompt as answered');
+  assert.equal(unansweredWithOrphanPing.turnUsage, null);
+
+  const relayTurn = inspectTurnTail([
+    { type: STEP.CHECKPOINT, checkpoint: { userIntent: 'summary' } },
+    { type: STEP.USER_INPUT, userInput: { items: [{ text: RELAY_CONTINUE_TEXT }] } },
+    {
+      type: STEP.PLANNER_RESPONSE,
+      metadata: { finishedGeneratingAt: '2026-12-08T12:20:10.000Z', modelUsage: { inputTokens: '4000', cacheReadTokens: '36000', outputTokens: '500' } },
+      plannerResponse: { response: 'resumed work' },
+    },
+  ], { ignoreText: pingText });
+  assert.equal(relayTurn.hasRealUserTurn, false);
+  assert.equal(relayTurn.unansweredUserTurn, false);
+  assert.equal(relayTurn.turnUsage?.cacheReadTokens, '36000');
+  assert.equal(relayTurn.turnUsageTimestamp, '2026-12-08T12:20:10.000Z');
 });

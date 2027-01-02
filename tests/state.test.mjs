@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  StateReadError, arm, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
+  StateReadError, arm, createStateStore, defaultState, disarm, getConversation, isArmed, learnerFor, listLearners, loadState, normalizeState,
   pruneState, recordInjection, saveState, setCapsuleUi, setConfig, setLearner, updateConversation, wasInjected,
 } from '../src/state.mjs';
 
@@ -16,7 +16,7 @@ function tmpDir() {
 test('a missing state file yields defaults instead of throwing', () => {
   const file = path.join(tmpDir(), 'state.json');
   const state = loadState(file);
-  assert.equal(state.version, 9);
+  assert.equal(state.version, 10);
   assert.equal(state.config.targetWarmMinutes, 45);
   assert.deepEqual(state.conversations, {});
 });
@@ -38,7 +38,7 @@ test('loadState repairs a corrupt file', () => {
   const file = path.join(dir, 'state.json');
   fs.writeFileSync(file, '{ not json');
   const state = loadState(file);
-  assert.equal(state.version, 9);
+  assert.equal(state.version, 10);
 });
 
 test('normalizeState re-validates the config it finds on disk', () => {
@@ -89,7 +89,7 @@ test('a v1 state file migrates: no pin, and the old default pool size becomes 0 
   assert.equal('pinnedCascadeId' in state.conversations['cid-old'], false);
   assert.equal(state.config.maxConcurrentSessions, 0, 'a stored 1 was the v1 default, not a choice');
   assert.equal(state.config.targetWarmMinutes, 30, 'a real choice is kept');
-  assert.equal(state.version, 9);
+  assert.equal(state.version, 10);
 });
 
 test('a v2 state file migrates its default pool size of 3 to unlimited', () => {
@@ -240,7 +240,7 @@ test('strict loadState throws StateReadError on corrupt state without .bak inste
   // A genuine first install (missing primary and missing .bak) still initializes defaults cleanly.
   const fresh = loadState(path.join(dir, 'nonexistent.json'), Date.now(), { strict: true });
   assert.equal(isArmed(fresh), false);
-  assert.equal(fresh.version, 9);
+  assert.equal(fresh.version, 10);
 });
 
 test('setCapsuleUi normalizes and persists open/pos/view across state reloads', () => {
@@ -255,13 +255,88 @@ test('setCapsuleUi normalizes and persists open/pos/view across state reloads', 
     open: true,
     pos: { h: 'right', x: 18, v: 'bottom', y: 96 },
     view: 'settings',
+    expanded: false,
+    tab: 'overview',
   });
 
   // Invalid pos values are rejected cleanly without throwing or wiping existing position.
-  setCapsuleUi(reloaded, { pos: { foo: 'bar' }, view: 'bogus', open: false });
+  setCapsuleUi(reloaded, { pos: { foo: 'bar' }, view: 'bogus', open: false, expanded: true, tab: 'memory' });
   assert.deepEqual(reloaded.ui, {
     open: false,
     pos: { h: 'right', x: 18, v: 'bottom', y: 96 },
     view: 'main',
+    expanded: true,
+    tab: 'memory',
   });
+});
+
+test('E04: packStateForDisk preserves legitimate 0-valued cycle/index fields and createStateStore retains dirty on write failure', async () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'state.json');
+  const s = defaultState();
+  const r = getConversation(s, 'cid-zero');
+  Object.assign(r, {
+    softWarnedCycle: 0,
+    relayWarnedCycle: 0,
+    lastCheckpointIdx: 0,
+    lastUserInputStepIndex: 0,
+    injectedAtStepIndex: 0,
+    lastPingStepIndex: 0,
+    lastRelayInputStepIndex: 0,
+  });
+  saveState(s, file);
+
+  const loaded = loadState(file);
+  const lr = loaded.conversations['cid-zero'];
+  assert.strictEqual(lr.softWarnedCycle, 0);
+  assert.strictEqual(lr.relayWarnedCycle, 0);
+  assert.strictEqual(lr.lastCheckpointIdx, 0);
+  assert.strictEqual(lr.lastUserInputStepIndex, 0);
+  assert.strictEqual(lr.injectedAtStepIndex, 0);
+  assert.strictEqual(lr.lastPingStepIndex, 0);
+  assert.strictEqual(lr.lastRelayInputStepIndex, 0);
+
+  let shouldFail = true;
+  const storeFile = path.join(dir, 'store-state.json');
+  const store = createStateStore({
+    file: storeFile,
+    debounceMs: 5000,
+    writeImpl: async (f, val) => {
+      if (shouldFail) throw new Error('simulated disk EACCES');
+      fs.writeFileSync(f, `${JSON.stringify(val)}\n`, 'utf8');
+    },
+  });
+  arm(store.state);
+  store.markDirty();
+  await assert.rejects(() => store.flushNow(), /EACCES/);
+  assert.equal(store.dirty, true, 'failed flush MUST preserve dirty=true');
+  assert.equal(store.reloadIfExternal(), false, 'dirty store must never be overwritten by reloadIfExternal');
+
+  shouldFail = false;
+  await store.flushNow();
+  assert.equal(store.dirty, false);
+  await store.close();
+
+  // In-flight older async write must drain BEFORE close() writes latest state (never clobbering newer state!)
+  const raceFile = path.join(dir, 'race-close.json');
+  let notifyStarted = null;
+  let releaseSlowWrite = null;
+  const started = new Promise((r) => { notifyStarted = r; });
+  const raceStore = createStateStore({
+    file: raceFile,
+    debounceMs: 5000,
+    writeImpl: async (f, val) => {
+      notifyStarted?.();
+      await new Promise((r) => { releaseSlowWrite = r; });
+      fs.writeFileSync(f, `${JSON.stringify(val)}\n`, 'utf8');
+    },
+  });
+  const inflight = raceStore.markDirty({ immediate: true }); // writes armed: false
+  await started;
+  arm(raceStore.state);
+  raceStore.markDirty(); // mutates to armed: true while older write is in-flight!
+  const closing = raceStore.close();
+  releaseSlowWrite?.();
+  await Promise.all([inflight, closing]);
+  assert.equal(loadState(raceFile).armed, true, 'async close() must drain writeChain before final saveState');
 });

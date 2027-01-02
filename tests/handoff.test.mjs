@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { extractIndex, renderMarkdown, renderSystemMessage, renderUserMarkdown } from '../src/handoff.mjs';
+import { extractIndex, renderSystemMessage, renderUserMarkdown } from '../src/handoff.mjs';
 
 const fixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'trajectory.json'), 'utf8'));
 
@@ -51,13 +51,4 @@ test('renderUserMarkdown is a one-liner for the human', () => {
   const index = extractIndex(fixture.trajectory, { cwd: 'd:\\repo' });
   assert.match(renderUserMarkdown(index, { now: Date.UTC(2026, 11, 8, 15, 40) }), /restored 3 file anchors/);
   assert.equal(renderUserMarkdown({ files: [] }), '');
-});
-
-test('renderMarkdown produces the full artifact', () => {
-  const index = extractIndex(fixture.trajectory, { cwd: 'd:\\repo' });
-  const markdown = renderMarkdown(index, { cascadeId: 'cid-fixture', now: Date.UTC(2026, 11, 8, 15, 40) });
-  assert.match(markdown, /^# Ember handoff/);
-  assert.match(markdown, /cid-fixture/);
-  assert.match(markdown, /## Commands/);
-  assert.match(markdown, /node --test/);
 });

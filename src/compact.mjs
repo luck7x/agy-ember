@@ -1,46 +1,18 @@
-/**
- * Hot compaction.
- *
- * There is no `CompactConversation` RPC in this build (404, and the string is absent from
- * the 13.8 MB renderer bundle). The only path is the system slash command, sent as a
- * scope item exactly the way the composer does it:
- *
- *   items: [{ item: { slashCommand: {
- *     info: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM' },
- *     argumentValues: {} } } }]
- *
- * `GetSlashCommands` confirms `compact` is advertised on every conversation (it works
- * without any cascadeConfig, verified 200). Compaction is the one irreversible semantic
- * operation in this plugin, so it is only ever attempted while the cache is still hot,
- * and the result is verified against the trajectory: no CHECKPOINT step → report failure,
- * never retry blind.
- */
+/** Hot compaction via system `/compact` slashCommand item, verified against trajectory CHECKPOINT. */
 
-import { errorStep, hasCheckpoint, isRunning, RUN_STATUS, STEP } from './trajectory.mjs';
+import { errorStep, hasCheckpoint, isRunning, isStaleRequestTemplate, lastCheckpointIndex, RUN_STATUS, STEP } from './trajectory.mjs';
 import { sleep } from './util.mjs';
 
 export const COMPACT_COMMAND = 'compact';
 
 export function compactItems() {
-  return [
-    {
-      item: {
-        slashCommand: {
-          info: { name: COMPACT_COMMAND, type: 'SLASH_COMMAND_TYPE_SYSTEM' },
-          argumentValues: {},
-        },
-      },
-    },
-  ];
+  return [{ item: { slashCommand: { info: { name: COMPACT_COMMAND, type: 'SLASH_COMMAND_TYPE_SYSTEM' }, argumentValues: {} } } }];
 }
 
 export function compactRequest({ cascadeId, cascadeConfig, template = null }) {
-  const previousModel = template?.cascadeConfig?.plannerConfig?.planModel;
-  const currentModel = cascadeConfig?.plannerConfig?.planModel;
-  const stale = previousModel && currentModel && previousModel !== currentModel;
+  const stale = isStaleRequestTemplate(template, cascadeConfig);
   const replay = !stale && template && typeof template === 'object' ? { ...template } : {};
-  delete replay.items;
-  delete replay.cascadeId;
+  delete replay.items; delete replay.cascadeId;
   const effectiveConfig = replay.cascadeConfig ?? cascadeConfig;
   if (!effectiveConfig?.plannerConfig?.planModel) {
     throw new Error('compact requires cascadeConfig.plannerConfig.planModel (the server rejects it otherwise)');
@@ -56,8 +28,7 @@ export function findCompactCommand(json) {
 
 function userStepText(step) {
   const items = step?.userInput?.items;
-  if (!Array.isArray(items)) return '';
-  return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
+  return Array.isArray(items) ? items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim() : '';
 }
 
 function isAsyncSystemWakeup(step) {
@@ -70,10 +41,6 @@ function isAsyncSystemWakeup(step) {
   return Boolean(text) && !text.startsWith('[ember] handoff');
 }
 
-/**
- * True when the user sent a real message or an async runtime wakeup arrived while `/compact`
- * was running. Continuing to wait 180 s would freeze the pool and overwrite active state.
- */
 export function isCompactInterrupted(steps) {
   const list = steps ?? [];
   const inputs = list.filter((step) => step?.type === STEP.USER_INPUT);
@@ -86,18 +53,10 @@ export function isCompactInterrupted(steps) {
 }
 
 export async function compactConversation({
-  ls,
-  cascadeId,
-  config,
-  cascadeConfig,
-  template = null,
-  stepCountBefore,
-  now = () => Date.now(),
-  sleepImpl = sleep,
-  log = () => {},
+  ls, cascadeId, config, cascadeConfig, template = null, stepCountBefore,
+  now = () => Date.now(), sleepImpl = sleep, log = () => {},
 }) {
   await ls.sendUserCascadeMessage(compactRequest({ cascadeId, cascadeConfig, template }));
-
   const timeoutMs = Math.max(1000, config.compactTimeoutMs);
   const intervalMs = Math.max(2000, Math.round(config.pollIntervalMs));
   const idleGraceMs = Math.min(15000, Math.max(4000, Math.round(timeoutMs / 4)));
@@ -105,13 +64,17 @@ export async function compactConversation({
   let consecutiveIdle = 0;
 
   while (true) {
-    const current = now();
-    const elapsed = current - start;
-    const tail = await ls.getTrajectorySteps(cascadeId, stepCountBefore);
-    const steps = tail?.steps ?? [];
+    const elapsed = now() - start;
+    const steps = (await ls.getTrajectorySteps(cascadeId, stepCountBefore))?.steps ?? [];
     if (steps.length) {
       if (hasCheckpoint(steps)) {
-        return { ok: true, reason: 'compacted', checkpoint: true, steps: steps.map((step) => step.type) };
+        const externalActivity = isCompactInterrupted(steps);
+        const compactInputOff = !externalActivity ? steps.findIndex((step) => step?.type === STEP.USER_INPUT) : -1;
+        return {
+          ok: true, reason: 'compacted', checkpoint: true, checkpointIndex: lastCheckpointIndex(steps, stepCountBefore),
+          compactUserStepIndex: compactInputOff >= 0 ? stepCountBefore + compactInputOff : null, stepCountAfter: stepCountBefore + steps.length,
+          externalActivity, steps: steps.map((step) => step.type),
+        };
       }
       if (isCompactInterrupted(steps)) {
         log('info', 'compact interrupted by external activity', { cascadeId });
@@ -123,23 +86,12 @@ export async function compactConversation({
         return { ok: false, reason: 'compact_error', error: failed.shortError, checkpoint: false };
       }
     }
-
     if (elapsed >= idleGraceMs && typeof ls.getAllCascadeTrajectories === 'function') {
       let status = null;
-      try {
-        const all = await ls.getAllCascadeTrajectories();
-        status = all?.trajectorySummaries?.[cascadeId]?.status ?? null;
-      } catch {
-        status = null;
-      }
-      if (status === RUN_STATUS.IDLE) {
-        consecutiveIdle += 1;
-        if (consecutiveIdle >= 2) break;
-      } else if (isRunning(status)) {
-        consecutiveIdle = 0;
-      }
+      try { status = (await ls.getAllCascadeTrajectories())?.trajectorySummaries?.[cascadeId]?.status ?? null; } catch { status = null; }
+      if (status === RUN_STATUS.IDLE) { consecutiveIdle += 1; if (consecutiveIdle >= 2) break; }
+      else if (isRunning(status)) consecutiveIdle = 0;
     }
-
     if (elapsed >= timeoutMs) break;
     await sleepImpl(intervalMs);
   }
@@ -148,6 +100,4 @@ export async function compactConversation({
   return { ok: false, reason: 'no_checkpoint', checkpoint: false };
 }
 
-export function isCheckpointStep(step) {
-  return step?.type === STEP.CHECKPOINT;
-}
+export const isCheckpointStep = (step) => step?.type === STEP.CHECKPOINT;

@@ -6,6 +6,13 @@
         "command": "node ./hooks/pre-invocation.mjs",
         "timeout": 10
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop.mjs",
+        "timeout": 10
+      }
     ]
   }
 }

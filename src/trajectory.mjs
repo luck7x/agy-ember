@@ -1,16 +1,6 @@
 /**
- * Reading trajectories without paying for them.
- *
- * Two very different reads:
- *   GetAllCascadeTrajectories      5 KB for the whole account → stepCount / status / last input
- *   GetCascadeTrajectorySteps      ~6 KB for the tail      → the new step's usage
- *   GetCascadeTrajectory           1.6 MB for 132 steps    → only once, when we attach
- *
- * Verified field paths (LS 2.38.0):
- *   trajectorySummaries[cid].{stepCount, status, summary, lastUserInputStepIndex, lastUserInputTime}
- *   trajectory.steps[].{type, status, metadata, userInput, viewFile, runCommand, plannerResponse}
- *   steps[].metadata.{modelUsage, generatorModel, sourceTrajectoryStepInfo, toolCall}
- *   trajectory.generatorMetadata[].chatModel.{model, usage, chatStartMetadata.contextWindowMetadata}
+ * Trajectory parsing, permanent 3-tier scope detection (`main | side_question | subagent`),
+ * synthetic input filtering, and real-time trailing tool-output byte estimation for Mode B.
  */
 
 export const STEP = {
@@ -24,8 +14,9 @@ export const STEP = {
   CHECKPOINT: 'CORTEX_STEP_TYPE_CHECKPOINT',
 };
 
-/** Base prompt + tools, which the usage numbers never include. */
 export const PROMPT_BASE_TOKENS = 12000;
+
+export const RELAY_CONTINUE_TEXT = '[Ember 自动接力] 上下文已趁热压缩并无损恢复高信号记忆锚点，请严格依据 anchor.md 中的未完成清单与下一步指示继续自主执行，直至阶段目标全部达成。';
 
 export const RUN_STATUS = {
   IDLE: 'CASCADE_RUN_STATUS_IDLE',
@@ -38,18 +29,9 @@ export const TRAJECTORY_TYPE = {
   SIDE_QUESTION: 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION',
 };
 
-export function stepTypeName(step) {
-  return String(step?.type ?? '').replace('CORTEX_STEP_TYPE_', '');
-}
-
-export function summaryMap(json) {
-  return json?.trajectorySummaries ?? {};
-}
-
-export function pickSummary(json, cascadeId) {
-  const summary = summaryMap(json)[cascadeId];
-  return summary ?? null;
-}
+export function stepTypeName(step) { return String(step?.type ?? '').replace('CORTEX_STEP_TYPE_', ''); }
+export function summaryMap(json) { return json?.trajectorySummaries ?? {}; }
+export function pickSummary(json, cid) { return summaryMap(json)[cid] ?? null; }
 
 function parseAnnotations(raw) {
   if (!raw) return null;
@@ -58,9 +40,7 @@ function parseAnnotations(raw) {
     try {
       const parsed = JSON.parse(raw);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
   return null;
 }
@@ -68,12 +48,8 @@ function parseAnnotations(raw) {
 export function formatSideQuestionTitle(raw) {
   const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
-  const stripped = text
-    .replace(/^(?:支线提问|侧边提问|Side\s+Question)\s*[：:]\s*/i, '')
-    .replace(/^支线\s*·\s*/, '')
-    .trim();
-  if (!stripped || /^(?:支线提问|侧边提问|Side\s+Question)$/i.test(stripped)) return '';
-  return `支线 · ${stripped}`;
+  const stripped = text.replace(/^(?:支线提问|侧边提问|Side\s+Question)\s*[：:]\s*/i, '').replace(/^支线\s*·\s*/, '').trim();
+  return (!stripped || /^(?:支线提问|侧边提问|Side\s+Question)$/i.test(stripped)) ? '' : `支线 · ${stripped}`;
 }
 
 export function listSummaries(json) {
@@ -87,40 +63,25 @@ export function listSummaries(json) {
     if (!ann) continue;
     annotationsById.set(cascadeId, ann);
     if (Array.isArray(ann.sideQuestionCascadeIds)) {
-      for (const sideId of ann.sideQuestionCascadeIds) {
-        if (typeof sideId === 'string' && sideId) sideParents.set(sideId, cascadeId);
-      }
+      for (const sideId of ann.sideQuestionCascadeIds) if (typeof sideId === 'string' && sideId) sideParents.set(sideId, cascadeId);
     }
     if (ann.sideQuestionTitles && typeof ann.sideQuestionTitles === 'object') {
       for (const [sideId, sideTitle] of Object.entries(ann.sideQuestionTitles)) {
         if (!sideId) continue;
         sideParents.set(sideId, sideParents.get(sideId) ?? cascadeId);
-        if (typeof sideTitle === 'string' && sideTitle.trim()) {
-          sideTitles.set(sideId, sideTitle.trim());
-        }
+        if (typeof sideTitle === 'string' && sideTitle.trim()) sideTitles.set(sideId, sideTitle.trim());
       }
     }
   }
 
   return entries.map(([cascadeId, summary]) => {
-    const trajectoryType = summary?.trajectoryType ?? '';
-    const isSideQuestion = trajectoryType === TRAJECTORY_TYPE.SIDE_QUESTION
-      || sideTitles.has(cascadeId)
-      || sideParents.has(cascadeId);
-    const ann = annotationsById.get(cascadeId);
-    const annTitle = typeof ann?.title === 'string' ? ann.title.trim() : '';
-    const title = isSideQuestion
-      ? formatSideQuestionTitle(sideTitles.get(cascadeId) || annTitle)
-      : (annTitle || (summary?.summary ?? ''));
+    const isSideQuestion = (summary?.trajectoryType ?? '') === TRAJECTORY_TYPE.SIDE_QUESTION || sideTitles.has(cascadeId) || sideParents.has(cascadeId);
+    const annTitle = typeof annotationsById.get(cascadeId)?.title === 'string' ? annotationsById.get(cascadeId).title.trim() : '';
+    const title = isSideQuestion ? formatSideQuestionTitle(sideTitles.get(cascadeId) || annTitle) : (annTitle || (summary?.summary ?? ''));
     return {
-      cascadeId,
-      title,
-      isSideQuestion,
-      parentCascadeId: sideParents.get(cascadeId) ?? null,
-      stepCount: numeric(summary?.stepCount) ?? 0,
-      status: summary?.status ?? '',
-      notFullyIdle: summary?.notFullyIdle === true,
-      hasActivity: summary?.hasActivity === true,
+      cascadeId, title, isSideQuestion, parentCascadeId: sideParents.get(cascadeId) ?? null,
+      stepCount: numeric(summary?.stepCount) ?? 0, status: summary?.status ?? '',
+      notFullyIdle: summary?.notFullyIdle === true, hasActivity: summary?.hasActivity === true,
       backgroundTaskCount: numeric(summary?.backgroundTaskCount) ?? 0,
       lastUserInputStepIndex: numeric(summary?.lastUserInputStepIndex),
       lastUserInputTime: summary?.lastUserInputTime ?? null,
@@ -129,34 +90,51 @@ export function listSummaries(json) {
   });
 }
 
-export function isRunning(status) {
-  return status === RUN_STATUS.RUNNING;
+export function isSubagentPromptText(raw) {
+  const text = typeof raw === 'string' ? raw : '';
+  if (!text) return false;
+  if (text.includes('<subagent_reminder>')) return true;
+  return text.includes('<SYSTEM_MESSAGE>') && /\[Message\]\s+timestamp=\S+\s+[\s\S]*?\bsender=[0-9a-fA-F-]{8,}/.test(text);
 }
 
-/**
- * True when the foreground LLM executor is IDLE, yet the conversation still has live
- * background processes, timers, or subagents (`notFullyIdle: true` / `backgroundTaskCount > 0`)
- * waiting to deliver an asynchronous wakeup.
- */
+function stepPromptText(step) {
+  if (!step || typeof step !== 'object') return '';
+  return userInputText(step) || String(step?.systemMessage?.systemMessage ?? step?.systemMessage?.message ?? '').trim();
+}
+
+/** Permanently classify a conversation into `main | side_question | subagent` (subagent is sticky). */
+export function detectScope({ summary = null, steps = [], fromIndex = 0, existingScope = null } = {}) {
+  if (existingScope === 'subagent') return 'subagent';
+  if (summary?.isSideQuestion === true || existingScope === 'side_question') return 'side_question';
+  if (fromIndex === 0 && Array.isArray(steps) && steps.length > 0) {
+    const head = steps.slice(0, 3);
+    if (head.some((s) => isSubagentPromptText(stepPromptText(s)))) return 'subagent';
+    const first = steps[0];
+    const hasInitialHumanInput = head.some((s) => s?.type === STEP.USER_INPUT);
+    if (first?.type === STEP.SYSTEM_MESSAGE && !hasInitialHumanInput) {
+      return 'subagent';
+    }
+  }
+  return existingScope || 'main';
+}
+
+export function isRunning(status) { return status === RUN_STATUS.RUNNING; }
+
 export function isWaitingOnBackground(entry) {
   if (!entry || isRunning(entry.status)) return false;
-  return entry.notFullyIdle === true || (Number(entry.backgroundTaskCount) > 0);
+  return entry.notFullyIdle === true || Number(entry.backgroundTaskCount) > 0;
 }
 
-/** True when any step in a page is still an actively running background tool/task step. */
 export function hasRunningBackgroundStep(steps) {
   return (steps ?? []).some((step) => step?.status === 'CORTEX_STEP_STATUS_RUNNING'
     && Boolean(step?.taskDetails || step?.runCommand || step?.invokeSubagent || step?.generic));
 }
 
-export function stepsOf(trajectory) {
-  return Array.isArray(trajectory?.steps) ? trajectory.steps : [];
-}
+export function stepsOf(trajectory) { return Array.isArray(trajectory?.steps) ? trajectory.steps : []; }
 
 export function numSteps(json) {
   const total = numeric(json?.numTotalSteps);
-  if (total !== null) return total;
-  return stepsOf(json?.trajectory).length;
+  return total !== null ? total : stepsOf(json?.trajectory).length;
 }
 
 export function lastStepIndex(trajectory) {
@@ -164,91 +142,105 @@ export function lastStepIndex(trajectory) {
   return steps.length === 0 ? -1 : steps.length - 1;
 }
 
-/** The model this conversation actually ran on. */
 export function modelOf(trajectory) {
   const generators = Array.isArray(trajectory?.generatorMetadata) ? trajectory.generatorMetadata : [];
   for (let i = generators.length - 1; i >= 0; i -= 1) {
-    const model = generators[i]?.chatModel?.model;
-    if (model) return model;
+    if (generators[i]?.chatModel?.model) return generators[i].chatModel.model;
   }
   const steps = stepsOf(trajectory);
   for (let i = steps.length - 1; i >= 0; i -= 1) {
-    const step = steps[i];
-    const usageModel = step?.metadata?.modelUsage?.model;
-    if (usageModel) return usageModel;
-    const configured = step?.userInput?.userConfig?.plannerConfig?.planModel;
-    if (configured) return configured;
+    const m = steps[i]?.metadata?.modelUsage?.model ?? steps[i]?.userInput?.userConfig?.plannerConfig?.planModel;
+    if (m) return m;
   }
   return null;
 }
 
-/**
- * The config a write RPC must carry.
- *
- * Measured: `SendUserCascadeMessage` with no `cascadeConfig` fails hard —
- *   "failed to construct executor: plan model not specified; you must specify a valid model"
- * and the conversation gets a CORTEX_STEP_TYPE_ERROR_MESSAGE step. With
- * `{plannerConfig:{planModel}}` it succeeds and produces a normal PLANNER_RESPONSE.
- *
- * But `plannerConfig.planModel` alone is *not* the user's real config: a UI-sent message carries
- * `userConfig` with the thinking tier and other fields, and pinging with a stripped config would
- * change the request shape and risk the prefix. So whatever the trajectory gives us is deep-copied
- * verbatim; the caller decides whether a fallback is allowed (see refreshConversation).
- */
-function userInputText(step) {
+export function userInputText(step) {
   const items = step?.userInput?.items;
   if (!Array.isArray(items)) return '';
   return items.map((item) => (typeof item?.text === 'string' ? item.text : '')).join('').trim();
 }
 
-function isIgnoredUserStep(step, ignoreText) {
+export function isCompactSlashStep(step) {
+  const items = step?.userInput?.items;
+  if (Array.isArray(items) && items.some((it) => (it?.item?.slashCommand?.info?.name ?? it?.slashCommand?.info?.name) === 'compact')) return true;
+  return (step?.userInput?.slashCommand?.info?.name ?? step?.slashCommand?.info?.name) === 'compact';
+}
+
+export function isIgnoredUserStep(step, ignoreText) {
+  if (isCompactSlashStep(step)) return true;
+  const text = userInputText(step);
+  if (!text) return false;
+  if (/^\/compact(?:\s|$)/i.test(text) || text === RELAY_CONTINUE_TEXT) return true;
   if (!ignoreText) return false;
-  return userInputText(step) === String(ignoreText).trim();
+  return Array.isArray(ignoreText)
+    ? ignoreText.some((candidate) => candidate && text === String(candidate).trim())
+    : text === String(ignoreText).trim();
 }
 
 export function cascadeConfigFor(trajectory, { model = null, ignoreText = null } = {}) {
+  const ignoreList = Array.isArray(ignoreText)
+    ? [...ignoreText, RELAY_CONTINUE_TEXT, '/compact']
+    : [ignoreText, RELAY_CONTINUE_TEXT, '/compact'].filter(Boolean);
   const steps = stepsOf(trajectory);
   for (let i = steps.length - 1; i >= 0; i -= 1) {
-    if (isIgnoredUserStep(steps[i], ignoreText)) continue;
-    const config = steps[i]?.userInput?.userConfig;
-    if (config && typeof config === 'object' && Object.keys(config).length) {
-      return JSON.parse(JSON.stringify(config));
-    }
+    if (isIgnoredUserStep(steps[i], ignoreList)) continue;
+    const cfg = steps[i]?.userInput?.userConfig;
+    if (cfg && typeof cfg === 'object' && Object.keys(cfg).length) return JSON.parse(JSON.stringify(cfg));
   }
   const resolved = model ?? modelOf(trajectory);
   return resolved ? { plannerConfig: { planModel: resolved } } : null;
 }
 
-/** The planner config that the renderer itself used, when a FULL trajectory exposes it. */
 export function plannerConfigFromTrajectory(trajectory) {
   const generators = Array.isArray(trajectory?.generatorMetadata) ? trajectory.generatorMetadata : [];
   for (let i = generators.length - 1; i >= 0; i -= 1) {
-    const chatModel = generators[i]?.chatModel ?? {};
-    const candidates = [chatModel.plannerConfig, chatModel.conversationConfig?.plannerConfig, generators[i]?.plannerConfig];
-    for (const candidate of candidates) {
-      if (candidate && typeof candidate === 'object' && candidate.planModel) return JSON.parse(JSON.stringify(candidate));
+    const cm = generators[i]?.chatModel ?? {};
+    for (const c of [cm.plannerConfig, cm.conversationConfig?.plannerConfig, generators[i]?.plannerConfig]) {
+      if (c && typeof c === 'object' && c.planModel) return JSON.parse(JSON.stringify(c));
     }
   }
   return null;
 }
 
-/** True when a step actually carries a user-supplied config (not our fallback shape). */
+function canonicalJson(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+}
+
+/** True when `template` cannot safely replay `cascadeConfig` (model or explicit plannerConfig changed). */
+export function isStaleRequestTemplate(template, cascadeConfig) {
+  if (!template || typeof template !== 'object') return true;
+  const prevCfg = template.cascadeConfig;
+  if (!prevCfg || typeof prevCfg !== 'object') return true;
+  if (!cascadeConfig || typeof cascadeConfig !== 'object') return false;
+  const prev = prevCfg.plannerConfig;
+  const cur = cascadeConfig.plannerConfig;
+  if (prev?.planModel && cur?.planModel && prev.planModel !== cur.planModel) return true;
+  if (cur && typeof cur === 'object') {
+    const curKeys = Object.keys(cur).filter((k) => cur[k] !== undefined);
+    if (curKeys.some((k) => k !== 'planModel') && canonicalJson(prev ?? {}) !== canonicalJson(cur)) return true;
+  }
+  for (const k of Object.keys(cascadeConfig)) {
+    if (k === 'plannerConfig' || cascadeConfig[k] === undefined) continue;
+    if (canonicalJson(prevCfg[k]) !== canonicalJson(cascadeConfig[k])) return true;
+  }
+  return false;
+}
+
 export function hasUserConfig(steps, { ignoreText = null } = {}) {
+  const ignoreList = Array.isArray(ignoreText)
+    ? [...ignoreText, RELAY_CONTINUE_TEXT, '/compact']
+    : [ignoreText, RELAY_CONTINUE_TEXT, '/compact'].filter(Boolean);
   return (steps ?? []).some((step) => {
-    if (isIgnoredUserStep(step, ignoreText)) return false;
-    const config = step?.userInput?.userConfig;
-    return Boolean(config && typeof config === 'object' && Object.keys(config).length);
+    if (isIgnoredUserStep(step, ignoreList)) return false;
+    const cfg = step?.userInput?.userConfig;
+    return Boolean(cfg && typeof cfg === 'object' && Object.keys(cfg).length);
   });
 }
 
-/**
- * Is this the *real* planner config, or the 56-byte `{planModel}` stand-in?
- *
- * Measured 2026-12-11: our ping carried `{plannerConfig:{planModel}}` while the renderer's own turn
- * carried a 5,147-character plannerConfig with `declarativeMixinConfig` (prompt sections) and
- * `toolConfig`. The server keys its implicit cache on that prefix, so every ping was a different
- * request: 155,224 input tokens, `cacheReadTokens: null`, 0% hit.
- */
 export function isRichPlannerConfig(config) {
   const planner = config?.plannerConfig;
   if (!planner || typeof planner !== 'object') return false;
@@ -256,12 +248,10 @@ export function isRichPlannerConfig(config) {
   return Object.keys(planner).length > 1;
 }
 
-/** Context size the model saw last, straight from the generator metadata. */
 export function contextTokens(trajectory) {
   const generators = Array.isArray(trajectory?.generatorMetadata) ? trajectory.generatorMetadata : [];
   for (let i = generators.length - 1; i >= 0; i -= 1) {
-    const context = generators[i]?.chatModel?.chatStartMetadata?.contextWindowMetadata;
-    const used = numeric(context?.estimatedTokensUsed);
+    const used = numeric(generators[i]?.chatModel?.chatStartMetadata?.contextWindowMetadata?.estimatedTokensUsed);
     if (used !== null) return used;
   }
   return null;
@@ -276,24 +266,15 @@ export function maxContextTokens(trajectory) {
   return null;
 }
 
-/** `metadata.modelUsage` is present on PLANNER_RESPONSE steps — cheaper than generator metadata. */
-export function usageOfStep(step) {
-  return step?.metadata?.modelUsage ?? null;
-}
+export function usageOfStep(step) { return step?.metadata?.modelUsage ?? null; }
 
-/**
- * The true size of the request the model just answered: new tokens plus the cached prefix.
- * This is the most authoritative context measurement the protocol offers.
- */
 export function usageTokens(usage) {
   if (!usage) return null;
   const input = numeric(usage.inputTokens);
   const cached = numeric(usage.cacheReadTokens) ?? 0;
-  if (input === null && cached === 0) return null;
-  return (input ?? 0) + cached;
+  return input === null && cached === 0 ? null : (input ?? 0) + cached;
 }
 
-/** Index (absolute) of the newest CHECKPOINT in a page of steps, or null. */
 export function lastCheckpointIndex(steps, fromIndex = 0) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
@@ -302,7 +283,6 @@ export function lastCheckpointIndex(steps, fromIndex = 0) {
   return null;
 }
 
-/** Newest step with modelUsage whose absolute index is greater than `afterIndex`. */
 export function usageAfter(steps, afterIndex, fromIndex = 0) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
@@ -314,13 +294,6 @@ export function usageAfter(steps, afterIndex, fromIndex = 0) {
   return null;
 }
 
-/**
- * What a just-compacted conversation is worth before it says anything else.
- *
- * A CHECKPOINT carries the compaction call's own usage: `inputTokens` is the *old* size (472K) and
- * `outputTokens` is the summary that replaced it. The next request is roughly that summary plus the
- * fixed prompt base, which is why the first turn after a compaction measures ~23K.
- */
 export function estimateFromCheckpoint(step) {
   const usage = usageOfStep(step);
   const summaryTokens = numeric(usage?.outputTokens) ?? numeric(usage?.responseOutputTokens);
@@ -331,61 +304,77 @@ export function estimateFromCheckpoint(step) {
   return estimate > PROMPT_BASE_TOKENS ? estimate : null;
 }
 
-/**
- * Measure a conversation's real context from a page of steps.
- *
- * Everything before the newest CHECKPOINT is dead: the model can no longer see it. So the context
- * is either the newest post-checkpoint request (in + cached), or — right after a compaction — an
- * estimate derived from the checkpoint itself.
- */
 export function measureContext({ steps, fromIndex = 0, checkpointIdx = null } = {}) {
-  const absoluteCheckpoint = checkpointIdx ?? lastCheckpointIndex(steps, fromIndex);
-  const after = absoluteCheckpoint === null ? null : usageAfter(steps, absoluteCheckpoint, fromIndex);
-  if (after) return { tokens: after.tokens, source: 'usage', checkpointIdx: absoluteCheckpoint, compactedRecently: false };
+  const absCp = checkpointIdx ?? lastCheckpointIndex(steps, fromIndex);
+  const after = absCp === null ? null : usageAfter(steps, absCp, fromIndex);
+  if (after) return { tokens: after.tokens, source: 'usage', checkpointIdx: absCp, compactedRecently: false };
 
-  if (absoluteCheckpoint !== null) {
-    const local = absoluteCheckpoint - fromIndex;
-    const step = steps?.[local];
-    const estimate = estimateFromCheckpoint(step);
-    if (estimate) return { tokens: estimate, source: 'checkpoint', checkpointIdx: absoluteCheckpoint, compactedRecently: true };
+  if (absCp !== null) {
+    const estimate = estimateFromCheckpoint(steps?.[absCp - fromIndex]);
+    if (estimate) return { tokens: estimate, source: 'checkpoint', checkpointIdx: absCp, compactedRecently: true };
   }
-
-  // No checkpoint at all: the newest request in the page is the context.
   const newest = usageAfter(steps, -1, fromIndex);
   if (newest) return { tokens: newest.tokens, source: 'usage', checkpointIdx: null, compactedRecently: false };
+  return { tokens: null, source: null, checkpointIdx: absCp, compactedRecently: false };
+}
 
-  return { tokens: null, source: null, checkpointIdx: absoluteCheckpoint, compactedRecently: false };
+/**
+ * Mode B real-time jump guard: estimate extra tokens added by tool steps (`VIEW_FILE`, `RUN_COMMAND`,
+ * `GENERIC`) that landed AFTER the latest settled `PLANNER_RESPONSE` usage, without mutating usage stats.
+ */
+export function estimatePendingToolTokens(steps) {
+  if (!Array.isArray(steps) || !steps.length) return 0;
+  let lastUsageIdx = -1;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (usageOfStep(steps[i]) || steps[i]?.type === STEP.CHECKPOINT) {
+      lastUsageIdx = i;
+      break;
+    }
+  }
+  let extraBytes = 0;
+  for (let i = lastUsageIdx + 1; i < steps.length; i += 1) {
+    const s = steps[i];
+    if (!s || s.type === STEP.PLANNER_RESPONSE || s.type === STEP.USER_INPUT) continue;
+    const text = s.viewFile?.content
+      ?? s.runCommand?.combinedOutput?.full
+      ?? s.runCommand?.output
+      ?? s.generic?.output
+      ?? '';
+    if (typeof text === 'string' && text.length) extraBytes += Buffer.byteLength(text, 'utf8');
+  }
+  return Math.round(extraBytes / 3.5);
 }
 
 export function lastUsage(steps) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
-    const usage = usageOfStep(steps[i]);
-    if (usage) return usage;
+    const u = usageOfStep(steps[i]);
+    if (u) return u;
   }
   return null;
 }
 
-/** True server completion timestamp for a step (falls back to createdAt when older builds omit it). */
 export function stepTimestamp(step) {
-  const meta = step?.metadata;
-  if (!meta || typeof meta !== 'object') return null;
-  return meta.finishedGeneratingAt ?? meta.completedAt ?? meta.createdAt ?? null;
+  const m = step?.metadata;
+  return m && typeof m === 'object' ? (m.finishedGeneratingAt ?? m.completedAt ?? m.createdAt ?? null) : null;
 }
 
-/** Server completion timestamp of the newest step carrying modelUsage. */
 export function lastUsageTimestamp(steps) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
-    if (usageOfStep(steps[i])) {
-      const ts = stepTimestamp(steps[i]);
-      if (ts) return ts;
-    }
+    if (usageOfStep(steps[i])) { const ts = stepTimestamp(steps[i]); if (ts) return ts; }
   }
   return null;
 }
 
-/** Server timestamp of the newest step in a page. */
+export function lastResponseUsageTimestamp(steps) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i]?.type === STEP.PLANNER_RESPONSE && usageOfStep(steps[i])) { const ts = stepTimestamp(steps[i]); if (ts) return ts; }
+  }
+  return null;
+}
+
 export function lastStepTimestamp(steps) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
@@ -395,7 +384,6 @@ export function lastStepTimestamp(steps) {
   return null;
 }
 
-/** Absolute index of the newest USER_INPUT step in a page, or null. */
 export function lastUserInputIndex(steps, fromIndex = 0) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
@@ -404,58 +392,106 @@ export function lastUserInputIndex(steps, fromIndex = 0) {
   return null;
 }
 
-export function hasCheckpoint(steps) {
-  return (steps ?? []).some((step) => step?.type === STEP.CHECKPOINT);
+export function isSystemWrappedUserText(raw) {
+  const t = typeof raw === 'string' ? raw.trim() : '';
+  if (!t) return false;
+  if (/^<(?:SYSTEM_MESSAGE|subagent_reminder)\b/i.test(t) || isSubagentPromptText(t)) return true;
+  return /^(?:The following is a <SYSTEM_MESSAGE>|This is a system message)/i.test(t)
+    || /(?:^|\n)\s*<SYSTEM_MESSAGE\b[^>]*>[\s\S]*<\/SYSTEM_MESSAGE>$/i.test(t);
 }
+
+export function lastRealUserInputTimestamp(steps, { beforeIndex = Infinity, fromIndex = 0, ignoreText = null } = {}) {
+  if (!Array.isArray(steps)) return null;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (Number.isFinite(beforeIndex) && (fromIndex + i) >= beforeIndex) continue;
+    const s = steps[i];
+    if (s?.type !== STEP.USER_INPUT || isIgnoredUserStep(s, ignoreText) || isSystemWrappedUserText(userInputText(s))) continue;
+    const raw = stepTimestamp(s) ?? s?.timestamp ?? s?.userInput?.timestamp ?? null;
+    const ms = typeof raw === 'number' ? raw : (typeof raw === 'string' ? Date.parse(raw) : NaN);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+export function hasCheckpoint(steps) { return (steps ?? []).some((s) => s?.type === STEP.CHECKPOINT); }
 
 export function errorStep(steps) {
   if (!Array.isArray(steps)) return null;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     if (steps[i]?.type === STEP.ERROR_MESSAGE) {
-      const error = steps[i]?.errorMessage?.error ?? {};
+      const err = steps[i]?.errorMessage?.error ?? {};
       return {
-        shortError: error.shortError ?? error.userErrorMessage ?? 'unknown error',
-        userErrorMessage: error.userErrorMessage ?? '',
+        shortError: err.shortError ?? err.userErrorMessage ?? 'unknown error',
+        userErrorMessage: err.userErrorMessage ?? '',
         effect: steps[i]?.errorMessage?.effect ?? null,
-        errorCode: numeric(error.errorCode),
+        errorCode: numeric(err.errorCode),
       };
     }
   }
   return null;
 }
 
-/**
- * Inspect the latest turn in a tail page of steps so `settle` never mistakes a network-crashed
- * turn (`ERROR_EFFECT_TERMINAL` with zero new `modelUsage`) for a fresh KV-cache touch.
- */
+export function isPingInputStep(step, ignoreText) {
+  if (step?.type !== STEP.USER_INPUT || !ignoreText) return false;
+  const text = userInputText(step);
+  if (!text) return false;
+  return Array.isArray(ignoreText)
+    ? ignoreText.some((candidate) => candidate && text === String(candidate).trim())
+    : text === String(ignoreText).trim();
+}
+
+function hasSubstantiveAssistantOutput(step) {
+  if (!step || typeof step !== 'object') return false;
+  if (usageOfStep(step)) return true;
+  if (step.type === STEP.PLANNER_RESPONSE) {
+    const pr = step.plannerResponse;
+    if (String(pr?.response ?? pr?.modifiedResponse ?? '').trim().length > 0) return true;
+    if (Array.isArray(pr?.toolCalls) && pr.toolCalls.length > 0) return true;
+  }
+  return step.type === STEP.VIEW_FILE || step.type === STEP.RUN_COMMAND || step.type === STEP.GENERIC;
+}
+
 export function inspectTurnTail(steps, { ignoreText = null } = {}) {
   if (!Array.isArray(steps) || !steps.length) {
-    return { turnUsage: null, turnUsageTimestamp: null, hasTrailingError: false, trailingError: null };
+    return {
+      hasTurnBoundary: false, hasRealUserTurn: false, unansweredUserTurn: false,
+      turnUsage: null, turnUsageTimestamp: null, hasTrailingError: false, trailingError: null,
+    };
   }
-  let turnStart = 0;
+  let foundIdx = -1;
   for (let i = steps.length - 1; i >= 0; i -= 1) {
     const step = steps[i];
-    if (step?.type === STEP.CHECKPOINT) {
-      turnStart = i;
-      break;
-    }
-    if (step?.type === STEP.USER_INPUT && !isIgnoredUserStep(step, ignoreText)) {
-      turnStart = i;
+    if (step?.type === STEP.CHECKPOINT) { foundIdx = i; break; }
+    if (step?.type === STEP.USER_INPUT && !isCompactSlashStep(step)
+      && !/^\/compact(?:\s|$)/i.test(userInputText(step)) && !isPingInputStep(step, ignoreText)) {
+      foundIdx = i;
       break;
     }
   }
+  const hasTurnBoundary = foundIdx >= 0;
+  const turnStart = hasTurnBoundary ? foundIdx : 0;
+  const head = hasTurnBoundary ? steps[foundIdx] : null;
+  const headText = head?.type === STEP.USER_INPUT ? userInputText(head) : '';
+  const hasRealUserTurn = Boolean(head?.type === STEP.USER_INPUT && headText !== RELAY_CONTINUE_TEXT && !isSystemWrappedUserText(headText));
   const slice = steps.slice(turnStart);
   let lastUsageIdx = -1;
   let lastErrorIdx = -1;
+  let answered = false;
   for (let i = 0; i < slice.length; i += 1) {
+    if (i > 0 && isPingInputStep(slice[i], ignoreText)) break;
     if (usageOfStep(slice[i])) lastUsageIdx = i;
     if (slice[i]?.type === STEP.ERROR_MESSAGE) lastErrorIdx = i;
+    if ((!hasTurnBoundary || i > 0) && hasSubstantiveAssistantOutput(slice[i])) answered = true;
   }
   const turnUsage = lastUsageIdx >= 0 ? usageOfStep(slice[lastUsageIdx]) : null;
   const turnUsageTimestamp = lastUsageIdx >= 0 ? stepTimestamp(slice[lastUsageIdx]) : null;
   const hasTrailingError = lastErrorIdx >= 0 && lastErrorIdx > lastUsageIdx;
   const trailingError = hasTrailingError ? errorStep([slice[lastErrorIdx]]) : null;
-  return { turnUsage, turnUsageTimestamp, hasTrailingError, trailingError };
+  const unansweredUserTurn = hasRealUserTurn && !answered && turnUsage === null;
+  return {
+    hasTurnBoundary, hasRealUserTurn, unansweredUserTurn,
+    turnUsage, turnUsageTimestamp, hasTrailingError, trailingError,
+  };
 }
 
 export function summarizeTrajectory(trajectory) {
@@ -478,16 +514,12 @@ export function fileUriToPath(uri) {
   if (text.startsWith('file:///')) text = text.slice('file:///'.length);
   else if (text.startsWith('file://')) text = text.slice('file://'.length);
   text = text.replace(/\//g, '\\');
-  try {
-    text = decodeURIComponent(text);
-  } catch {
-    // leave it as-is
-  }
+  try { text = decodeURIComponent(text); } catch { /* leave as-is */ }
   return text;
 }
 
-function numeric(value) {
-  if (value === undefined || value === null || value === '') return null;
-  const num = typeof value === 'number' ? value : Number.parseInt(value, 10);
-  return Number.isFinite(num) ? num : null;
+function numeric(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = typeof v === 'number' ? v : Number.parseInt(v, 10);
+  return Number.isFinite(n) ? n : null;
 }

@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import { normalizeConfig } from '../src/config.mjs';
+import { relayPath, writeJsonAtomic } from '../src/paths.mjs';
 import { budgetPercent, parseUserStatus } from '../src/quota.mjs';
-import { SCHEDULER_STATE, applyUserReturn, attachConversation, decide, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, selectPool, startWindow, tick } from '../src/scheduler.mjs';
-import { arm, defaultState, getConversation, learnerFor, saveState } from '../src/state.mjs';
-import { cascadeConfigFor, listSummaries } from '../src/trajectory.mjs';
+import { SCHEDULER_STATE, applyUserReturn, attachConversation, decide, executeRelayCompactAndResume, handleSettledRelay, pickActive, pingAnchorGapMs, recordPingObservation, refreshConversation, runCompact, selectPool, startWindow, tick } from '../src/scheduler.mjs';
+import { arm, defaultState, getConversation, learnerFor, saveState, setLearner } from '../src/state.mjs';
+import { RELAY_CONTINUE_TEXT, STEP, cascadeConfigFor, listSummaries } from '../src/trajectory.mjs';
 
 const NOW = Date.UTC(2026, 11, 8, 10, 0, 0);
 const config = normalizeConfig({});
@@ -469,6 +471,7 @@ test('the handoff is written before the compaction runs', async () => {
       windowEndsAt: new Date(NOW + 60000).toISOString(),
       expiringAt: new Date(NOW - 1000).toISOString(),
       nextPingAt: new Date(NOW - 1000).toISOString(),
+      lastTouchAt: new Date(NOW - 30000).toISOString(),
     });
 
     const calls = [];
@@ -1236,4 +1239,429 @@ test('runPing emits pre-flight start and post-revert end mutation events strictl
     'ls:revert',
     'mutation:ping:end',
   ], 'scroll guard must be armed BEFORE SendUserCascadeMessage and released AFTER RevertToCascadeStep');
+});
+
+function makeRealisticCompactLs({ cid, initialSteps, userInputIdx, model = 'MODEL_PLACEHOLDER_M535', injectPostCompactUser = null }) {
+  const steps = initialSteps.map((s) => ({ ...s }));
+  let lastUserIdx = userInputIdx;
+  let status = 'CASCADE_RUN_STATUS_IDLE';
+  let refreshCount = 0;
+  const sent = [];
+  const ls = {
+    sent,
+    get state() { return { stepCount: steps.length, lastUserIdx, status }; },
+    async getLoadCodeAssist() { return { ok: true }; },
+    async getUserStatus() {
+      return {
+        userStatus: {
+          cascadeModelConfigData: {
+            clientModelConfigs: [{ label: 'Gemini Neon (XHigh)', modelOrAlias: { model }, quotaInfo: { remainingFraction: 0.75 } }],
+          },
+        },
+      };
+    },
+    async getAllCascadeTrajectories() {
+      if (injectPostCompactUser === 'before_verify' && refreshCount >= 2 && lastUserIdx === initialSteps.length) {
+        lastUserIdx = steps.length;
+        steps.push({ type: STEP.USER_INPUT, userInput: { items: [{ text: 'stop, let me check first' }] } });
+      }
+      return {
+        trajectorySummaries: {
+          [cid]: {
+            summary: 'Live Repro', stepCount: steps.length, status,
+            lastUserInputStepIndex: lastUserIdx, lastUserInputTime: new Date(NOW - 5000).toISOString(),
+          },
+        },
+      };
+    },
+    async getTrajectorySteps(_id, offset = 0) {
+      refreshCount += 1;
+      if (injectPostCompactUser === 'during_refresh' && refreshCount === 2 && steps.length === initialSteps.length + 2) {
+        lastUserIdx = steps.length;
+        steps.push({ type: STEP.USER_INPUT, userInput: { items: [{ text: 'user intervened during refresh' }] } });
+      }
+      return { steps: steps.slice(offset) };
+    },
+    async getCascadeTrajectory() { return { trajectory: { steps }, numTotalSteps: steps.length }; },
+    async sendUserCascadeMessage(body) {
+      sent.push(body);
+      const isCompact = body?.items?.some((it) => it?.item?.slashCommand?.info?.name === 'compact');
+      if (isCompact) {
+        lastUserIdx = steps.length;
+        steps.push({ type: STEP.USER_INPUT, userInput: { items: [{ item: { slashCommand: { info: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM' } } } }] } });
+        steps.push({ type: STEP.CHECKPOINT, checkpoint: { userIntent: 'summary', modelOutput: 'ok' } });
+        status = 'CASCADE_RUN_STATUS_IDLE';
+      } else {
+        lastUserIdx = steps.length;
+        steps.push({ type: STEP.USER_INPUT, userInput: { items: body.items } });
+        status = 'CASCADE_RUN_STATUS_RUNNING';
+      }
+      return {};
+    },
+  };
+  return ls;
+}
+
+test('Mode B relay sends Continue when real LS records /compact as USER_INPUT and updates lastUserInputStepIndex', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-relay-compact-'));
+  const prev = { EMBER_DATA_DIR: process.env.EMBER_DATA_DIR, ANCHOR_BRAIN_DIR: process.env.ANCHOR_BRAIN_DIR };
+  process.env.EMBER_DATA_DIR = path.join(tmp, 'data');
+  process.env.ANCHOR_BRAIN_DIR = path.join(tmp, 'brain');
+  try {
+    const cid = 'cid-live-compact-778';
+    const state = defaultState(NOW);
+    arm(state, NOW);
+    const rec = getConversation(state, cid, NOW);
+    const initialSteps = [
+      { type: STEP.USER_INPUT, userInput: { items: [{ text: 'upgrade composer hud' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } } } },
+      { type: STEP.PLANNER_RESPONSE, metadata: { createdAt: new Date(NOW - 5000).toISOString(), modelUsage: { inputTokens: '3000', cacheReadTokens: '274000', outputTokens: '500' } } },
+    ];
+    Object.assign(rec, {
+      state: SCHEDULER_STATE.WARM, status: 'CASCADE_RUN_STATUS_IDLE', scope: 'main',
+      model: 'MODEL_PLACEHOLDER_M535', modelLabel: 'Gemini Neon (XHigh)',
+      cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } },
+      lastUserInputStepIndex: 0, lastUserInputTime: new Date(NOW - 10000).toISOString(),
+      lastTouchAt: new Date(NOW - 5000).toISOString(), lastResponseAt: new Date(NOW - 5000).toISOString(),
+      settledAt: new Date(NOW - 5000).toISOString(), stepCount: 2, contextTokens: 277000, ttlMs: 190000,
+      windowEndsAt: new Date(NOW + 40 * 60000).toISOString(), expiringAt: new Date(NOW + 39 * 60000).toISOString(),
+      nextPingAt: new Date(NOW + 120000).toISOString(),
+    });
+    writeJsonAtomic(relayPath(cid), {
+      cid, status: 'ready_to_compact', voluntary: true, userTurnId: 0, checkpoint: 0,
+      anchorSig: 'sig-e2-live', armedAtMs: NOW - 1000, stoppedAtMs: NOW - 500, expiresAtMs: NOW + 180000,
+    }, { compact: true });
+
+    const ls = makeRealisticCompactLs({ cid, initialSteps, userInputIdx: 0 });
+    const audits = [];
+    const res = await executeRelayCompactAndResume({
+      ls, state, record: rec, config: normalizeConfig({ compactTimeoutMs: 5000, pollIntervalMs: 500 }),
+      now: NOW, clock: () => NOW, audit: true, onAudit: (e) => audits.push(e),
+    });
+
+    assert.equal(res.ok, true, `expected relay to continue, got ${res.reason}`);
+    assert.equal(res.reason, 'relayed');
+    assert.equal(ls.sent.length, 2, 'must send /compact AND Continue');
+    assert.equal(ls.sent[1].items[0].text, RELAY_CONTINUE_TEXT);
+    assert.equal(rec.lastUserInputStepIndex, 2, 'synced to Ember /compact USER_INPUT step (2)');
+    assert.equal(rec.lastRelayInputStepIndex, 4, 'Continue lands at step 4');
+    assert.equal(audits.some((e) => e.type === 'user_return'), false, 'must NOT emit bogus user_return for /compact');
+    assert.equal(audits.some((e) => e.type === 'relay_resume'), true);
+
+    const nextTick = await tick({ ls, state, config: normalizeConfig({ pollIntervalMs: 500 }), now: NOW + 1000, save: false, audit: true, reload: false, onAudit: (e) => audits.push(e) });
+    assert.equal(nextTick.reason, 'conversation_busy');
+    assert.equal(rec.lastUserInputStepIndex, 4, 'next tick recognizes step 4 as Ember relay Continue');
+    assert.equal(audits.some((e) => e.type === 'user_return'), false, 'relay Continue must NOT count as human user_return');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Mode B relay STILL aborts Continue when a real human message arrives right after /compact', async () => {
+  for (const mode of ['during_refresh', 'before_verify']) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `ember-relay-int-${mode}-`));
+    const prev = { EMBER_DATA_DIR: process.env.EMBER_DATA_DIR, ANCHOR_BRAIN_DIR: process.env.ANCHOR_BRAIN_DIR };
+    process.env.EMBER_DATA_DIR = path.join(tmp, 'data');
+    process.env.ANCHOR_BRAIN_DIR = path.join(tmp, 'brain');
+    try {
+      const cid = `cid-int-${mode}`;
+      const state = defaultState(NOW);
+      arm(state, NOW);
+      const rec = getConversation(state, cid, NOW);
+      const initialSteps = [
+        { type: STEP.USER_INPUT, userInput: { items: [{ text: 'task' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } } } },
+        { type: STEP.PLANNER_RESPONSE, metadata: { createdAt: new Date(NOW - 5000).toISOString(), modelUsage: { inputTokens: '3000', cacheReadTokens: '274000', outputTokens: '500' } } },
+      ];
+      Object.assign(rec, {
+        state: SCHEDULER_STATE.WARM, status: 'CASCADE_RUN_STATUS_IDLE', scope: 'main',
+        model: 'MODEL_PLACEHOLDER_M535', cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } },
+        lastUserInputStepIndex: 0, lastTouchAt: new Date(NOW - 5000).toISOString(), lastResponseAt: new Date(NOW - 5000).toISOString(),
+        stepCount: 2, contextTokens: 277000, ttlMs: 190000,
+      });
+      writeJsonAtomic(relayPath(cid), {
+        cid, status: 'ready_to_compact', voluntary: true, userTurnId: 0, checkpoint: 0,
+        anchorSig: `sig-${mode}`, armedAtMs: NOW - 1000, stoppedAtMs: NOW - 500, expiresAtMs: NOW + 180000,
+      }, { compact: true });
+
+      const ls = makeRealisticCompactLs({ cid, initialSteps, userInputIdx: 0, injectPostCompactUser: mode });
+      const res = await executeRelayCompactAndResume({
+        ls, state, record: rec, config: normalizeConfig({ compactTimeoutMs: 5000, pollIntervalMs: 500 }),
+        now: NOW, clock: () => NOW, audit: false,
+      });
+      assert.equal(res.ok, false, `${mode}: must abort Continue on real post-compact user input`);
+      assert.equal(ls.sent.length, 1, `${mode}: must NOT send Continue after user intervened`);
+    } finally {
+      for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Mode A runCompact stays HIBERNATING on next tick instead of falsely waking as user_return', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-modea-compact-'));
+  const prev = { EMBER_DATA_DIR: process.env.EMBER_DATA_DIR, ANCHOR_BRAIN_DIR: process.env.ANCHOR_BRAIN_DIR };
+  process.env.EMBER_DATA_DIR = path.join(tmp, 'data');
+  process.env.ANCHOR_BRAIN_DIR = path.join(tmp, 'brain');
+  try {
+    const cid = 'cid-modea-compact';
+    const state = defaultState(NOW);
+    arm(state, NOW);
+    const rec = getConversation(state, cid, NOW);
+    const initialSteps = [
+      { type: STEP.USER_INPUT, userInput: { items: [{ text: 'long session' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } } } },
+      { type: STEP.PLANNER_RESPONSE, metadata: { createdAt: new Date(NOW - 5000).toISOString(), modelUsage: { inputTokens: '3000', cacheReadTokens: '210000', outputTokens: '500' } } },
+    ];
+    Object.assign(rec, {
+      state: SCHEDULER_STATE.WARM, status: 'CASCADE_RUN_STATUS_IDLE', scope: 'main',
+      model: 'MODEL_PLACEHOLDER_M535', cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } },
+      lastUserInputStepIndex: 0, lastTouchAt: new Date(NOW - 5000).toISOString(), stepCount: 2, contextTokens: 213000, ttlMs: 190000,
+    });
+    const ls = makeRealisticCompactLs({ cid, initialSteps, userInputIdx: 0 });
+    const cRes = await runCompact({ ls, state, record: rec, config: normalizeConfig({ compactTimeoutMs: 5000, pollIntervalMs: 500 }), now: NOW, clock: () => NOW, audit: false });
+    assert.equal(cRes.ok, true);
+    assert.equal(rec.state, SCHEDULER_STATE.HIBERNATING);
+    assert.equal(rec.lastUserInputStepIndex, 2);
+
+    const audits = [];
+    await tick({ ls, state, config: normalizeConfig({ pollIntervalMs: 500 }), now: NOW + 2000, save: false, audit: true, reload: false, onAudit: (e) => audits.push(e) });
+    assert.equal(rec.state, SCHEDULER_STATE.HIBERNATING, 'must remain HIBERNATING after own /compact');
+    assert.equal(audits.some((e) => e.type === 'user_return'), false, 'must NOT emit bogus user_return');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stop hook firing non-NO_TOOL_CALL when /compact finishes never deletes in-flight compacting relay ticket', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-stop-compacting-'));
+  const prev = { EMBER_DATA_DIR: process.env.EMBER_DATA_DIR, ANCHOR_BRAIN_DIR: process.env.ANCHOR_BRAIN_DIR };
+  process.env.EMBER_DATA_DIR = path.join(tmp, 'data');
+  process.env.ANCHOR_BRAIN_DIR = path.join(tmp, 'brain');
+  const stopHook = path.resolve(import.meta.dirname, '..', 'hooks', 'stop.mjs');
+  try {
+    const cid = 'cid-stop-during-compact';
+    const state = defaultState(NOW);
+    arm(state, NOW);
+    const rec = getConversation(state, cid, NOW);
+    const initialSteps = [
+      { type: STEP.USER_INPUT, userInput: { items: [{ text: 'run test flow' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } } } },
+      { type: STEP.PLANNER_RESPONSE, metadata: { createdAt: new Date(NOW - 5000).toISOString(), modelUsage: { inputTokens: '3000', cacheReadTokens: '215000', outputTokens: '500' } } },
+    ];
+    Object.assign(rec, {
+      state: SCHEDULER_STATE.WARM, status: 'CASCADE_RUN_STATUS_IDLE', scope: 'main',
+      model: 'MODEL_PLACEHOLDER_M535', cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535', promptSectionConfig: {} } },
+      lastUserInputStepIndex: 0, lastTouchAt: new Date(NOW - 5000).toISOString(), lastResponseAt: new Date(NOW - 5000).toISOString(),
+      stepCount: 2, contextTokens: 218000, ttlMs: 190000,
+    });
+    writeJsonAtomic(relayPath(cid), {
+      cid, status: 'ready_to_compact', voluntary: true, userTurnId: 0, checkpoint: 0,
+      anchorSig: 'sig-compacting', armedAtMs: NOW - 1000, stoppedAtMs: NOW - 500, expiresAtMs: NOW + 180000,
+    }, { compact: true });
+
+    const baseLs = makeRealisticCompactLs({ cid, initialSteps, userInputIdx: 0 });
+    const ls = {
+      ...baseLs,
+      async sendUserCascadeMessage(body) {
+        const res = await baseLs.sendUserCascadeMessage(body);
+        if (body?.items?.some((it) => it?.item?.slashCommand?.info?.name === 'compact')) {
+          const hookRes = spawnSync(process.execPath, [stopHook], {
+            input: JSON.stringify({ conversationId: cid, terminationReason: 'COMPACT', fullyIdle: true }),
+            env: { ...process.env, EMBER_DATA_DIR: process.env.EMBER_DATA_DIR, ANCHOR_BRAIN_DIR: process.env.ANCHOR_BRAIN_DIR },
+            encoding: 'utf8',
+          });
+          assert.equal(hookRes.status, 0);
+          await handleSettledRelay({ ls: baseLs, state, config: normalizeConfig({}), settled: { cid, terminationReason: 'COMPACT', cancelled: true, fullyIdle: true }, now: NOW });
+        }
+        return res;
+      },
+    };
+    const res = await executeRelayCompactAndResume({
+      ls, state, record: rec, config: normalizeConfig({ compactTimeoutMs: 5000, pollIntervalMs: 500 }),
+      now: NOW, clock: () => NOW, audit: false,
+    });
+    assert.equal(res.ok, true, `expected relay to survive /compact Stop hook, got ${res.reason}`);
+    assert.equal(res.reason, 'relayed');
+    assert.equal(baseLs.sent.length, 2, 'must send /compact AND Continue');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v5.2.1: empty aborted user turn never rewinds lastTouchAt to an older response or fires a 5s keep-warm ping', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ember-empty-turn-'));
+  const prev = process.env.EMBER_DATA_DIR;
+  process.env.EMBER_DATA_DIR = tmp;
+  try {
+    const tSettle = NOW;
+    const prevRespMs = tSettle - 314000;
+    const lastPingMs = tSettle - 147000;
+    const userSendMs = tSettle - 6000;
+    const cid = 'cid-empty-abort';
+    const state = defaultState(tSettle);
+    arm(state, tSettle);
+    setLearner(state, 'MODEL_PLACEHOLDER_M535', { warmGapMs: 190000, coldGapMs: null, samples: 4, ttlMs: 190000, label: 'Gemini 4 Neon (High)' });
+    const rec = getConversation(state, cid, tSettle);
+    Object.assign(rec, {
+      state: SCHEDULER_STATE.ACTIVE,
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      scope: 'main',
+      model: 'MODEL_PLACEHOLDER_M535',
+      modelLabel: 'Gemini 4 Neon (High)',
+      cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } },
+      contextTokens: 140000,
+      ttlMs: 190000,
+      pingIntervalMs: 161500,
+      stepCount: 2,
+      lastUserInputStepIndex: 2,
+      lastUserInputTime: new Date(userSendMs).toISOString(),
+      lastResponseAt: new Date(prevRespMs).toISOString(),
+      lastValidPingAt: new Date(lastPingMs).toISOString(),
+      lastTouchAt: new Date(lastPingMs).toISOString(),
+      activityPending: true,
+      windowEndsAt: new Date(tSettle + 40 * 60000).toISOString(),
+      expiringAt: new Date(tSettle + 39 * 60000).toISOString(),
+      nextPingAt: new Date(lastPingMs + 161500).toISOString(),
+    });
+
+    const steps = [
+      { type: STEP.USER_INPUT, metadata: { createdAt: new Date(prevRespMs - 5000).toISOString() }, userInput: { items: [{ text: 'earlier prompt' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } } },
+      { type: STEP.PLANNER_RESPONSE, metadata: { finishedGeneratingAt: new Date(prevRespMs).toISOString(), modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '2000', cacheReadTokens: '138000', outputTokens: '500' } }, plannerResponse: { response: 'earlier answer' } },
+      { type: STEP.USER_INPUT, metadata: { createdAt: new Date(userSendMs).toISOString() }, userInput: { items: [{ text: 'new unanswered prompt' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } } },
+    ];
+    const sent = [];
+    const ls = {
+      async getUserStatus() { return userStatusFixture; },
+      async getLoadCodeAssist() { return { response: { ok: true } }; },
+      async getAllCascadeTrajectories() {
+        return {
+          trajectorySummaries: {
+            [cid]: { summary: 'Synthetic chat', stepCount: steps.length, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 2, lastUserInputTime: new Date(userSendMs).toISOString() },
+          },
+        };
+      },
+      async getCascadeTrajectory() { return { trajectory: { steps }, numTotalSteps: steps.length }; },
+      async getTrajectorySteps(_id, offset = 0) { return { steps: steps.slice(Math.max(0, offset)) }; },
+      async sendUserCascadeMessage(body) { sent.push(body); return {}; },
+    };
+
+    const settled = await tick({ ls, state, config, now: tSettle, save: false, audit: false, reload: false });
+    assert.equal(settled.reason, 'settled');
+    assert.equal(rec.unansweredUserTurn, true, 'tail ending on unanswered human USER_INPUT must be flagged');
+    assert.equal(rec.lastTouchAt, new Date(lastPingMs).toISOString(), 'lastTouchAt must NEVER rewind to prevRespMs');
+    assert.equal(rec.nextPingAt, null, 'must NOT arm a 5s ping on top of an unanswered prompt');
+
+    for (const dt of [5000, 15000, 30000, 55000]) {
+      const res = await tick({ ls, state, config, now: tSettle + dt, save: false, audit: false, reload: false });
+      assert.equal(res.action, 'idle');
+      assert.equal(res.reason, 'unanswered_user_turn');
+      assert.equal(sent.length, 0, `must fire zero pings at +${dt}ms`);
+    }
+
+    const hib = await tick({ ls, state, config, now: lastPingMs + Math.round(190000 * 1.1) + 2000, save: false, audit: false, reload: false });
+    assert.equal(hib.action, 'hibernate');
+    assert.equal(sent.length, 0);
+  } finally {
+    if (prev === undefined) delete process.env.EMBER_DATA_DIR; else process.env.EMBER_DATA_DIR = prev;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v5.2.1: Retry revert-then-send gap + same-index lastUserInputTime advance + synchronous pre-flight client send barrier', async () => {
+  const t0 = NOW;
+  const prevRespMs = t0 - 416000;
+  const lastPingMs = t0 - 71000;
+  const cid = 'cid-retry-race';
+  const state = defaultState(t0);
+  arm(state, t0);
+  setLearner(state, 'MODEL_PLACEHOLDER_M535', { warmGapMs: 190000, coldGapMs: null, samples: 4, ttlMs: 190000, label: 'Gemini 4 Neon (High)' });
+  const rec = getConversation(state, cid, t0);
+  Object.assign(rec, {
+    state: SCHEDULER_STATE.WARM,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    scope: 'main',
+    model: 'MODEL_PLACEHOLDER_M535',
+    modelLabel: 'Gemini 4 Neon (High)',
+    cascadeConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } },
+    contextTokens: 140000,
+    ttlMs: 190000,
+    pingIntervalMs: 161500,
+    stepCount: 3,
+    lastUserInputStepIndex: 2,
+    lastUserInputTime: new Date(t0 - 108000).toISOString(),
+    lastResponseAt: new Date(prevRespMs).toISOString(),
+    lastValidPingAt: new Date(lastPingMs).toISOString(),
+    lastTouchAt: new Date(lastPingMs).toISOString(),
+    settledAt: new Date(t0 - 102000).toISOString(),
+    unansweredUserTurn: true,
+    windowEndsAt: new Date(t0 + 40 * 60000).toISOString(),
+    expiringAt: new Date(t0 + 39 * 60000).toISOString(),
+    nextPingAt: null,
+  });
+
+  const revertedSteps = [
+    { type: STEP.USER_INPUT, metadata: { createdAt: new Date(prevRespMs - 5000).toISOString() }, userInput: { items: [{ text: 'turn 1' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } } },
+    { type: STEP.PLANNER_RESPONSE, metadata: { finishedGeneratingAt: new Date(prevRespMs).toISOString(), modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '2000', cacheReadTokens: '138000', outputTokens: '500' } }, plannerResponse: { response: 'answer 1' } },
+  ];
+  let liveSummary = { summary: 'Retry race', stepCount: 2, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 0, lastUserInputTime: new Date(prevRespMs - 5000).toISOString() };
+  let liveSteps = revertedSteps;
+  const sent = [];
+  const ls = {
+    async getUserStatus() { return userStatusFixture; },
+    async getLoadCodeAssist() {
+      // Simulate user clicking Send mid-probe right before runPing!
+      if (simulateMidProbeSend) rec.lastClientSendAt = new Date(clockNow).toISOString();
+      return { response: { ok: true } };
+    },
+    async getAllCascadeTrajectories() { return { trajectorySummaries: { [cid]: liveSummary } }; },
+    async getCascadeTrajectory() { return { trajectory: { steps: liveSteps }, numTotalSteps: liveSteps.length }; },
+    async getTrajectorySteps(_id, offset = 0) { return { steps: liveSteps.slice(Math.max(0, offset)) }; },
+    async sendUserCascadeMessage(body) { sent.push(body); return {}; },
+  };
+  let simulateMidProbeSend = false;
+  let clockNow = t0;
+
+  // Phase 1: Retry RevertToCascadeStep lands first (stepCount 3 -> 2, lastUserInputStepIndex 2 -> 0, IDLE).
+  const rev1 = await tick({ ls, state, config, now: () => clockNow, save: false, audit: false, reload: false });
+  assert.equal(rev1.reason, 'user_returned');
+  assert.ok(rec.lastUserRevertAt, 'revert while IDLE stamps lastUserRevertAt grace');
+
+  // 150ms later, watchFetch stamps lastClientSendAt BEFORE LS transitions to RUNNING.
+  clockNow = t0 + 150;
+  rec.lastClientSendAt = new Date(clockNow).toISOString();
+  const gapTick = await tick({ ls, state, config, now: () => clockNow, save: false, audit: false, reload: false });
+  assert.equal(gapTick.reason, 'client_send_inflight', 'must yield while client send is in flight before LS');
+  assert.equal(rec.lastTouchAt, new Date(lastPingMs).toISOString(), 'lastTouchAt must remain monotonic at lastPingMs');
+  assert.equal(sent.length, 0);
+
+  // Phase 2: Same-index Retry where step_index stays 2 and only lastUserInputTime advances.
+  Object.assign(rec, {
+    state: SCHEDULER_STATE.WARM, activityPending: false, lastUserInputStepIndex: 2,
+    lastUserInputTime: new Date(t0 - 108000).toISOString(), lastClientSendAt: null, lastUserRevertAt: null,
+  });
+  clockNow = t0 + 300;
+  liveSteps = [
+    ...revertedSteps,
+    { type: STEP.USER_INPUT, metadata: { createdAt: new Date(clockNow).toISOString() }, userInput: { items: [{ text: 'retried turn 2' }], userConfig: { plannerConfig: { planModel: 'MODEL_PLACEHOLDER_M535' } } } },
+  ];
+  liveSummary = { summary: 'Retry race', stepCount: 3, status: 'CASCADE_RUN_STATUS_RUNNING', lastUserInputStepIndex: 2, lastUserInputTime: new Date(clockNow).toISOString() };
+  const sameIdx = await tick({ ls, state, config, now: () => clockNow, save: false, audit: false, reload: false });
+  assert.equal(sameIdx.reason, 'user_returned', 'same-index Retry with newer lastUserInputTime must trigger user_return');
+
+  // Phase 3: Mid-probe synchronous client send aborts in-flight ping before sendUserCascadeMessage.
+  clockNow = t0 + 200000;
+  liveSteps = [
+    ...liveSteps,
+    { type: STEP.PLANNER_RESPONSE, metadata: { finishedGeneratingAt: new Date(clockNow - 165000).toISOString(), modelUsage: { model: 'MODEL_PLACEHOLDER_M535', inputTokens: '1000', cacheReadTokens: '140000', outputTokens: '300' } }, plannerResponse: { response: 'answer 2' } },
+  ];
+  liveSummary = { summary: 'Retry race', stepCount: 4, status: 'CASCADE_RUN_STATUS_IDLE', lastUserInputStepIndex: 2, lastUserInputTime: new Date(t0 + 300).toISOString() };
+  Object.assign(rec, {
+    state: SCHEDULER_STATE.WARM, status: 'CASCADE_RUN_STATUS_IDLE', activityPending: false, unansweredUserTurn: false,
+    contextTokens: 140000, stepCount: 4, lastTouchAt: new Date(clockNow - 165000).toISOString(), lastResponseAt: new Date(clockNow - 165000).toISOString(),
+    nextPingAt: new Date(clockNow - 1000).toISOString(), lastClientSendAt: null, lastUserRevertAt: null,
+  });
+  simulateMidProbeSend = true;
+  const abortedPing = await tick({ ls, state, config, now: () => clockNow, save: false, audit: false, reload: false });
+  assert.equal(abortedPing.reason, 'pre_flight_client_send');
+  assert.equal(sent.length, 0, 'mid-probe user send must abort keep-warm ping before SendUserCascadeMessage');
 });
